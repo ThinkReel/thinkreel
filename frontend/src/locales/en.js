@@ -4,6 +4,23 @@
  */
 
 export default {
+  "制作": "production",
+  "当前阶段": "current stage",
+  "创作剧本": "script writing",
+  "整理角色与场景": "character and setting discovery",
+  "生成参考素材": "reference generation",
+  "生成素材变体": "variant generation",
+  "生成分镜": "storyboarding",
+  "准备视频提示词": "video prompt preparation",
+  "制作视频": "video production",
+  "制作配音": "narration production",
+  "合成成片": "video composition",
+  "处理音视频": "media processing",
+  "准备制作": "production preparation",
+  "优化并复审": "revision and review of ",
+  "审阅": "review of ",
+  "正在审稿": "review in progress",
+  "草稿尚未完成复核": "the draft is awaiting review",
   "创作第一个剧本": "Create the first script",
   "生成三个分集剧本方案": "Generate three episodic script candidates",
   "请审阅并选择剧本方案": "Review and choose a script candidate",

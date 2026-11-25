@@ -40,7 +40,7 @@ export function stageActivity(project, jobs = [], next, { stages, episodeNumber 
     const eventStage = event.stage || event.message?.match(/^开始 (\w+)$/)?.[1];
     if (eventStage && eventStage !== stage) break;
     events.push(event);
-    if (event.message === t("开始 {0}", [stage])) break;
+    if (event.message === `开始 ${stage}`) break;
   }
   const scope = events.find(event => /第\s*\d+\s*集/.test(event.message || ""));
   const currentEpisode = scope ? Number(scope.message.match(/第\s*(\d+)\s*集/)[1]) : null;
@@ -52,18 +52,18 @@ export function stageActivity(project, jobs = [], next, { stages, episodeNumber 
   const reviewing = !waiting && draft?.job_id === job.id
     && (stage === "storyboard" ? draft.shots?.length : draft.candidates?.length);
   const label = job.cancel_requested ? t("正在停止制作")
-    : waiting ? t("等待{0}", [stageLabels[stage] || "制作"])
+    : waiting ? t("等待{0}", [t(stageLabels[stage] || "制作")])
     : repairing ? autoConfirm ? t("正在自动修复并确认分镜") : t("正在调整分镜声音与画面")
-    : reviewing ? t("正在{0}{1}", [draft.round ? "优化并复审" : "审阅", stage === "script" ? "剧本" : "分镜"])
-    : t("正在{0}", [({ script: "创作剧本", discover: "整理角色与场景", references: "生成参考素材",
+    : reviewing ? t("正在{0}{1}", [t(draft.round ? "优化并复审" : "审阅"), t(stage === "script" ? "剧本" : "分镜")])
+    : t("正在{0}", [t(({ script: "创作剧本", discover: "整理角色与场景", references: "生成参考素材",
       variants: "生成素材变体", storyboard: "生成分镜", prompts: "准备视频提示词", video: "制作视频",
       voice: "制作配音", edit: "合成成片", optimize: "质检优化", postprocess: "处理音视频",
-      auto: "准备制作" })[stage] || "制作"]);
+      auto: "准备制作" })[stage] || "制作")]);
   const progress = stageProgress(project, episodeNumber === undefined ? job
     : { ...job, episode_numbers: [episodeNumber] }, next);
   if (episodeNumber !== undefined && waiting && currentEpisode !== null && currentEpisode !== episodeNumber
     && progress.total > 0 && progress.done >= progress.total && stage !== "edit") return null;
-  const start = events.find(event => event.message === t("开始 {0}", [stage]));
+  const start = events.find(event => event.message === `开始 ${stage}`);
   return { job, stage, waiting, currentEpisode, reviewing: !!reviewing, label,
     message: job.cancel_requested ? t("正在收尾，已完成的内容会保留。")
       : waiting ? currentEpisode !== null && episodeNumber !== undefined && currentEpisode !== episodeNumber

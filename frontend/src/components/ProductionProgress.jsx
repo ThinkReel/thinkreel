@@ -41,7 +41,7 @@ export default function ProductionProgress({ project, job, next }) {
         <span>{progress.percent}%<small>{t("· 当前阶段")}</small></span>
       </div>
       <progress max={progress.total} value={Math.min(progress.done, progress.total)}
-        aria-label={t("{0}已完成数量", [stageLabels[progress.stage]])} />
+        aria-label={t("{0}已完成数量", [t(stageLabels[progress.stage])])} />
     </div> : <div className="progress-indeterminate" role="status">{t("正在处理，完成数量暂不可统计")}</div>}
     {progress.detail && <p className="progress-detail">{t(progress.detail)}</p>}
     <div className="progress-foot">
@@ -55,7 +55,7 @@ export default function ProductionProgress({ project, job, next }) {
       <ol>{events.map((event, index) => <li key={`${event.at}-${index}`}>
         <time>{new Date(event.at).toLocaleTimeString(getLanguage() === "en" ? "en-US" : "zh-CN", { hour12: false })}</time>
         <span>{event.message.match(/^开始 (\w+)$/)
-          ? t("开始制作{0}", [stageLabels[event.message.slice(3)] || "当前阶段"]) : t(event.message)}</span>
+          ? t("开始制作{0}", [t(stageLabels[event.message.slice(3)] || "当前阶段")]) : t(event.message)}</span>
       </li>)}</ol>
     </details>}
   </section>;

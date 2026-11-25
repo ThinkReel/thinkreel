@@ -116,7 +116,7 @@ export function latestStep(job) {
   const event = job.events?.at(-1);
   const message = event?.message || (job.status === "queued" ? t("等待后台开始制作") : t("正在准备制作"));
   const start = message.match(/^开始 (\w+)$/);
-  return start ? t("正在制作{0}", [stageLabels[start[1]] || "当前阶段"]) : t(message);
+  return start ? t("正在制作{0}", [t(stageLabels[start[1]] || "当前阶段")]) : t(message);
 }
 
 export function formatDuration(ms) {

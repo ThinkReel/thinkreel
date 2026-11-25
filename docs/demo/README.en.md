@@ -28,6 +28,7 @@ Open <http://127.0.0.1:18099/?lang=en> and select **The Last Light · Offline de
 To reproduce the English animation export on macOS, install the project's `e2e` optional dependencies and Playwright Chromium. The exporter requires an installed English system voice and FFmpeg, and writes full encoding logs under `data/tmp/demo-en/`.
 
 ```bash
+uv sync --extra e2e
 .venv/bin/python -m playwright install chromium
 .venv/bin/python -m scripts.render_demo --samples-only
 .venv/bin/python -m scripts.render_demo --voice Samantha --fps 12

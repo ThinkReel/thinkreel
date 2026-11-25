@@ -136,6 +136,7 @@ export default function App() {
       </div></div>
       {unread && <button className="latest-reply" onClick={showLatest}>{t("↓ 查看最新回复")}</button>}
       <Composer api={studio.api} models={studio.models} skills={studio.skills} mode={studio.mode}
+        projectLanguage={studio.snapshot?.project?.brief?.content_language}
         session={studio.snapshot?.session} send={studio.send} busy={studio.busy} onError={onError}
         draft={draft} setDraft={setDraft} />
       </section>

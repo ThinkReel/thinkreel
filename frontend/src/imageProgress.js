@@ -30,7 +30,7 @@ export function imageProgress(record = {}, jobs = [], stage = "references", next
     state = running ? "saving" : "save_pending";
   } else if (job) state = "waiting";
   else return null;
-  const start = [...(job?.events || [])].reverse().find(event => event.message === t("开始 {0}", [stage]));
+  const start = [...(job?.events || [])].reverse().find(event => event.message === `开始 ${stage}`);
   return {
     state, active: !!job,
     label: ({ waiting: t("等待生成"), generating: t("正在生成"), saving: t("正在保存图片"),

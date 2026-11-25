@@ -27,7 +27,7 @@ function ModelIcon({ kind }) {
   return <svg className="model-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor"
     strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{t(paths[kind])}</svg>;
 }
-export default function Composer({ api, models, skills, mode, session, send, busy, onError, draft, setDraft }) {
+export default function Composer({ api, models, skills, mode, session, projectLanguage, send, busy, onError, draft, setDraft }) {
   const [choices, setChoices] = useState(() => initialChoices(models, mode, session));
   const [skill, setSkill] = useState("");
   const [files, setFiles] = useState([]);
@@ -41,7 +41,8 @@ export default function Composer({ api, models, skills, mode, session, send, bus
   const [audio, setAudio] = useState("voiceover");
   const [subtitles, setSubtitles] = useState("bilingual");
   const [contentLanguageChoice, setContentLanguage] = useState("");
-  const contentLanguage = contentLanguageChoice || session?.content_language || getLanguage();
+  const contentLanguage = session?.project_id ? projectLanguage || session.content_language || "zh"
+    : contentLanguageChoice || session?.content_language || getLanguage();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const input = useRef();
   const options = { ratio, resolution, seconds, audio, imageSize, voice };
@@ -97,7 +98,8 @@ export default function Composer({ api, models, skills, mode, session, send, bus
   async function submit(event) {
     event?.preventDefault();
     if (!draft.trim() || busy || uploading) return;
-    const body = { Message: draft.trim(), Language: getLanguage(), ContentLanguage: contentLanguage,
+    const body = { Message: draft.trim(), Language: getLanguage(),
+      ...(!session?.project_id ? { ContentLanguage: contentLanguage } : {}),
       RequestId: crypto.randomUUID(), Model: choices.text || "auto",
       ModelOverrides: Object.fromEntries(Object.entries(choices).filter(([kind, value]) => kind !== "text" && value)),
       Skill: skill || null, Attachments: files.map(file => file.filename), Delivery: { subtitles },

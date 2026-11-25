@@ -46,9 +46,9 @@ export function t(message, values = []) {
       if (match) {
         const parameters = {};
         pattern.indexes.forEach((index, position) => { parameters[index] = match[position + 1]; });
-        return pattern.value.replace(/\{(\d+)\}/g, (placeholder, index) => t(parameters[index] ?? placeholder));
+        return pattern.value.replace(/\{(\d+)\}/g, (placeholder, index) => parameters[index] ?? placeholder);
       }
     }
   }
-  return result.replace(/\{(\d+)\}/g, (match, index) => values[index] === undefined ? match : t(values[index]));
+  return result.replace(/\{(\d+)\}/g, (match, index) => values[index] === undefined ? match : values[index]);
 }
