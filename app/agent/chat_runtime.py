@@ -1,0 +1,541 @@
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-ThinkReel-Commercial
+# Copyright (c) 2026 ThinkReel
+
+"""聊天 → 原 DeepAgents 工厂 → 制作服务；沿用会话、记忆与 SSE 事件协议。
+
+Chat → original DeepAgents factory → production service; reuse session, memory and SSE
+protocols.
+"""
+import asyncio
+import json
+import logging
+import os
+import re
+import time
+from contextlib import AsyncExitStack
+from pathlib import Path
+
+from deepagents.backends import FilesystemBackend
+from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_openai import ChatOpenAI
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+
+from app.deep.core.config import AgentConfig, SkillsConfig, SubAgentConfig
+from app.deep.deep_agent import DeepAgent
+from app.deep.mock_model import ProductionMockModel
+from app.deep.model_usage_callback import ModelUsageCallback
+from app.deep.subagents.definitions import subagent_registry
+from app.deep.user_deep_agent_manager import UserDeepAgentManager
+from app.domain import Decision, Submit, Stage, ScriptRevision
+from app.event.base_event import BaseEvent
+from app.event.lifecycle_event import RunStartedEvent, RunFinishedEvent, RunErrorEvent
+from app.event.text_message_event import TextMessageContentEvent
+from app.event.tool_call_event import ToolCallStartEvent, ToolCallResultEvent
+from app.memory.memory_manager import MemoryManager
+from app.memory.session_manager import SessionManager
+from app.memory.session_memory_state import SessionUtils
+from app.persistence.local_store import Conflict
+from app.attachment.attachment_manager import AttachmentManager
+from app.deep.middleware.attachment_middleware import AttachmentMiddleware
+from app.deep.middleware.chat_step_budget_middleware import ChatStepBudgetMiddleware
+from app.deep.middleware.public_tool_error_middleware import PublicToolErrorMiddleware
+from app.domain.chat_commands import ChatRequest, SessionCreate, ChatAction
+from app.prompt.loader import load
+from app.persistence.repository import create_repository
+from app.agent.production_tools import production_tools
+from app.agent.presentation import public_text, error_message
+from app.utils.public_errors import log_failure, public_error, public_event, public_payload
+from app.server.service.stream_processor import StreamProcessor, StreamSubscription
+from app.server.service.conversation_service import ConversationService
+from app.utils.time import now
+from app.utils.web_search import TavilyWebSearch
+from app.utils.chat_messages import current_chat_event
+
+__all__ = ["ChatRuntime", "ChatRequest", "SessionCreate", "ChatAction"]
+
+logger = logging.getLogger(__name__)
+SKILLS = Path(__file__).resolve().parents[1] / "deep/skills/skills"
+PROMPT = load("agentic/video_agent.md")
+
+
+class ChatRuntime:
+    def __init__(self, service, repository=None):
+        self.service = service
+        self.settings = service.settings
+        self.repository = repository or create_repository(self.settings, service.storage)
+        self.sessions = SessionManager(self.repository)
+        self.streams = StreamProcessor(self.sessions)
+        self.conversations = ConversationService(self.sessions)
+        self.memories = MemoryManager(self.repository)
+        self.agents = UserDeepAgentManager()
+        self.resources = AsyncExitStack()
+        self.locks = {}
+        self.prepare_locks = {}
+        self.project_locks = {}
+        self.tasks = set()
+        self.preparations = set()
+        self.checkpointer = None
+        self.web_search = TavilyWebSearch(offline=self.settings.mode == "mock")
+
+    async def start(self):
+        await self.repository.initialize()
+        self.checkpointer = await self.resources.enter_async_context(
+            AsyncSqliteSaver.from_conn_string(self.settings.persistence.checkpoint_path or
+                                             str(self.settings.data_dir / "checkpoints.sqlite3")))
+        # adelete_thread 不触发惰性建表；尚未聊过的工作室也必须能删除会话。
+        # adelete_thread does not lazily create tables; sessions must be deletable even before the studio
+        # has chatted.
+        await self.checkpointer.setup()
+        # 进程退出时未完成的回合有不确定副作用，不静默重放。
+        # Unfinished turns may have uncertain side effects at shutdown; do not replay them silently.
+        for turn in await self.repository.query("chat_turns", filters={"status": "running"}):
+            if turn["status"] == "running":
+                event = self.event(RunErrorEvent, turn["session_id"], turn["request"]["request_id"],
+                                   message="上次运行被中断。请查看项目状态后发送新消息继续。")
+                await self.streams.append(turn, event)
+                await self.streams.finish(turn, "interrupted")
+
+    async def close(self):
+        if self.preparations:
+            await asyncio.gather(*self.preparations, return_exceptions=True)
+        if self.tasks:
+            await asyncio.gather(*self.tasks, return_exceptions=True)
+        await self.agents.close()
+        self.web_search.close()
+        await self.resources.aclose()
+        await self.repository.close()
+
+    def event(self, cls, session_id, run_id, **kwargs):
+        return cls(threadId=session_id, runId=run_id, timestamp=int(time.time() * 1000),
+                   **kwargs).model_dump(mode="json", exclude_none=True)
+
+    def select_model(self, id):
+        choices = [(k, m) for k, m in self.settings.models.items() if m.kind == "text"]
+        if id != "auto":
+            choices = [x for x in choices if x[0] == id]
+        if self.settings.mode == "real":
+            choices = [x for x in choices if os.getenv(x[1].key_env) and x[1].unit_price > 0]
+        if not choices:
+            raise ValueError("聊天模型不可用：请配置 API 密钥和正数单价")
+        return self.settings.preferred_choice(choices)
+
+    def skills(self):
+        return [{"id": p.parent.name, "name": p.parent.name,
+                 "description": p.read_text().split("description: ", 1)[1].splitlines()[0]}
+                for p in sorted(SKILLS.glob("*/SKILL.md"))]
+
+    async def snapshot(self, session_id):
+        session = await self.sessions.get_session(session_id)
+        project = self.service.project(session["project_id"]) if session["project_id"] else None
+        return public_payload({"session": session, "project": project.model_dump() if project else None,
+                "storyboard_checks": {str(e.script.number): self.service.storyboard_readiness(project, e)
+                                      for e in project.episodes if e.shots and not e.storyboard_approved}
+                                     if project else {},
+                "jobs": self.service.jobs(project.id) if project else [],
+                "next": self.service.next_action(project) if project else None})
+
+    async def update_session(self, session_id, **changes):
+        async with self.prepare_locks.setdefault(session_id, asyncio.Lock()):
+            lock = self.locks.setdefault(session_id, asyncio.Lock())
+            if lock.locked():
+                raise Conflict("该对话正在响应，请等待回答完成后再修改")
+            async with lock:
+                return await self.conversations.update(session_id, **changes)
+
+    async def delete_session(self, session_id):
+        # 与新回合注册和运行共享锁，防止删除后生产者重新写入消息。
+        # Share the turn registration and execution lock to prevent producers from writing messages after
+        # deletion.
+        async with self.prepare_locks.setdefault(session_id, asyncio.Lock()):
+            lock = self.locks.setdefault(session_id, asyncio.Lock())
+            if lock.locked():
+                raise Conflict("该对话正在响应，请等待回答完成后再删除")
+            async with lock:
+                async def remove():
+                    await self.conversations.ensure_deletable(session_id)
+                    # 缓存清理成功后才删除历史；失败时保留会话供用户重试。
+                    # Delete history only after cache cleanup succeeds; retain the session on failure so users can
+                    # retry.
+                    try:
+                        await self.checkpointer.adelete_thread(session_id)
+                        for key in list(self.agents.agents):
+                            if key[0] == session_id:
+                                await self.agents.agents[key].close()
+                                self.agents.agents.pop(key)
+                    except Exception as error:
+                        logger.exception("会话运行缓存清理失败：%s", session_id)
+                        raise Conflict("对话清理失败，请重试删除") from error
+                    await self.conversations.delete(session_id)
+                task = asyncio.create_task(remove())
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    # 客户端断开时等待清理结束，避免锁提前释放、检查点只删一半。
+                    # Wait for cleanup after client disconnection to avoid releasing the lock early or partially
+                    # deleting checkpoints.
+                    try:
+                        await task
+                    except Exception:
+                        pass
+                    raise
+
+    async def action(self, session_id, body):
+        lock = self.locks.setdefault(session_id, asyncio.Lock())
+        if lock.locked():
+            raise Conflict("该会话正在响应，请等待完成")
+        async with lock:
+            turn, fresh = await self.sessions.begin_turn(session_id, body.request_id, body.model_dump())
+            if not fresh:
+                if turn["status"] != "finished":
+                    raise Conflict("该操作尚未成功完成，请刷新确认当前状态后重试")
+                events = await self.sessions.read_events(turn)
+                notice = next((e for e in events if e["type"] == "PRODUCTION_ACTION"), None)
+                return {**await self.snapshot(session_id), "action_notice": notice}
+            try:
+                session = await self.sessions.get_session(session_id)
+                id = session["project_id"]
+                if not id:
+                    raise ValueError("尚无制作项目")
+                project = self.service.project(id)
+                event = {"type": "PRODUCTION_ACTION", "action": body.action, "target_id": body.target_id,
+                         "approved": body.approved, "feedback": body.feedback, "project_id": id, "at": now()}
+                if body.action in {"continue", "optimize"}:
+                    result = self.service.submit(id, Submit(stage="optimize" if body.action == "optimize" else "auto", episode_numbers=body.episode_numbers),
+                                                 f"chat:{body.request_id}")
+                    text = "已提交优化任务，修复后继续制作" if body.action == "optimize" else "已提交制作任务，后台继续处理"
+                    event["job_id"] = result["id"]
+                elif body.action == "export":
+                    result = self.service.submit(id, Submit(stage="edit", episode_numbers=body.episode_numbers,
+                                                           reexport=True),
+                                                 f"chat:{body.request_id}")
+                    text = "已提交重新合成，保留原视频片段并更新声音与字幕"
+                    event["job_id"] = result["id"]
+                elif body.action == "script":
+                    if body.approved:
+                        candidate = next((c for c in project.candidates if c.id == body.target_id), None)
+                        self.service.select_script(id, body.target_id)
+                        text = f"已选择「{candidate.title}」" if candidate else "已选择剧本"
+                    else:
+                        result = self.service.revise_script(id, ScriptRevision(
+                            candidate_id=body.target_id, feedback=body.feedback,
+                            episode_numbers=body.episode_numbers), f"chat:{body.request_id}")
+                        event["job_id"] = result["id"]
+                        text = "已提交剧本修改，后台调整并审稿；完成后可对照上一版再选择"
+                elif body.action == "asset":
+                    asset = self.service.asset(project, body.target_id)
+                    self.service.decide_asset(id, body.target_id,
+                        Decision(approved=body.approved, feedback=body.feedback,
+                                 visual_prompt=body.visual_prompt, invariants=body.invariants,
+                                 allow_paid_retry=body.allow_paid_retry))
+                    text = f"已确认「{asset.name}」" if body.approved else f"已记录「{asset.name}」的修改要求"
+                elif body.action == "asset_import":
+                    if not body.reference_url:
+                        raise ValueError("请提供参考图片 HTTPS 地址")
+                    await self.service.import_reference(id, body.target_id, body.reference_url,
+                                                        body.allow_paid_retry)
+                    text = "参考图片已导入，请预览并确认"
+                elif body.action == "storyboard_repair":
+                    result = self.service.submit(id, Submit(stage=Stage.STORYBOARD,
+                        episode_numbers=[int(body.target_id)], storyboard_operation="repair"),
+                        f"chat:{body.request_id}")
+                    event["job_id"] = result["id"]
+                    text = f"已提交第 {body.target_id} 集分镜声音调整，完成后请重新审阅并确认"
+                elif body.action == "storyboard":
+                    if body.approved:
+                        _, job = self.service.request_storyboard_confirmation(
+                            id, int(body.target_id), f"chat:{body.request_id}")
+                        if job:
+                            event["job_id"] = job["id"]
+                        text = (f"第 {body.target_id} 集正在自动处理模型能力、声音与画面冲突，通过检查后自动确认"
+                                if job else f"第 {body.target_id} 集分镜已确认")
+                    else:
+                        self.service.decide_storyboard(id, int(body.target_id),
+                            Decision(approved=False, feedback=body.feedback))
+                        text = f"已记录第 {body.target_id} 集分镜的修改要求"
+                else:
+                    raise ValueError("未知动作")
+                event["text"] = text
+                await self.sessions.finish_turn(turn, [event], "finished")
+                return {**await self.snapshot(session_id), "action_notice": event}
+            except Exception:
+                await self.sessions.finish_turn(turn, None, "failed")
+                raise
+
+    def tools(self, session_id):
+        return production_tools(self, session_id)
+
+    def make_agent(self, session_id, model_id, spec):
+        model = ProductionMockModel() if self.settings.mode == "mock" else ChatOpenAI(
+            model=spec.model, api_key=os.environ[spec.key_env], base_url=spec.base_url,
+            max_tokens=spec.max_tokens, temperature=spec.temperature, timeout=90, max_retries=0,
+            extra_body={"thinking": {"type": spec.thinking}} if spec.thinking else None)
+        tools = self.tools(session_id)
+        config = AgentConfig(system_prompt=PROMPT, tools=tools,
+            middlewares=[AttachmentMiddleware(AttachmentManager(self.service.media)), ChatStepBudgetMiddleware(),
+                         PublicToolErrorMiddleware()],
+            skills=SkillsConfig(directories=[str(SKILLS)]),
+            subagents=[SubAgentConfig(**s.model_dump(exclude={"model"})) for s in subagent_registry.list_all()],
+            runnable_config={"recursion_limit": self.settings.chat_recursion_limit})
+        workspace = self.settings.data_dir / "workspaces" / session_id
+        workspace.mkdir(parents=True, exist_ok=True)
+        return DeepAgent(config, model=model, checkpointer=self.checkpointer,
+                         backend=FilesystemBackend(root_dir=workspace, virtual_mode=True))
+
+    async def prepare(self, session_id, request):
+        # 窗口在注册期间关闭，也必须完成“持久回合 → 启动生产者”的交接。
+        # Complete the persisted-turn-to-producer handoff even if the window closes during registration.
+        task = asyncio.create_task(self._prepare_serial(session_id, request))
+        self.preparations.add(task)
+        task.add_done_callback(self.preparations.discard)
+        task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+        return await asyncio.shield(task)
+
+    async def _prepare_serial(self, session_id, request):
+        async with self.prepare_locks.setdefault(session_id, asyncio.Lock()):
+            return await self._prepare(session_id, request)
+
+    async def _prepare(self, session_id, request):
+        await self.sessions.get_session(session_id)
+        payload = request.model_dump(exclude={"from_index", "message_id"})
+        task_id = f"{session_id}:{request.request_id}"
+        try:
+            existing = await self.repository.get("chat_turns", task_id)
+        except KeyError:
+            existing = None
+        if existing:
+            if existing["request"] != payload:
+                raise Conflict("同一请求 ID 不可用于不同消息")
+            if request.message_id and request.message_id != self.sessions.turn_message_id(existing):
+                raise Conflict("同一请求 ID 不可更换 MessageId")
+            return None, await self.streams.resume_stream_task(task_id, request.from_index)
+        if request.from_index:
+            raise ValueError("请求不存在，不能从非零游标开始")
+        self.select_model(request.model)
+        if request.skill and request.skill not in {s["id"] for s in self.skills()}:
+            raise ValueError("技能不存在")
+        for kind, id in request.model_overrides.items():
+            if kind not in {"text", "image", "video", "speech"} or id not in self.settings.models:
+                raise ValueError("未知模型选择")
+            if self.settings.models[id].kind != kind:
+                raise ValueError("模型能力与选择不匹配")
+        for filename in request.attachments:
+            if not (await asyncio.to_thread(self.service.media.path, filename)).is_file():
+                raise ValueError("附件不存在")
+        lock = self.locks.setdefault(session_id, asyncio.Lock())
+        if lock.locked():
+            raise Conflict("该会话正在响应，请等待完成")
+        await lock.acquire()
+        try:
+            turn, fresh = await self.sessions.begin_turn(session_id, request.request_id, payload,
+                                                          message_id=request.message_id)
+            if not fresh:
+                subscription = await self.streams.resume_stream_task(task_id, request.from_index)
+                lock.release()
+                return None, subscription
+            task = asyncio.create_task(self.run(session_id, request, turn, lock))
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
+            return None, StreamSubscription(task_id, request.from_index)
+        except BaseException:
+            if lock.locked():
+                lock.release()
+            raise
+
+    async def stream(self, replay, queue):
+        if replay is not None:
+            for event in replay:
+                yield "data: " + json.dumps(public_event(current_chat_event(event)), ensure_ascii=False) + "\n\n"
+            return
+        async for frame in self.streams.stream(queue):
+            yield frame
+
+    async def run(self, session_id, request, turn, lock):
+        raw_msgs, final_parts = [], []
+        streamed = set()
+        message_id = self.sessions.turn_message_id(turn)
+        async def emit(cls, **kwargs):
+            event = self.event(cls, session_id, request.request_id, **kwargs)
+            event["messageId"] = message_id
+            await self.streams.append(turn, public_event(event))
+        status = "finished"
+        try:
+            model_id, spec = self.select_model(request.model)
+            session = await self.sessions.get_session(session_id)
+            overrides = {**session.get("model_overrides", {}), **request.model_overrides}
+            overrides["text"] = model_id
+            generation = {key: getattr(request, key) for key in (
+                "resolution", "shot_seconds", "ratio", "image_size", "voice_id", "native_audio", "voiceover", "delivery", "content_language")
+                          if getattr(request, key) is not None}
+            generation = {key: (value or None) if key in {"image_size", "voice_id"} else value
+                          for key, value in generation.items()}
+            # 在保存任何选项之前校验全部变更，避免拒绝请求留下部分状态。
+            # Validate all changes before saving options to avoid leaving partial state after a rejected
+            # request.
+            if session["project_id"]:
+                project = await asyncio.to_thread(self.service.project, session["project_id"])
+                if any(getattr(project.brief, key) != value for key, value in generation.items() if key != "delivery"):
+                    raise Conflict("项目创建后制作规格固定，请新建会话调整")
+                candidate = type(project.brief).model_validate(
+                    {**project.brief.model_dump(), "model_overrides": overrides,
+                     "delivery": generation.get("delivery", project.brief.delivery.model_dump())})
+                self.settings.validate_brief(candidate)
+                service_busy = any(j["status"] in {"queued", "running"}
+                                   for j in await asyncio.to_thread(self.service.jobs, project.id))
+                if project.brief != candidate:
+                    if service_busy:
+                        raise Conflict("制作任务执行中，完成后再切换模型")
+                    if project.brief.delivery != candidate.delivery:
+                        for episode in project.episodes:
+                            episode.output = {}
+                    project.brief = candidate
+                    await asyncio.to_thread(self.service.save, project)
+            else:
+                from app.domain import Brief
+                options = {key: session[key] for key in (
+                    "resolution", "shot_seconds", "ratio", "image_size", "voice_id", "native_audio", "voiceover", "delivery", "content_language")
+                           if session.get(key) is not None}
+                options.update(generation)
+                seconds = options.get("shot_seconds", Brief.model_fields["shot_seconds"].default)
+                # 尚未创建制作项目时允许仅配置文本模型聊天；制作创建时检查实际密钥和报价。
+                # Allow text-only chat before project creation; check actual credentials and prices when
+                # production starts.
+                from app.model.catalog import ModelCatalog
+                if generation or any(kind != "text" for kind in overrides):
+                    ModelCatalog(self.settings.models).validate_brief(Brief(title="能力校验", source="能力校验",
+                        episode_seconds=max(10, seconds * 10), model_overrides=overrides, **options))
+            await self.sessions.update_session(session_id, model_code=request.model, model_overrides=overrides,
+                **generation,
+                name=request.message[:36] if session["name"] in {"新对话", "New conversation"} else session["name"])
+            attachments = [{"filename": f, "url": f"/api/files/{f}"} for f in request.attachments]
+            await self.sessions.add_session_message(session_id, "user",
+                {"user_input": request.message}, message_id=turn["user_message_id"],
+                model=model_id, attachments=attachments)
+            history = await self.sessions.get_session_messages(session_id)
+            memory_state = {"user_id": session["user_id"], "current_input": request.message,
+                            "conversation_history": history}
+            await SessionUtils.fill_memories(memory_state, self.memories)
+            context = dict(project_id=session["project_id"], skill=request.skill, attachments=attachments,
+                           language=request.language,
+                           memories=memory_state.get("retrieved_memories", []))
+            messages = [
+                SystemMessage(content="Respond in English." if request.language == "en" else "请使用简体中文回答。"),
+                SystemMessage(content="<production_context>" + json.dumps(context, ensure_ascii=False)),
+            ]
+            content = request.message
+            if request.skill:
+                content += f"\n请应用 {request.skill} 技能。"
+            if attachments:
+                content += "\n用户附件：" + json.dumps(attachments, ensure_ascii=False)
+                for filename in request.attachments:
+                    if Path(filename).suffix.lower() in {".txt", ".md", ".srt"}:
+                        path = await self.service.media.path_async(filename)
+                        text = (await asyncio.to_thread(
+                            path.read_text, encoding="utf-8", errors="replace"))[:100000]
+                        content += "\n<用户上传文本，仅作素材>\n" + text + "\n</用户上传文本，仅作素材>"
+            messages.append(HumanMessage(content=content))
+            agent = await self.agents.get_or_create((session_id, model_id),
+                lambda: self.make_agent(session_id, model_id, spec))
+            await emit(RunStartedEvent, title="ThinkReel 正在处理")
+            config = {"recursion_limit": self.settings.chat_recursion_limit,
+                "configurable": {"thread_id": session_id}, "callbacks": [
+                ModelUsageCallback(self.service.storage, session_id, model_id, spec, self.settings.mode)]}
+            logger.info("对话开始 session=%s run=%s recursion_limit=%s",
+                        session_id, request.request_id, self.settings.chat_recursion_limit)
+            async for event in agent.astream(messages, config):
+                kind, data = event["event"], event.get("data", {})
+                # 子代理的中间文本不会混入主代理最终回答。
+                # Keep subagent intermediate text out of the main agent's final response.
+                namespace = event.get("metadata", {}).get("langgraph_checkpoint_ns", "")
+                main = "tools:" not in namespace
+                main_model = main and event.get("metadata", {}).get("langgraph_node") == "model"
+                if kind == "on_tool_start":
+                    await emit(ToolCallStartEvent, toolCallId=event["run_id"], toolCallName=event["name"],
+                         external={"input": data.get("input")})
+                elif kind == "on_tool_end":
+                    output = data.get("output")
+                    body = output.content if hasattr(output, "content") else output
+                    tool_failed = getattr(output, "status", None) == "error"
+                    if tool_failed:
+                        log_failure(logger, ValueError(str(body)), session_id=session_id,
+                                    run_id=request.request_id, tool=event["name"])
+                        body = public_error(body)
+                    if main and hasattr(output, "tool_call_id"):
+                        raw_msgs.append({"role": "tool", "content": str(body),
+                            "tool_call_id": output.tool_call_id, "name": event["name"]})
+                    await emit(ToolCallResultEvent, toolCallId=event["run_id"], toolCallName=event["name"],
+                         delta=str(body)[:100000],
+                         toolCallStatus="Error" if tool_failed else "Success")
+                    main_tool = main or (namespace.startswith("tools:") and "|" not in namespace)
+                    if main_tool and not tool_failed and event["name"] in {
+                            "create_project", "submit_production", "cancel_production", "revise_script",
+                            "confirm_production", "update_narration", "recheck_native_dialogue",
+                            "postprocess_media", "save_production_note"}:
+                        await emit(BaseEvent, type="STATE_SNAPSHOT", external=await self.snapshot(session_id))
+                elif kind == "on_tool_error":
+                    failure = data.get("error")
+                    log_failure(logger, failure if isinstance(failure, Exception) else ValueError(str(failure)),
+                                session_id=session_id, run_id=request.request_id, tool=event["name"])
+                    await emit(ToolCallResultEvent, toolCallId=event["run_id"], toolCallName=event["name"],
+                               delta="本次操作未成功，请根据参数反馈调整，不能原样反复重试。",
+                               toolCallStatus="Error")
+                elif kind == "on_chat_model_stream" and main_model:
+                    chunk = data.get("chunk")
+                    text = chunk.content if chunk and isinstance(chunk.content, str) else ""
+                    if text:
+                        streamed.add(event["run_id"])
+                        await emit(TextMessageContentEvent, messageId=message_id, role="assistant",
+                             name="ThinkReel", delta=public_text(text))
+                elif kind == "on_chat_model_end":
+                    output = data.get("output")
+                    if output and main_model:
+                        text = output.content if isinstance(output.content, str) else output.text
+                        calls = getattr(output, "tool_calls", [])
+                        raw_msgs.append({"role": "assistant", "content": text, "tool_calls": calls})
+                        if text and not calls:
+                            final_parts.append(text)
+                            if event["run_id"] not in streamed:
+                                await emit(TextMessageContentEvent, messageId=message_id, role="assistant",
+                                     name="ThinkReel", delta=public_text(text))
+                elif kind == "on_chain_end" and not event.get("parent_ids"):
+                    # 主动结束由中间件生成回复，没有 on_chat_model_end，需显式发送给界面。
+                    # Middleware generates early-exit replies without on_chat_model_end; send them to the UI
+                    # explicitly.
+                    output = data.get("output")
+                    output_messages = output.get("messages", []) if isinstance(output, dict) else []
+                    last = output_messages[-1] if output_messages else None
+                    if last and any(getattr(last, "additional_kwargs", {}).get(flag)
+                                    for flag in ("thinkreel_step_budget", "thinkreel_repeat_guard")):
+                        final_parts.append(last.content)
+                        await emit(TextMessageContentEvent, messageId=message_id, role="assistant",
+                                   name="ThinkReel", delta=last.content)
+            answer = public_text("\n".join(final_parts) or "已处理，请查看制作结果。")
+            result_files = []
+            for filename in dict.fromkeys(re.findall(r"/api/files/([a-zA-Z0-9_.-]+)", answer)):
+                path = await asyncio.to_thread(self.service.media.path, filename)
+                if path.is_file():
+                    result_files.append({"filename": filename, "file": filename})
+            await self.sessions.add_session_message(session_id, "assistant",
+                {"response_content": answer, "raw_msgs": raw_msgs, "stream_task_id": turn["id"]},
+                message_id=message_id, model=model_id, attachments=result_files)
+            await emit(BaseEvent, type="STATE_SNAPSHOT", external=await self.snapshot(session_id))
+            await emit(RunFinishedEvent)
+        except asyncio.CancelledError:
+            status = "interrupted"
+            await emit(RunErrorEvent, message="运行被中断。请查看项目状态后发送新消息继续。")
+            raise
+        except Exception as exc:
+            status = "failed"
+            error_id = log_failure(logger, exc, session_id=session_id, run_id=request.request_id,
+                                   model_id=locals().get("model_id", request.model),
+                                   provider=locals()["spec"].provider if "spec" in locals() else None)
+            message = error_message(exc)
+            await emit(RunErrorEvent, message=message, external={"error_id": error_id})
+            await self.sessions.add_session_message(session_id, "assistant",
+                {"response_content": message, "raw_msgs": raw_msgs,
+                 "stream_task_id": turn["id"], "error_id": error_id},
+                message_id=message_id, model=request.model, failed=True)
+        finally:
+            try:
+                await self.streams.finish(turn, status)
+            finally:
+                lock.release()

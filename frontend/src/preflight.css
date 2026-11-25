@@ -1,0 +1,26 @@
+/*!
+ * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-ThinkReel-Commercial
+ * Copyright (c) 2026 ThinkReel
+ */
+
+.preflight-report,
+.preflight-overview {
+  margin: 16px 0;
+  padding: 14px 16px;
+  border: 1px solid var(--line, #303137);
+  border-left: 3px solid #71879a;
+  border-radius: 8px;
+  background: var(--surface, #f6f8fa);
+  font-size: 13px;
+  line-height: 1.65;
+}
+.preflight-report.passed { border-left-color: #398465; }
+.preflight-report.blocked { border-left-color: #bd6b40; }
+.preflight-report p,
+.preflight-overview p { margin: 6px 0 0; overflow-wrap: anywhere; }
+.preflight-problem { display: block; margin-top: 4px; color: #e7a482; }
+.quality-recovery { margin: 18px 0; padding: 18px; border: 1px solid #665339; border-left: 3px solid #d5aa6b; border-radius: 10px; background: #24211c; color: #e6e1d8; }
+.quality-recovery-heading { display: flex; justify-content: space-between; gap: 12px; }
+.quality-recovery-heading span { font-size: 12px; color: #b5a78f; }
+.quality-recovery-item { margin: 14px 0; padding-top: 12px; border-top: 1px solid #453d31; }
+.quality-recovery-item p { overflow-wrap: anywhere; font-size: 13px; line-height: 1.6; margin: 8px 0; }

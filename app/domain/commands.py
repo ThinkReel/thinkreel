@@ -1,0 +1,108 @@
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-ThinkReel-Commercial
+# Copyright (c) 2026 ThinkReel
+
+"""制作操作命令，独立于传输协议。
+
+Production operation commands independent of transport protocols.
+"""
+from typing import Literal
+from pydantic import Field, model_validator
+from app.domain.values import Schema, Stage
+
+
+class Submit(Schema):
+    stage: Stage
+    episode_numbers: list[int] = Field(default_factory=list, max_length=100)
+    storyboard_operation: Literal["repair"] | None = None
+    confirm_after_repair: bool = False
+    reexport: Literal[True] | None = None
+
+    @model_validator(mode="after")
+    def storyboard_only(self):
+        if self.reexport and self.stage != Stage.EDIT:
+            raise ValueError("重新合成仅适用于剪辑导出阶段")
+        if self.storyboard_operation and self.stage != Stage.STORYBOARD:
+            raise ValueError("分镜调整仅适用于分镜阶段")
+        if self.confirm_after_repair and self.storyboard_operation != "repair":
+            raise ValueError("自动确认仅适用于分镜修复")
+        return self
+
+
+class Decision(Schema):
+    approved: bool
+    feedback: str = Field(default="", max_length=4000)
+    visual_prompt: str | None = Field(default=None, min_length=1, max_length=8000)
+    invariants: str | None = Field(default=None, max_length=4000)
+    allow_paid_retry: bool = False
+
+
+class SelectScript(Schema):
+    candidate_id: str
+
+
+class ScriptRevision(Schema):
+    candidate_id: str
+    feedback: str = Field(min_length=1, max_length=4000)
+    episode_numbers: list[int] = Field(default_factory=list, max_length=100)
+
+    @model_validator(mode="after")
+    def nonblank(self):
+        self.feedback = self.feedback.strip()
+        if not self.feedback:
+            raise ValueError("请填写剧本修改要求")
+        return self
+
+
+class Recovery(Schema):
+    episode_number: int | None = None
+    shot_id: str | None = None
+    task_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,150}$")
+
+
+class CheckVideo(Schema):
+    task_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,150}$")
+
+
+class Cue(Schema):
+    start: float = Field(ge=0, allow_inf_nan=False)
+    end: float = Field(gt=0, allow_inf_nan=False)
+    text: str = Field(min_length=1, max_length=2000)
+
+    @model_validator(mode="after")
+    def check(self):
+        if self.end <= self.start:
+            raise ValueError("字幕结束时间必须晚于开始时间")
+        return self
+
+
+class PostProcess(Schema):
+    operation: Literal["subtitles", "extract_audio", "normalize_audio", "mix_audio"]
+    input_file: str
+    audio_file: str | None = None
+    cues: list[Cue] = Field(default_factory=list, max_length=10000)
+    burn: bool = False
+    volume: float = Field(default=0.2, ge=0, le=2, allow_inf_nan=False)
+
+
+class DialogueReview(Schema):
+    # None 重跑本地 ASR；[] 为试听确认无台词。
+    # None reruns local ASR; [] confirms by listening that there is no dialogue.
+    cues: list[Cue] | None = Field(default=None, max_length=1000)
+    review_note: str = Field(default="", max_length=2000)
+
+
+class Retry(Schema):
+    allow_paid_retry: bool = False
+
+
+class ImportReference(Schema):
+    url: str = Field(max_length=4000)
+    allow_paid_retry: bool = False
+
+
+class BudgetUpdate(Schema):
+    budget_cny: float = Field(gt=0, le=100000, allow_inf_nan=False)
+
+
+class NarrationUpdate(Schema):
+    narration: str = Field(max_length=200)

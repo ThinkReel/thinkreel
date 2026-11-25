@@ -1,0 +1,710 @@
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-ThinkReel-Commercial
+# Copyright (c) 2026 ThinkReel
+
+"""项目操作与制作服务入口；阶段执行和模型调用分别维护。
+
+Project operations and production service entry point; maintain stage execution and model calls
+separately.
+"""
+from app.server.service.generation_service import GenerationOperations
+from app.server.service.production_stages import StageOperations
+from app.server.service.narration_service import NarrationOperations
+from app.server.service.video_recovery_service import VideoRecoveryOperations
+from app.server.service.creative_quality_service import CreativeQualityOperations
+from app.server.service.production_preflight_service import ProductionPreflightOperations
+from app.server.service.subtitle_service import SubtitleOperations
+from app.domain.narration import estimate_narration, needs_voice, voice_window
+from app.media.transcription import NativeTranscriber
+from app.server.service.audio_export_service import AudioExportOperations
+from app.server.service.speech_plan_service import SpeechPlanOperations
+from app.server.service.script_revision_service import ScriptRevisionOperations
+from app.server.service.image_recovery_service import ImageRecoveryOperations
+from app.server.service.storyboard_capability_service import StoryboardCapabilityOperations
+from app.domain.errors import Pending as Pending
+from datetime import datetime, timezone
+import json
+
+from app.domain import Brief, Episode, Project, Stage, uid
+from app.media.processor import Media
+from app.persistence.local_store import Conflict
+from app.server.service.media_service import MediaRegistry
+from app.persistence.production_store import production_store
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def artifact_changes(previous, current):
+    """只保留变动的制作字段，避免每次保存镜头时复制全剧和文本缓存。
+
+    Retain only changed production fields to avoid copying the whole script and text cache on every
+    shot save.
+    """
+    changes, removed = {}, []
+
+    def walk(old, new, path):
+        if old == new:
+            return
+        if isinstance(old, dict) and isinstance(new, dict):
+            for key in new:
+                target = path + [key]
+                if key not in old:
+                    changes["/".join(target)] = new[key]
+                else:
+                    walk(old[key], new[key], target)
+            removed.extend("/".join(path + [key]) for key in old if key not in new)
+        elif isinstance(old, list) and isinstance(new, list):
+            for index, value in enumerate(new):
+                target = path + [str(index)]
+                if index < len(old):
+                    walk(old[index], value, target)
+                else:
+                    changes["/".join(target)] = value
+            removed.extend("/".join(path + [str(i)]) for i in range(len(old) - 1, len(new) - 1, -1))
+        else:
+            changes["/".join(path)] = new
+
+    excluded = {"text_cache", "ledger", "revision", "reserved_cny"}
+    walk({k: v for k, v in previous.items() if k not in excluded},
+         {k: v for k, v in current.items() if k not in excluded}, [])
+    return {"changes": changes, "removed": removed}
+
+
+class ProductionService(GenerationOperations, StageOperations, NarrationOperations, VideoRecoveryOperations,
+                        CreativeQualityOperations, ProductionPreflightOperations, SubtitleOperations, AudioExportOperations,
+                        SpeechPlanOperations, ScriptRevisionOperations, StoryboardCapabilityOperations, ImageRecoveryOperations):
+    def __init__(self, storage, settings):
+        self.storage = production_store(storage, settings)
+        self.settings = settings
+        root = (settings.persistence.media_path or settings.data_dir / "media")
+        self.media = Media(root)
+        self.media.registry = MediaRegistry(self.media.root, self.storage, settings.persistence.media)
+        self.transcriber = NativeTranscriber(settings.data_dir / "models/whisper")
+
+    def list_projects(self):
+        return self.storage.project_summaries()
+
+    def clone(self, id):
+        brief = self.project(id).brief.model_copy(deep=True)
+        brief.title = brief.title[:110] + "（新版本）"
+        return self.create(brief)
+
+    def notes(self, id):
+        self.project(id)
+        return self.storage.query("production_notes", filters={"project_id": id})
+
+    def latest_strategy(self, id, before=None):
+        notes = self.storage.query("production_notes", filters={"project_id": id, "kind": "strategy"})
+        if before:
+            notes = [n for n in notes if n.get("created_at", "") <= before]
+        return max(notes, key=lambda n: (n.get("created_at", ""), n["id"])) if notes else None
+
+    def script_strategy_changed(self, id):
+        """比较实际剧本任务开始时的完整策略；空跑任务不能成为新基线。
+
+        Compare the complete strategy at actual script-task start; empty tasks cannot establish a new
+        baseline.
+        """
+        jobs = [j for j in self.jobs(id)
+                if j["stage"] in {Stage.SCRIPT.value, Stage.AUTO.value}
+                and j.get("payload", {}).get("script_operation") != "revise"]
+        generating = [j for j in jobs if any("编写第" in e.get("message", "") for e in j.get("events", []))]
+        baseline = min(generating or jobs, key=lambda j: (j["created_at"], j["id"])) if jobs else None
+        if not baseline:
+            return False
+        latest = self.latest_strategy(id)
+        original = self.latest_strategy(id, baseline["created_at"])
+        return bool(latest) and latest.get("content") != (original.get("content") if original else None)
+
+    def new_script_version(self, id):
+        """继承制作要求和最新完整策略，旧产物与费用留在原项目。
+
+        Inherit production requirements and the latest complete strategy; old artifacts and costs remain
+        in the original project.
+        """
+        strategy = self.latest_strategy(id)
+        project = self.clone(id)
+        if strategy:
+            self.save_note(project.id, "strategy", strategy["content"])
+        return project
+
+    def creative_notes(self, id, before=None):
+        """最近一份内容策略供后台创作使用；限制长度，保留显式截断标记。
+
+        Use the latest content strategy for background creation; bound its length and retain an explicit
+        truncation marker.
+        """
+        note = self.latest_strategy(id, before)
+        if not note:
+            return []
+        content = note.get("content")
+        content = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+        return [{"id": note["id"], "content": content[:8000], "truncated": len(content) > 8000}]
+
+    async def import_reference(self, id, asset_id, url, allow_paid_retry=False):
+        project = self.project(id)
+        self.editable(project)
+        self.unproduced(project)
+        self.check_asset_reset(self.asset(project, asset_id), allow_paid_retry)
+        reference = await self.media.download(url, ".png")
+        project = self.project(id)
+        self.editable(project)
+        self.unproduced(project)
+        asset = self.asset(project, asset_id)
+        self.check_asset_reset(asset, allow_paid_retry)
+        asset.reference = {**reference, "status": "ready", "imported": True}
+        asset.approved = False
+        asset.variants = []
+        for episode in project.episodes:
+            episode.shots = []
+            episode.storyboard_draft = {}
+            episode.storyboard_approved = False
+        self.save(project)
+        return project
+
+    def project(self, id):
+        return Project.model_validate(self.storage.get("projects", id))
+
+    def save(self, project, extra_writes=()):
+        expected = project.revision
+        project.revision += 1
+        body = project.model_dump()
+        if hasattr(self.storage, "commit"):
+            # 制作修订与中间产物清单同事务保存；供应商请求和账本也在快照内。
+            # Save production revisions and intermediate artifact manifests in one transaction; snapshots also
+            # include provider requests and ledgers.
+            previous = self.storage.get("projects", project.id)
+            snapshot = {"id": f"{project.id}:{project.revision}", "revision": 0,
+                        "project_id": project.id, "project_revision": project.revision,
+                        "base_revision": expected, "created_at": now(),
+                        "content": artifact_changes(previous, body)}
+            writes = [("projects", body, expected), ("artifacts", snapshot, None), *extra_writes]
+            try:
+                self.storage.get("artifacts", f"{project.id}:{expected}")
+            except KeyError:
+                # 旧版本项目第一次修订时补上基线，后续增量有完整起点。
+                # Add a baseline on the first revision of legacy projects to give later increments a complete
+                # starting point.
+                baseline = {"id": f"{project.id}:{expected}", "revision": 0,
+                            "project_id": project.id, "project_revision": expected,
+                            "base_revision": None, "created_at": now(), "content": artifact_changes({}, previous)}
+                writes.append(("artifacts", baseline, None))
+            self.storage.commit(writes)
+        else:
+            if extra_writes:
+                raise ValueError("恢复任务需要事务存储")
+            self.storage.save("projects", body, expected)
+
+    def artifacts(self, id):
+        """按项目返回不可变增量修订，初始快照加变更路径可追溯中间产物。
+
+        Return immutable incremental revisions per project; the initial snapshot and changed paths trace
+        intermediate artifacts.
+        """
+        self.project(id)
+        return sorted(self.storage.query("artifacts", filters={"project_id": id}),
+                      key=lambda a: a.get("project_revision", 0))
+
+    def save_note(self, id, kind, content):
+        self.project(id)
+        note = {"id": uid(), "revision": 0, "project_id": id,
+                "kind": kind, "content": content, "created_at": now()}
+        self.storage.save("production_notes", note)
+        return note
+
+    def create(self, brief: Brief):
+        self.settings.validate_brief(brief)
+        project = Project(brief=brief, mode=self.settings.mode)
+        body = project.model_dump()
+        if hasattr(self.storage, "commit"):
+            snapshot = {"id": f"{project.id}:0", "revision": 0, "project_id": project.id,
+                        "project_revision": 0, "base_revision": None,
+                        "created_at": now(), "content": artifact_changes({}, body)}
+            self.storage.commit([("projects", body, None), ("artifacts", snapshot, None)])
+        else:
+            self.storage.save("projects", body)
+        return project
+
+    def jobs(self, project_id=None):
+        return (self.storage.query("jobs", filters={"project_id": project_id}) if project_id
+                else self.storage.list("jobs"))
+
+    def pending_jobs(self):
+        return self.storage.query("jobs", filters={"status": "queued"})
+
+    def running_jobs(self):
+        return self.storage.query("jobs", filters={"status": "running"})
+
+    def editable(self, project):
+        if any(j["status"] in {"queued", "running"} for j in self.jobs(project.id)):
+            raise Conflict("项目有任务执行中，请等待完成或取消任务")
+
+    @staticmethod
+    def unproduced(project):
+        if any(s.remote or s.clip or s.voice for e in project.episodes for s in e.shots):
+            raise Conflict("项目已进入视频制作；修改剧本或素材请复制为新项目，以保存已生成作品")
+
+    def select_script(self, id, candidate_id):
+        project = self.project(id)
+        self.editable(project)
+        self.unproduced(project)
+        candidate = next((s for s in project.candidates if s.id == candidate_id), None)
+        if not candidate:
+            raise ValueError("剧本候选不存在")
+        self.validate_scripts(project, [candidate])
+        project.selected_script = candidate_id
+        project.script_draft = {}
+        project.episodes = [Episode(script=e) for e in candidate.episodes]
+        project.assets = []
+        self.save(project)
+        return project
+
+    def import_script(self, id, candidate):
+        project = self.project(id)
+        self.editable(project)
+        self.unproduced(project)
+        self.validate_scripts(project, [candidate])
+        project.candidates = [candidate]
+        project.script_draft = {}
+        self.save(project)
+        return self.select_script(id, candidate.id)
+
+    @staticmethod
+    def validate_scripts(project, candidates):
+        ids = [c.id for c in candidates]
+        if len(set(ids)) != len(ids):
+            raise ValueError("候选剧本 id 必须唯一")
+        for candidate in candidates:
+            if [e.number for e in candidate.episodes] != list(range(1, project.brief.episodes + 1)):
+                raise ValueError("剧本集数或连续编号不符合项目要求")
+
+    def decide_asset(self, id, asset_id, decision):
+        project = self.project(id)
+        self.editable(project)
+        self.unproduced(project)
+        asset = self.asset(project, asset_id)
+        if decision.approved and (not asset.reference or asset.reference.get("status") != "ready"):
+            raise ValueError("请先生成或导入可用的关键参考素材")
+        if not decision.approved:
+            self.check_asset_reset(asset, decision.allow_paid_retry)
+            if decision.visual_prompt is not None:
+                if not decision.visual_prompt.strip():
+                    raise ValueError("请填写素材画面描述")
+                asset.visual_prompt = decision.visual_prompt.strip()
+            if decision.invariants is not None:
+                asset.invariants = decision.invariants.strip()
+        asset.approved = decision.approved
+        asset.feedback = decision.feedback
+        if not decision.approved:
+            asset.reference = {}
+            asset.variants = []
+        for episode in project.episodes:
+            episode.shots = []
+            episode.storyboard_draft = {}
+            episode.storyboard_approved = False
+        self.save(project)
+        return project
+
+    @staticmethod
+    def check_asset_reset(asset, allow_paid_retry):
+        if any(record.get("status") == "submitting" for record in [asset.reference, *asset.variants]):
+            if not allow_paid_retry:
+                raise Conflict("图片原请求结果待核实；请核实后勾选允许重置，重新生成可能重复付费")
+
+    def import_asset(self, id, asset_id, url, allow_paid_retry=False):
+        project = self.project(id)
+        self.editable(project)
+        self.unproduced(project)
+        from urllib.parse import urlparse
+        if urlparse(url).scheme != "https":
+            raise ValueError("参考素材须为可由供应商访问的 HTTPS 图片 URL")
+        asset = self.asset(project, asset_id)
+        self.check_asset_reset(asset, allow_paid_retry)
+        asset.reference = {"url": url, "status": "ready", "imported": True}
+        asset.approved = False
+        asset.variants = []
+        for episode in project.episodes:
+            episode.shots = []
+            episode.storyboard_draft = {}
+            episode.storyboard_approved = False
+        self.save(project)
+        return project
+
+    @staticmethod
+    def asset(project, asset_id):
+        for asset in project.assets:
+            if asset.id == asset_id:
+                return asset
+        raise ValueError("素材不存在")
+
+    @staticmethod
+    def episode(project, number):
+        for episode in project.episodes:
+            if episode.script.number == number:
+                return episode
+        raise ValueError("分集不存在")
+
+    def decide_storyboard(self, id, number, decision):
+        project = self.project(id)
+        self.editable(project)
+        episode = self.episode(project, number)
+        if any(s.remote or s.clip or s.voice for s in episode.shots):
+            raise Conflict("该集已进入视频制作，修改整体分镜请创建新版本")
+        self.validate_plan(project, episode.shots)
+        if decision.approved:
+            self.validate_storyboard_capabilities(project, episode.shots)
+            _, spec = self.settings.choose("video", project.brief)
+            for shot in episode.shots:
+                self.compile_speech_prompt(project, shot, spec, shot.video_prompt)
+        episode.storyboard_approved = decision.approved
+        episode.storyboard_draft = {}
+        if not decision.approved:
+            episode.shots = []
+        self.save(project)
+        return project
+
+    def request_storyboard_confirmation(self, id, number, key):
+        """用户确认后自动修复技术冲突，合格分镜立即确认。
+
+        After user confirmation, automatically repair technical conflicts and immediately confirm valid
+        storyboards.
+        """
+        from app.domain import Decision, Submit
+
+        if not key or len(key) > 150:
+            raise ValueError("请提供 1–150 字符的 Idempotency-Key")
+        request = Submit(stage=Stage.STORYBOARD, episode_numbers=[number],
+                         storyboard_operation="repair", confirm_after_repair=True)
+        payload = request.model_dump(mode="json", exclude_none=True)
+        for job in self.jobs(id):
+            if job["key"] == key:
+                if job["payload"] != payload:
+                    raise Conflict("同一幂等键不能提交不同任务")
+                return self.project(id), job
+        project = self.project(id)
+        self.editable(project)
+        episode = self.episode(project, number)
+        if any(s.remote or s.clip or s.voice for s in episode.shots):
+            raise Conflict("该集已进入视频制作，修改整体分镜请创建新版本")
+        self.validate_plan(project, episode.shots)
+        # 模型配置不可用不属于可通过修改内容修复的问题。
+        # Unavailable model configuration cannot be fixed by editing content.
+        self.settings.choose("video", project.brief)
+        if self.storyboard_readiness(project, episode)["status"] == "blocked":
+            return project, self.submit(id, request, key)
+        return self.decide_storyboard(id, number, Decision(approved=True)), None
+
+    def replace_storyboard(self, id, number, plan):
+        project = self.project(id)
+        self.editable(project)
+        episode = self.episode(project, number)
+        if any(s.remote or s.clip or s.voice for s in episode.shots):
+            raise Conflict("该集已进入视频制作，修改整体分镜请创建新版本")
+        self.validate_plan(project, plan.shots)
+        self.validate_storyboard_capabilities(project, plan.shots)
+        self.validate_storyboard_speech(project, episode, plan.shots)
+        for shot in plan.shots:
+            shot.video_prompt, shot.request, shot.remote, shot.clip, shot.voice = "", {}, {}, {}, {}
+            shot.dialogue_check, shot.preflight = {}, {}
+            shot.narration_timing = estimate_narration(shot.narration, voice_window(shot))
+        episode.shots = plan.shots
+        episode.storyboard_draft = {}
+        episode.storyboard_approved = False
+        self.save(project)
+        return project
+
+    @staticmethod
+    def validate_plan(project, shots, start=1, count=None):
+        count = count or project.brief.episode_seconds // project.brief.shot_seconds
+        if len(shots) != count or [s.order for s in shots] != list(range(start, start + count)):
+            raise ValueError("分镜数量或顺序不符合项目目标时长")
+        if len({s.id for s in shots}) != len(shots):
+            raise ValueError("镜头 id 必须唯一")
+        assets = {a.id for a in project.assets if a.approved}
+        for index_in_plan, shot in enumerate(shots):
+            if shot.continuity == "continue":
+                if shot.order == 1:
+                    raise ValueError("首镜不能延续上一镜，请将 continuity 设为 cut")
+                if not shot.start_state or not shot.end_state:
+                    raise ValueError("连续动作镜头必须填写起止状态")
+                if index_in_plan:
+                    previous = shots[index_in_plan - 1]
+                    if shot.start_state != previous.end_state or set(shot.asset_ids) != set(previous.asset_ids):
+                        raise ValueError("连续动作镜头必须承接上一镜结束状态并保持素材一致")
+            if shot.duration != project.brief.shot_seconds:
+                raise ValueError("分镜时长不符合模型支持范围")
+            if not set(shot.asset_ids).issubset(assets):
+                raise ValueError("分镜引用了未确认或不存在的素材")
+            if set(shot.asset_variants) - set(shot.asset_ids):
+                raise ValueError("变体选择必须属于镜头引用素材")
+            for aid, index in shot.asset_variants.items():
+                asset = next(a for a in project.assets if a.id == aid)
+                if index < 0 or index >= len(asset.variants) or asset.variants[index].get("status") != "ready":
+                    raise ValueError("镜头选择的素材变体不存在或未生成")
+
+    def validate_stage(self, project, stage, numbers):
+        if stage in {Stage.AUTO, Stage.OPTIMIZE}:
+            if numbers:
+                for number in numbers:
+                    self.episode(project, number)
+            return
+        if stage == Stage.SCRIPT:
+            if project.selected_script:
+                raise ValueError("剧本已选择；重写请复制为新项目")
+            return
+        if not project.selected_script:
+            raise ValueError("请先选择或导入剧本")
+        if stage == Stage.DISCOVER:
+            self.unproduced(project)
+            return
+        if not project.assets:
+            raise ValueError("请先挖掘角色、场景与隐喻素材")
+        if stage == Stage.REFERENCES:
+            self.unproduced(project)
+            return
+        if not all(a.approved for a in project.assets):
+            raise ValueError("所有关键素材必须逐项确认后才能继续")
+        if stage == Stage.VARIANTS:
+            self.unproduced(project)
+            return
+        if not all(len(a.variants) == project.brief.variants_per_asset
+                   and all(v.get("status") == "ready" for v in a.variants) for a in project.assets):
+            raise ValueError("请先生成全量变体素材")
+        for number in numbers:
+            episode = self.episode(project, number)
+            if stage == Stage.STORYBOARD:
+                if any(s.remote or s.clip for s in episode.shots):
+                    raise ValueError("已生成镜头不能重做分镜")
+                continue
+            self.validate_plan(project, episode.shots)
+            if not episode.storyboard_approved:
+                raise ValueError(f"第 {number} 集分镜尚未确认")
+            if stage in {Stage.VIDEO, Stage.VOICE, Stage.EDIT} and not all(s.request for s in episode.shots):
+                raise ValueError("请先生成可执行视频提示词")
+            if stage == Stage.EDIT and not all(s.clip for s in episode.shots):
+                raise ValueError("请先完成所有镜头视频")
+            if stage == Stage.VOICE and not project.brief.voiceover:
+                raise ValueError("项目未启用配音")
+
+    def submit(self, id, request, idempotency_key):
+        if request.stage == Stage.POSTPROCESS:
+            raise ValueError("后处理请使用 postprocess 接口")
+        project = self.project(id)
+        payload = request.model_dump(mode="json", exclude_none=True)
+        if not idempotency_key or len(idempotency_key) > 150:
+            raise ValueError("请提供 1–150 字符的 Idempotency-Key")
+        for existing in self.jobs(id):
+            if existing["key"] == idempotency_key:
+                if existing["payload"] != payload:
+                    raise Conflict("同一幂等键不能提交不同任务")
+                return existing
+        self.editable(project)
+        numbers = request.episode_numbers or [e.script.number for e in project.episodes]
+        if len(set(numbers)) != len(numbers):
+            raise ValueError("分集编号不能重复")
+        if request.stage in {Stage.SCRIPT, Stage.DISCOVER, Stage.REFERENCES, Stage.VARIANTS} and request.episode_numbers:
+            raise ValueError("此阶段属于全剧制作，不支持限定分集")
+        self.validate_stage(project, request.stage, numbers)
+        if request.storyboard_operation:
+            for number in numbers:
+                episode = self.episode(project, number)
+                self.validate_plan(project, episode.shots)
+                if any(s.remote or s.clip or s.voice for s in episode.shots):
+                    raise ValueError("已进入视频制作的分镜不能调整声音方案")
+        job = {"id": uid(), "revision": 0, "project_id": id, "key": idempotency_key,
+               "payload": payload, "stage": request.stage.value, "episode_numbers": numbers,
+               "status": "queued", "created_at": now(), "updated_at": now(),
+               "cancel_requested": False, "error": "", "events": []}
+        self.storage.save("jobs", job)
+        return job
+
+    def submit_post(self, id, request, key):
+        project = self.project(id)
+        if not key or len(key) > 150:
+            raise ValueError("请提供有效 Idempotency-Key")
+        payload = request.model_dump(mode="json")
+        for existing in self.jobs(id):
+            if existing["key"] == key:
+                if existing["payload"] != payload:
+                    raise Conflict("同一幂等键不能提交不同任务")
+                return existing
+        self.editable(project)
+        # 提交阶段只校验路径；实际云恢复由异步媒体执行阶段负责。
+        # Submission validates paths only; asynchronous media execution handles actual cloud recovery.
+        self.media.local_path(request.input_file)
+        job = {"id": uid(), "revision": 0, "project_id": id, "key": key, "payload": payload,
+               "stage": Stage.POSTPROCESS.value, "episode_numbers": [], "status": "queued",
+               "created_at": now(), "updated_at": now(), "cancel_requested": False, "error": "", "events": []}
+        self.storage.save("jobs", job)
+        return job
+
+    def update_budget(self, id, budget):
+        project = self.project(id)
+        self.editable(project)
+        if budget < project.reserved_cny:
+            raise ValueError("新预算不能低于已经预留的费用")
+        project.brief.budget_cny = budget
+        self.save(project)
+        return project
+
+    def update_narration(self, id, number, shot_id, narration):
+        project = self.project(id)
+        self.editable(project)
+        if not project.brief.voiceover:
+            raise ValueError("仅后期配音项目可以单独修改旁白")
+        episode = self.episode(project, number)
+        shot = next((s for s in episode.shots if s.id == shot_id), None)
+        if not shot:
+            raise ValueError("镜头不存在")
+        if shot.voice.get("status") == "submitting":
+            raise ValueError("配音提交结果待核实，请先核实后再修改旁白")
+        if narration == shot.narration:
+            return project
+        shot.narration, shot.voice = narration, {}
+        self.sync_voice_plan(shot)
+        shot.narration_timing = estimate_narration(narration, voice_window(shot))
+        for item in episode.shots:
+            item.preflight = {}
+        episode.preflight = {}
+        episode.output = {}
+        self.save(project)
+        return project
+
+    def save_job(self, job):
+        revision = job["revision"]
+        job["revision"] += 1
+        job["updated_at"] = now()
+        self.storage.save("jobs", job, revision)
+
+    def cancel(self, id):
+        job = self.storage.get("jobs", id)
+        if job["status"] in {"queued", "running"}:
+            job["cancel_requested"] = True
+            if job["status"] == "queued":
+                job["status"] = "cancelled"
+            self.save_job(job)
+        return job
+
+    def cancel_project_jobs(self, id):
+        """停止项目尚未结束的工作，保留已完成内容、请求状态与账本。
+
+        Stop unfinished project work while retaining completed content, request states and ledgers.
+        """
+        self.project(id)
+        cancelled = []
+        for job in self.jobs(id):
+            if job["status"] in {"queued", "running"}:
+                for attempt in range(3):
+                    try:
+                        cancelled.append(self.cancel(job["id"]))
+                        break
+                    except Conflict:
+                        if attempt == 2:
+                            raise
+        return cancelled
+
+    def retry(self, id, allow_paid_retry=False):
+        job = self.storage.get("jobs", id)
+        if job["status"] not in {"failed", "cancelled"}:
+            raise ValueError("只有失败或取消的任务可重试")
+        project = self.project(job["project_id"])
+        self.editable(project)
+        if allow_paid_retry:
+            # 显式授权再次付费才清除未收到结果的 POST 标记。
+            # Clear unresolved POST markers only with explicit authorization for another paid request.
+            project.text_cache = {k: v for k, v in project.text_cache.items()
+                                  if v.get("status") not in {"submitting", "invalid"}}
+            for asset in project.assets:
+                if asset.reference.get("status") == "submitting":
+                    asset.reference = {}
+                for index, variant in enumerate(asset.variants):
+                    if variant.get("status") == "submitting":
+                        asset.variants[index] = {}
+            for episode in project.episodes:
+                for shot in episode.shots:
+                    if shot.remote.get("status") in {"submitting", "failed"}:
+                        shot.remote = {}
+                    if shot.voice.get("status") == "submitting":
+                        shot.voice = {}
+                        shot.narration_timing.pop("audio_issue", None)
+                        episode.preflight.pop("export_issue", None)
+            self.save(project)
+        if job["stage"] != Stage.POSTPROCESS:
+            self.validate_stage(project, Stage(job["stage"]), job["episode_numbers"])
+        job["status"], job["cancel_requested"], job["error"] = "queued", False, ""
+        self.save_job(job)
+        return job
+
+    def recover_video(self, id, recovery):
+        project = self.project(id)
+        self.editable(project)
+        if recovery.episode_number is None or not recovery.shot_id:
+            raise ValueError("补录视频任务需要 episode_number 和 shot_id")
+        episode = self.episode(project, recovery.episode_number)
+        shot = next((s for s in episode.shots if s.id == recovery.shot_id), None)
+        if not shot or shot.remote.get("status") != "submitting":
+            raise ValueError("该镜头没有待核实的提交")
+        shot.remote.update(task_id=recovery.task_id, status="submitted")
+        self.save(project)
+        return project
+
+    def checkpoint(self, job, message, stage=None):
+        latest = self.storage.get("jobs", job["id"])
+        if latest["cancel_requested"]:
+            raise InterruptedError("用户取消；已完成的镜头已保留")
+        if stage is None:
+            stage = next((e["stage"] for e in reversed(latest["events"]) if e.get("stage")), None)
+        event = {"at": now(), "message": message}
+        if stage is not None:
+            event["stage"] = stage
+        latest["events"].append(event)
+        latest["events"] = latest["events"][-200:]
+        self.save_job(latest)
+
+    def voice_actionable(self, project, shot):
+        issue = shot.narration_timing.get("audio_issue", {})
+        return issue.get("fingerprint") != self.voice_fingerprint(project, shot) \
+            and shot.voice.get("status") != "submitting"
+
+    def export_ready(self, project, episode):
+        issue = episode.preflight.get("export_issue", {})
+        return not episode.output and all(s.clip for s in episode.shots) \
+            and issue.get("fingerprint") != self.export_fingerprint(project, episode)
+
+    def next_action(self, project, numbers=None):
+        if not project.selected_script:
+            complete = project.candidates and all(len(c.episodes) == project.brief.episodes for c in project.candidates)
+            return (None, "请先选择剧本方案") if complete else (Stage.SCRIPT, "整理长文并编写剧本")
+        if not project.assets:
+            return Stage.DISCOVER, "挖掘角色、场景与主题素材"
+        if any(a.reference.get("status") != "ready" for a in project.assets):
+            return Stage.REFERENCES, "生成待完成的关键参考素材"
+        if not all(a.approved for a in project.assets):
+            return None, "请逐项审阅并确认关键参考素材"
+        if any(len(a.variants) != project.brief.variants_per_asset or any(v.get("status") != "ready" for v in a.variants)
+               for a in project.assets):
+            return Stage.VARIANTS, "生成全量变体"
+        episodes = [self.episode(project, n) for n in numbers] if numbers else project.episodes
+        count = project.brief.episode_seconds // project.brief.shot_seconds
+        if any(len(e.shots) != count for e in episodes):
+            return Stage.STORYBOARD, "设计所选分集的分镜与节奏"
+        if not all(e.storyboard_approved for e in episodes):
+            return None, "请审阅并确认所选分集的分镜"
+        if any(not s.request for e in episodes for s in e.shots):
+            return Stage.PROMPTS, "生成可执行视频提示词"
+        if any(needs_voice(s, project.brief) and (s.voice.get("status") != "ready"
+                                           or "duration_status" not in s.voice)
+               and self.voice_actionable(project, s) for e in episodes for s in e.shots):
+            return Stage.VOICE, "先生成并实测配音，避免视频生成后发现超时"
+        if any(not s.clip and (s.remote or s.preflight.get("status") != "blocked")
+               for e in episodes for s in e.shots):
+            return Stage.VIDEO, "先检查配音、人物参考与镜头可执行性，再生成视频"
+        if any(self.export_ready(project, e) for e in episodes):
+            return Stage.EDIT, "局部处理声音字幕并合成可用分集；异常保留待优化状态"
+        if any(not e.output or e.output.get("quality_status") == "review" for e in episodes):
+            if any(e.storyboard_draft.get("quality_optimization", {}).get("status") in {"needs_edit", "paused"}
+                   for e in episodes):
+                return None, "其他可执行制作已完成；修复进度已保存，可继续自动优化剩余镜头"
+            return None, "其他可执行制作已完成；部分镜头、声音或字幕待优化，可选择「优化并继续」"
+        return None, "所选分集制作已完成"

@@ -1,0 +1,44 @@
+<!doctype html>
+<!--
+SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-ThinkReel-Commercial
+Copyright (c) 2026 ThinkReel
+-->
+
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ThinkReel · From thought to film</title>
+  <link rel="stylesheet" href="./player.css">
+</head>
+<body>
+  <main class="studio">
+    <header class="masthead">
+      <a class="wordmark" href="./index.en.html" aria-label="ThinkReel English demo"><span>✦</span> ThinkReel</a>
+      <div class="edition">PRODUCTION IN MOTION <i></i> <a href="./index.html" lang="zh">中文</a> / English</div>
+      <a class="download" href="./workflow.en.mp4" download>Download MP4 <span>↗</span></a>
+    </header>
+    <section class="screen" aria-label="ThinkReel workflow animation">
+      <canvas id="film" width="1920" height="1080" aria-label="A fictional clockmaker story illustrates the production workflow"></canvas>
+      <button id="start" class="start" aria-label="Play workflow animation"><span class="play-icon">▶</span><b>Start with a story</b><small>120 seconds · English narration · Twelve chapters</small></button>
+    </section>
+    <section class="transport" aria-label="Playback controls">
+      <div class="transport-top">
+        <button id="play" aria-label="Play">▶</button>
+        <button id="restart" aria-label="Restart">↺</button>
+        <span id="clock">00:00 / 02:00</span>
+        <span id="chapter-label">01 / Introduction</span>
+        <button id="sound" class="sound" aria-label="Mute">Sound on</button>
+        <button id="fullscreen" aria-label="Fullscreen">⛶</button>
+      </div>
+      <input id="seek" type="range" min="0" max="120" step="0.01" value="0" aria-label="Playback position">
+      <nav id="chapters" aria-label="Jump to a production stage"></nav>
+    </section>
+    <footer>
+      <p><b>The Last Light.</b> Idea → Scripts → References → Storyboard → Audio → Review → Video → Delivery</p>
+      <span>Original capability animation with a fictional story. These are illustrative screens, not a recording of model generation or the live studio.</span>
+    </footer>
+  </main>
+  <script src="./workflow.en.js"></script>
+</body>
+</html>

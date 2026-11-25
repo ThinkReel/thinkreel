@@ -1,0 +1,238 @@
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-ThinkReel-Commercial
+# Copyright (c) 2026 ThinkReel
+
+from app.server.request.production_request import (
+    Brief, BudgetUpdate, Decision, ImportReference, NarrationUpdate, PostProcess,
+    Recovery, Retry, CheckVideo, ScriptCandidate, SelectScript, ScriptRevision, ShotPlan, Submit, ProductionNote, DialogueReview,
+)
+from app.server.routes.parameters import ResourceId, AssetId, EpisodeNumber, ShotId, IdempotencyKey
+from fastapi.responses import JSONResponse
+from app.domain import uid
+
+
+def register(router, service, runtime):
+    @router.post("/api/projects/{id}/scripts/revise", status_code=202,
+                 summary="按要求修订候选剧本", description="后台逐集修改指定方案，完整提交后保留上一版；需幂等键。")
+    def revise_script(id: ResourceId, body: ScriptRevision, idempotency_key: IdempotencyKey):
+        return service.revise_script(id, body, idempotency_key)
+
+    @router.post("/api/projects/{id}/episodes/{number}/shots/{shot_id}/dialogue-check",
+                 summary="核对原声对白", description="重跑本地原声识别，或提交试听校准句段及依据；不生成新视频。")
+    async def dialogue_check(id: ResourceId, number: EpisodeNumber, shot_id: ShotId, body: DialogueReview):
+        return await service.recheck_dialogue(id, number, shot_id, body)
+
+    @router.post("/api/projects/{id}/episodes/{number}/shots/{shot_id}/generate", status_code=202,
+                 summary="生成当前镜头", description="单镜头排队生成，已有任务查询原结果，已完成片段直接复用。")
+    def generate_video(id: ResourceId, number: EpisodeNumber, shot_id: ShotId,
+                       idempotency_key: IdempotencyKey):
+        return service.generate_video(id, number, shot_id, idempotency_key)
+
+    @router.post("/api/projects/{id}/episodes/{number}/shots/{shot_id}/check",
+                 summary="核实原视频任务", description="只查询原供应商任务并保存结果；可补录待核实任务编号，不生成新视频。")
+    async def check_video(id: ResourceId, number: EpisodeNumber, shot_id: ShotId, body: CheckVideo):
+        return await service.check_video(id, number, shot_id, body.task_id)
+
+    @router.post("/api/projects/{id}/episodes/{number}/shots/{shot_id}/retry", status_code=202,
+                 summary="查询原任务后重试当前镜头", description="需要付费授权及幂等键；先查询已有任务，仅确认失败时重新生成，运行中或成功时复用原任务。")
+    def retry_video(id: ResourceId, number: EpisodeNumber, shot_id: ShotId, body: Retry,
+                    idempotency_key: IdempotencyKey):
+        return service.retry_video(id, number, shot_id, body.allow_paid_retry, idempotency_key)
+
+    @router.post(
+        "/api/projects",
+        status_code=201,
+        summary="创建制作项目",
+        description="保存原文、风格、模型选择、时长及预算。",
+    )
+    def create(body: Brief):
+        return service.create(body)
+
+    @router.post(
+        "/api/projects/list",
+        summary="查询项目列表",
+        description="返回项目概览及预算预留。",
+    )
+    def projects():
+        return service.list_projects()
+
+    @router.post(
+        "/api/projects/{id}",
+        summary="查询项目详情",
+        description="读取完整剧本、分镜、产物引用和费用账本。",
+    )
+    def project(id: ResourceId):
+        return service.project(id)
+
+    @router.post(
+        "/api/projects/{id}/next",
+        summary="查询下一制作步骤",
+        description="返回可执行阶段或当前确认阻塞原因。",
+    )
+    def next_action(id: ResourceId):
+        stage, reason = service.next_action(service.project(id))
+        return {"stage": stage, "reason": reason}
+
+    @router.post(
+        "/api/projects/{id}/clone",
+        status_code=201,
+        summary="创建项目新版本",
+        description="复制制作需求为独立项目，不复制付费任务。",
+    )
+    def clone(id: ResourceId):
+        return service.clone(id)
+
+    @router.post(
+        "/api/projects/{id}/budget",
+        summary="调整制作预算",
+        description="新预算不能低于已预留费用。",
+    )
+    def budget(id: ResourceId, body: BudgetUpdate):
+        return service.update_budget(id, body.budget_cny)
+
+    @router.post(
+        "/api/projects/{id}/scripts/select",
+        summary="选择剧本",
+        description="选择候选并初始化分集；已有视频项目须创建新版本。",
+    )
+    def select(id: ResourceId, body: SelectScript):
+        return service.select_script(id, body.candidate_id)
+
+    @router.post(
+        "/api/projects/{id}/scripts",
+        summary="导入剧本",
+        description="校验完整分集结构并作为选定剧本。",
+    )
+    def import_script(id: ResourceId, body: ScriptCandidate):
+        return service.import_script(id, body)
+
+    @router.post(
+        "/api/projects/{id}/assets/{asset_id}/decision",
+        summary="确认参考素材",
+        description="确认素材或保存反馈；拒绝时重置变体与分镜。",
+    )
+    def asset_decision(id: ResourceId, asset_id: AssetId, body: Decision):
+        return service.decide_asset(id, asset_id, body)
+
+    @router.post(
+        "/api/projects/{id}/assets/{asset_id}/reference",
+        summary="导入参考图片",
+        description="下载并归档公共 HTTPS 图片，保存持久引用，等待确认。",
+    )
+    async def import_reference(id: ResourceId, asset_id: AssetId, body: ImportReference):
+        return await service.import_reference(id, asset_id, body.url, body.allow_paid_retry)
+
+    @router.post(
+        "/api/projects/{id}/episodes/{number}/decision",
+        summary="确认分集分镜",
+        description="校验后确认；声音冲突返回 202 修复任务，通过检查后自动确认。拒绝时清空分镜。",
+    )
+    def storyboard_decision(id: ResourceId, number: EpisodeNumber, body: Decision,
+                            idempotency_key: IdempotencyKey = None):
+        if body.approved:
+            project, job = service.request_storyboard_confirmation(id, number, idempotency_key or uid())
+            if job:
+                return JSONResponse(status_code=202, content={
+                    "project": project.model_dump(mode="json"), "job": job})
+            return project
+        return service.decide_storyboard(id, number, body)
+
+    @router.post(
+        "/api/projects/{id}/episodes/{number}/storyboard",
+        summary="替换分集分镜",
+        description="导入完整分镜，清除执行请求并重新等待确认。",
+    )
+    def storyboard(id: ResourceId, number: EpisodeNumber, body: ShotPlan):
+        return service.replace_storyboard(id, number, body)
+
+    @router.post(
+        "/api/projects/{id}/episodes/{number}/shots/{shot_id}/narration",
+        summary="修改镜头旁白",
+        description="保留视频，清除旧配音及成片；限制每秒不超过三字。",
+    )
+    def narration(id: ResourceId, number: EpisodeNumber, shot_id: ShotId, body: NarrationUpdate):
+        return service.update_narration(id, number, shot_id, body.narration)
+
+    @router.post(
+        "/api/projects/{id}/jobs",
+        status_code=202,
+        summary="提交制作任务",
+        description="校验确认门禁与幂等键，持久化排队任务；202 不代表完成。",
+    )
+    def submit(id: ResourceId, body: Submit, idempotency_key: IdempotencyKey):
+        return service.submit(id, body, idempotency_key)
+
+    @router.post(
+        "/api/projects/{id}/jobs/list",
+        summary="查询项目任务",
+        description="返回项目全部持久化任务及状态。",
+    )
+    def project_jobs(id: ResourceId):
+        service.project(id)
+        return service.jobs(id)
+
+    @router.post(
+        "/api/jobs/{id}",
+        summary="查询任务详情",
+        description="返回任务阶段、状态、错误及事件。",
+    )
+    def job(id: ResourceId):
+        return service.storage.get("jobs", id)
+
+    @router.post(
+        "/api/jobs/{id}/cancel",
+        summary="请求取消任务",
+        description="持久化取消标志；无法撤销供应商已计费请求。",
+    )
+    def cancel(id: ResourceId):
+        return service.cancel(id)
+
+    @router.post(
+        "/api/jobs/{id}/retry",
+        status_code=202,
+        summary="重试失败任务",
+        description="不确定计费的请求需明确 AllowPaidRetry。",
+    )
+    def retry(id: ResourceId, body: Retry):
+        return service.retry(id, body.allow_paid_retry)
+
+    @router.post(
+        "/api/projects/{id}/recover-video",
+        summary="关联已有视频任务",
+        description="保存已知供应商 TaskId，通过原任务查询恢复，避免重复提交。",
+    )
+    def recover(id: ResourceId, body: Recovery):
+        return service.recover_video(id, body)
+
+    @router.post(
+        "/api/projects/{id}/postprocess",
+        status_code=202,
+        summary="提交后期处理",
+        description="排队执行字幕、提取音频、归一或混音，并归档产物。",
+    )
+    def postprocess(id: ResourceId, body: PostProcess, idempotency_key: IdempotencyKey):
+        return service.submit_post(id, body, idempotency_key)
+
+    @router.post(
+        "/api/projects/{id}/artifacts",
+        summary="查询中间产物历史",
+        description="读取修订快照，含脚本、素材、媒体与字幕的持久引用。",
+    )
+    def artifacts(id: ResourceId):
+        return service.artifacts(id)
+
+    @router.post(
+        "/api/projects/{id}/notes",
+        status_code=201,
+        summary="保存制作笔记",
+        description="持久化策划、提示词评审、质检、发布方案或复盘。",
+    )
+    def note(id: ResourceId, body: ProductionNote):
+        return service.save_note(id, body.kind, body.content)
+
+    @router.post(
+        "/api/projects/{id}/notes/list",
+        summary="查询制作笔记",
+        description="返回项目已保存的策划及优化记录。",
+    )
+    def notes(id: ResourceId):
+        return service.notes(id)

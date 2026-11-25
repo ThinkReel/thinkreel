@@ -1,0 +1,189 @@
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-ThinkReel-Commercial
+# Copyright (c) 2026 ThinkReel
+
+from typing import Literal
+
+from pydantic import Field, model_validator
+from app.domain.values import Schema, uid
+
+
+class DeliveryOptions(Schema):
+    subtitles: Literal["zh", "en", "bilingual", "none"] = "bilingual"
+
+
+class Brief(Schema):
+    title: str = Field(min_length=1, max_length=120)
+    source: str = Field(min_length=1, max_length=500_000)
+    requirements: str = Field(default="", max_length=10000)
+    content_language: Literal["zh", "en"] = "zh"
+    style: str = Field(default="写实电影，统一服装、光线和色调", max_length=1000)
+    episodes: int = Field(default=1, ge=1, le=100)
+    episode_seconds: int = Field(default=60, ge=10, le=1800)
+    shot_seconds: int = Field(default=10, ge=1, le=3600)
+    ratio: Literal["9:16", "16:9", "1:1"] = "9:16"
+    resolution: str = Field(default="768P", min_length=1, max_length=40)
+    image_size: str | None = Field(default=None, min_length=1, max_length=40)
+    variants_per_asset: int = Field(default=2, ge=1, le=8)
+    budget_cny: float = Field(default=100, gt=0, le=100000, allow_inf_nan=False)
+    model_overrides: dict[str, str] = Field(default_factory=dict)
+    voiceover: bool = True
+    voice_id: str | None = Field(default=None, min_length=1, max_length=100)
+    native_audio: bool = False
+    delivery: DeliveryOptions = Field(default_factory=DeliveryOptions)
+
+    @model_validator(mode="after")
+    def check(self):
+        if self.episode_seconds % self.shot_seconds:
+            raise ValueError("每集时长必须是镜头时长的整数倍")
+        if self.native_audio and self.voiceover:
+            raise ValueError("原生视频语音与后期配音请选择一种，避免重复人声")
+        if set(self.model_overrides) - {"text", "image", "video", "speech"}:
+            raise ValueError("模型覆盖仅支持 text/image/video/speech")
+        return self
+
+
+class EpisodeScript(Schema):
+    number: int = Field(ge=1)
+    title: str = Field(min_length=1)
+    synopsis: str = Field(min_length=1)
+    script: str = Field(min_length=1)
+    hook: str = Field(min_length=1)
+    cliffhanger: str = ""
+
+
+class ScriptCandidate(Schema):
+    id: str = Field(default_factory=uid)
+    title: str = Field(min_length=1)
+    rationale: str = Field(min_length=1)
+    episodes: list[EpisodeScript] = Field(min_length=1)
+
+
+class ScriptResult(Schema):
+    candidates: list[ScriptCandidate] = Field(min_length=1, max_length=3)
+
+
+class AssetSpec(Schema):
+    id: str = Field(default_factory=uid)
+    kind: Literal["character", "scene", "metaphor", "theme"]
+    name: str = Field(min_length=1)
+    description: str = Field(min_length=1)
+    visual_prompt: str = Field(min_length=1, max_length=900)
+    invariants: str = Field(min_length=1)
+
+
+class Discovery(Schema):
+    assets: list[AssetSpec] = Field(min_length=1, max_length=50)
+
+
+class Asset(AssetSpec):
+    reference: dict = Field(default_factory=dict)
+    approved: bool = False
+    feedback: str = ""
+    variants: list[dict] = Field(default_factory=list)
+
+
+class SpeechLine(Schema):
+    text: str = Field(min_length=1, max_length=1000)
+    # 角色素材 id；旁白固定使用 narrator。
+    # Character asset ID; narration always uses narrator.
+    speaker: str = Field(min_length=1)
+    start: float = Field(ge=0, allow_inf_nan=False)
+    end: float = Field(gt=0, allow_inf_nan=False)
+    source: Literal["native", "voiceover"]
+    delivery: Literal["on_screen", "off_screen", "narration"]
+
+    @model_validator(mode="after")
+    def check_window(self):
+        if self.end <= self.start or not self.text.strip():
+            raise ValueError("台词须非空且结束时间晚于开始时间")
+        return self
+
+
+class SpeechBeat(Schema):
+    """画面同步的计划节拍；不替换已确认台词或冒充逐词实测。
+
+    Planned beats synchronized with visuals; neither replace confirmed dialogue nor claim measured
+    word-level timing.
+    """
+    text: str = Field(min_length=1, max_length=1000)
+    start: float = Field(ge=0, allow_inf_nan=False)
+    end: float = Field(gt=0, allow_inf_nan=False)
+    alignment: Literal["estimated"] = "estimated"
+
+    @model_validator(mode="after")
+    def check_window(self):
+        if self.end <= self.start:
+            raise ValueError("旁白节拍结束时间须晚于开始时间")
+        return self
+
+
+class Shot(Schema):
+    id: str = Field(default_factory=uid)
+    order: int = Field(ge=1)
+    duration: int = Field(ge=1, le=3600)
+    beat: str = Field(min_length=1)
+    visual: str = Field(min_length=1)
+    camera: str = Field(min_length=1)
+    start_state: str = ""
+    end_state: str = ""
+    continuity: Literal["cut", "continue"] = "cut"
+    narration: str = ""
+    # None 为历史分镜，[] 明确表示无台词。生成与合成共享同一份已确认计划。
+    # None indicates legacy storyboards; [] explicitly indicates no dialogue. Generation and
+    # composition share the same confirmed plan.
+    speech_plan: list[SpeechLine] | None = None
+    speech_beats: list[SpeechBeat] = Field(default_factory=list, max_length=200)
+    dialogue_check: dict = Field(default_factory=dict)
+    # 合成时的逐镜来源；inherit 保留项目默认，不改变视频生成请求。
+    # Per-shot audio source during composition; inherit retains project defaults without changing
+    # video generation requests.
+    audio_source: Literal["inherit", "native", "voiceover", "native_then_voiceover", "silence"] = "inherit"
+    narration_start: float = Field(default=0, ge=0, allow_inf_nan=False)
+    narration_timing: dict = Field(default_factory=dict)
+    sound: str = ""
+    asset_ids: list[str] = Field(min_length=1)
+    asset_variants: dict[str, int] = Field(default_factory=dict)
+    video_prompt: str = ""
+    request: dict = Field(default_factory=dict)
+    remote: dict = Field(default_factory=dict)
+    clip: dict = Field(default_factory=dict)
+    voice: dict = Field(default_factory=dict)
+    preflight: dict = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def check_audio_timing(self):
+        if self.narration_start >= self.duration:
+            raise ValueError("旁白开始时间必须位于当前镜头内")
+        return self
+
+
+class ShotPlan(Schema):
+    shots: list[Shot] = Field(min_length=1, max_length=360)
+
+
+class Episode(Schema):
+    script: EpisodeScript
+    shots: list[Shot] = Field(default_factory=list)
+    storyboard_draft: dict = Field(default_factory=dict)
+    storyboard_approved: bool = False
+    preflight: dict = Field(default_factory=dict)
+    output: dict = Field(default_factory=dict)
+
+
+class Project(Schema):
+    id: str = Field(default_factory=uid)
+    brief: Brief
+    mode: Literal["mock", "real"] = "mock"
+    revision: int = 0
+    candidates: list[ScriptCandidate] = Field(default_factory=list)
+    script_draft: dict = Field(default_factory=dict)
+    script_revisions: list[dict] = Field(default_factory=list)
+    selected_script: str | None = None
+    assets: list[Asset] = Field(default_factory=list)
+    episodes: list[Episode] = Field(default_factory=list)
+    # 保守预留费用，不自动退还无法确认是否计费的请求。
+    # Reserve costs conservatively; do not automatically refund requests whose billing status is
+    # unknown.
+    reserved_cny: float = 0
+    ledger: list[dict] = Field(default_factory=list)
+    text_cache: dict = Field(default_factory=dict)

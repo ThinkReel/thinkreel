@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-ThinkReel-Commercial
+# Copyright (c) 2026 ThinkReel
+
+"""有限的视频失败字段；不保存供应商完整响应或素材地址。
+
+Limited video failure fields; do not store complete provider responses or asset URLs.
+"""
+from app.utils.diagnostics import failure_reason, safe_reason
+
+
+def video_error(value):
+    if not isinstance(value, dict):
+        return {}
+    fields = {key: safe_reason(value[key])
+              for key in ("code", "message") if isinstance(value.get(key), (str, int))}
+    return fields
+
+
+def video_error_text(error):
+    reason = failure_reason(error)
+    if reason == "供应商账户余额不足":
+        return "供应商账户余额不足，请充值供应商账户后再处理失败镜头"
+    return reason

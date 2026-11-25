@@ -1,0 +1,1 @@
+ALTER TABLE thinkreel_sessions ADD COLUMN pinned BOOLEAN NOT NULL DEFAULT 0;

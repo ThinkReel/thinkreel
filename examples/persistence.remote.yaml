@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-ThinkReel-Commercial
+# Copyright (c) 2026 ThinkReel
+
+# 远端后端选择片段：替换 studio.yaml 中的 persistence，不能独立启动。
+# Remote backend fragment: replace persistence in studio.yaml; this cannot start independently.
+# 云端必须 RDS + OpenSearch正文 + 对象存储；Redis可选，账号信息从 .env 读取。
+# Cloud requires RDS, OpenSearch content and object storage; Redis is optional and credentials
+# come from .env.
+metadata: rds
+content: opensearch
+cache: redis
+rds:
+  driver: "${RDS_DRIVER:-mysql+pymysql}"
+  host: "${RDS_HOST}"
+  port: "${RDS_PORT:-3306}"
+  username: "${RDS_USERNAME}"
+  password_env: RDS_PASSWORD
+  database: "${RDS_DATABASE}"
+  charset: "${RDS_CHARSET:-utf8mb4}"
+  pool_size: "${RDS_POOL_SIZE:-20}"
+  connect_timeout: "${RDS_CONNECT_TIMEOUT:-30}"
+  create_schema: false
+redis:
+  host: "${REDIS_HOST}"
+  port: "${REDIS_PORT:-6379}"
+  username: "${REDIS_USERNAME}"
+  password_env: REDIS_PASSWORD
+  tls: "${REDIS_TLS:-false}"
+opensearch:
+  host: "${OPENSEARCH_HOST}"
+  port: "${OPENSEARCH_PORT:-9200}"
+  scheme: "${OPENSEARCH_SCHEME:-https}"
+  username: "${OPENSEARCH_USER}"
+  password_env: OPENSEARCH_PASSWORD
+  index_prefix: thinkreel
+# 仍为本地 SQLite 检查点，默认 DATA_DIR/checkpoints.sqlite3
+# Still local SQLite checkpoints, default DATA_DIR/checkpoints.sqlite3.
+checkpoint_path: ""
+media_path: ""
+# 对象存储归档；安装 object-storage 扩展，在 .env 填 OBJECT_*。
+# Object storage archiving; install the object-storage extra and set OBJECT_* in .env.
+# SQL 先初始化：bash bin/sql.sh upgrade --backend rds。
+# Initialize SQL first: bash bin/sql.sh upgrade --backend rds.
+# 磁盘保留工作副本；仍只运行一个 Worker。
+# Retain working copies on disk and run only one Worker.
+media:
+  provider: tos
+  bucket: your-thinkreel-bucket
+  endpoint: https://tos-cn-beijing.volces.com
+  region: cn-beijing
+  prefix: thinkreel/media
+  access_key_env: OBJECT_ACCESS_KEY
+  secret_key_env: OBJECT_SECRET_KEY
+  session_token_env: OBJECT_SESSION_TOKEN

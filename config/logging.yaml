@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-ThinkReel-Commercial
+# Copyright (c) 2026 ThinkReel
+
+version: 1
+disable_existing_loggers: False
+formatters:
+  standard:
+    format: "%(asctime)s - %(name)s - %(levelname)s - %(request_id)s - %(message)s"
+filters:
+  request_id:
+    (): app.config.logging_config_loader.RequestIdFilter
+handlers:
+  console:
+    class: logging.StreamHandler
+    level: INFO
+    formatter: standard
+    filters: [ request_id ]
+  file:
+    class: logging.handlers.TimedRotatingFileHandler
+    level: INFO
+    # 未配置时由启动入口使用 DATA_DIR/logs/app.log
+    # If unset, the startup entry point uses DATA_DIR/logs/app.log.
+    filename: "${LOG_FILE:-data/logs/app.log}"
+    # 每天午夜切割
+    # Rotate at midnight daily.
+    when: 'midnight'
+    # 间隔1天
+    # One-day interval.
+    interval: 1
+    # 保留15天的日志
+    # Retain 15 days of logs.
+    backupCount: 15
+    formatter: standard
+    filters: [ request_id ]
+loggers:
+  app:
+    level: INFO
+    handlers: [ console, file ]
+    propagate: False
+root:
+  level: INFO
+  handlers: [ console, file ]

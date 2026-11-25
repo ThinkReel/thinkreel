@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-ThinkReel-Commercial
+# Copyright (c) 2026 ThinkReel
+
+"""会话应用命令；传输层负责别名与 HTTP 参数转换。
+
+Session application commands; the transport layer converts aliases and HTTP parameters.
+"""
+from typing import Literal
+from pydantic import Field, model_validator
+from app.domain import uid, Schema
+
+
+class ChatRequest(Schema):
+    message: str = Field(min_length=1, max_length=100000)
+    language: Literal["zh", "en"] = "zh"
+    content_language: Literal["zh", "en"] | None = None
+    request_id: str = Field(default_factory=uid, pattern=r"^[a-zA-Z0-9_-]{1,100}$",
+                            description="会话内幂等请求 ID；重复请求内容必须一致")
+    model: str = "auto"
+    model_overrides: dict[str, str] = Field(default_factory=dict)
+    skill: str | None = None
+    attachments: list[str] = Field(default_factory=list, max_length=20)
+    resolution: str | None = Field(default=None, min_length=1, max_length=40)
+    shot_seconds: int | None = Field(default=None, ge=1, le=3600)
+    ratio: Literal["9:16", "16:9", "1:1"] | None = None
+    image_size: str | None = Field(default=None, max_length=40)
+    voice_id: str | None = Field(default=None, max_length=100)
+    native_audio: bool | None = None
+    voiceover: bool | None = None
+    delivery: dict | None = None
+
+    @model_validator(mode="after")
+    def validate_delivery(self):
+        if self.delivery is not None:
+            from app.domain.entities import DeliveryOptions
+            self.delivery = DeliveryOptions.model_validate(self.delivery).model_dump()
+        return self
+    from_index: int = Field(default=0, ge=0, description="续接的下一条事件索引；不参与消息幂等校验")
+    message_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{1,64}$",
+                                  description="回答消息 ID；省略时由服务器生成，整个回合保持不变")
+
+
+class StreamResume(Schema):
+    request_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{1,100}$")
+    message_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{1,64}$",
+                                  description="回答消息 ID；优先用于定位会话中的事件流")
+    from_index: int = Field(default=0, ge=0, description="下一条事件索引，0 表示完整重放")
+
+    @model_validator(mode="after")
+    def require_identity(self):
+        if not self.request_id and not self.message_id:
+            raise ValueError("必须提供 MessageId 或 RequestId")
+        return self
+
+
+class SessionCreate(Schema):
+    name: str = Field(default="新对话", min_length=1, max_length=120,
+                      description="会话名称，最多 120 字符")
+    model: str = "auto"
+
+
+class ChatAction(Schema):
+    action: str
+    target_id: str = ""
+    approved: bool = True
+    feedback: str = Field(default="", max_length=4000)
+    visual_prompt: str | None = Field(default=None, min_length=1, max_length=8000)
+    invariants: str | None = Field(default=None, max_length=4000)
+    allow_paid_retry: bool = False
+    reference_url: str | None = Field(default=None, max_length=4000)
+    episode_numbers: list[int] = Field(default_factory=list)
+    request_id: str = Field(default_factory=uid, pattern=r"^[a-zA-Z0-9_-]{1,100}$")

@@ -1,0 +1,178 @@
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-ThinkReel-Commercial
+# Copyright (c) 2026 ThinkReel
+
+"""用户错误文案与公开数据投影；不把异常字符串作为用户文案。
+
+Public error wording and data projection; never use exception strings as user-facing messages.
+"""
+import json
+import re
+from uuid import uuid4
+
+from app.utils.diagnostics import exception_details
+
+DEFAULT_MESSAGE = "操作未完成，请稍后重试；已完成的内容会保留。"
+RULES = (
+    (r"media not accessible|image_url.*403|参考图片访问链接已失效|参考图片文件校验失败",
+     "视频服务无法读取参考图片。请恢复图片访问后再重试，已生成的内容会保留。"),
+    (r"生成前检查缺失或内容已改变",
+     "镜头内容更新后需要重新检查，系统会重新校验后继续制作。"),
+    (r"生成前问题尚未解决",
+     "生成前问题尚未解决，原任务已保留，本次未重新生成；请查看镜头的优化建议。"),
+    (r"自动优化达到本任务轮数上限",
+     "自动优化已达到本次处理上限，请查看保存的镜头问题并调整制作方案。"),
+    (r"参考图片经两轮自动适配|参考图片自动适配未产生有效修改",
+     "参考图片自动适配未完成，请调整该素材描述或导入参考图后继续；已完成素材会保留。"),
+    (r"剧本修改的分集结构经两轮自动纠正",
+     "剧本修改范围经自动纠正仍不符合要求，请缩小修改范围后重试；原稿和已完成分集已保留。"),
+    (r"参考容量|人物参考数量|模型只能接收|未绑定的人物|参考能力|能力调整|分镜模型能力自动调整",
+     "分镜参考与当前视频模型不兼容，请在分镜工作台调整拍法或模型后继续。"),
+    (r"原生对白|原生台词|后期台词|后期配音仅支持|speech_plan|声音计划|逐句台词|说话角色|旁白说话人|画内对白|人物说话|剧情描述可能包含未登记对白",
+     "分镜对白与当前声音方案不匹配，请在分镜工作台调整声音方案后重新确认。"),
+    (r"OutputImageSensitiveContentDetected|output image may contain sensitive|图片.*内容审核|参考图片被供应商拒绝",
+     "参考图片未通过内容检查，请调整素材描述或导入参考图片后继续。"),
+    (r"待核实|结果待确认|提交结果未确认|原请求结果|重复付费",
+     "生成结果待确认，请先核实已有结果，再决定是否重新生成，避免重复付费。"),
+    (r"预算不足|预算不能低于",
+     "项目预算不足，请提高预算或调整制作方案。"),
+    (r"余额不足|insufficient balance|insufficient credit",
+     "模型账户余额不足，请补足余额后继续；已完成的内容会保留。"),
+    (r"项目有任务执行中|正在响应|制作任务执行中|该操作尚未成功完成",
+     "当前操作正在处理中，请等待完成或刷新状态后再操作。"),
+    (r"项目已进入视频制作|剧本已选择",
+     "当前版本已进入制作，请创建新项目版本后修改。"),
+    (r"请先生成或导入|请确认全部素材|素材未确认",
+     "请先准备并确认参考素材，再继续制作。"),
+    (r"请明确确认.*再次计费|allow_paid_retry",
+     "重新生成可能再次计费，请确认后再操作。"),
+    (r"validation errors?|extra_forbidden|返回结构不符合|文本输出截断|输出截断",
+     "内容处理未完成，请调整要求或稍后重试。"),
+    (r"素材下载只支持公共 HTTPS|拒绝下载内网|素材重定向",
+     "参考图片无法导入，请使用公开可访问的 HTTPS 图片地址。"),
+    (r"文件路径必须位于|输入媒体不存在|附件不存在|文件不存在",
+     "素材不可用，请重新选择或上传文件。"),
+    (r"事件游标超出|MessageId 与 RequestId|同一幂等键|同一请求",
+     "操作状态已变化，请刷新后重试。"),
+)
+SAFE_MESSAGES = {
+    DEFAULT_MESSAGE, *(message for _, message in RULES),
+    "输入信息不符合要求，请检查后重新提交。",
+    "当前操作暂时无法执行，请刷新项目状态后重试。",
+    "项目、任务或文件不存在。",
+    "请先登录或检查连接设置。",
+    "本轮对话处理步骤已达到上限。请查看项目进度后发送新消息继续。",
+    "运行被中断。请查看项目状态后发送新消息继续。",
+    "这条消息未完成处理，请在当前会话继续。",
+    "服务暂时不可用，请稍后重试。",
+}
+DIAGNOSTIC_TEXT = re.compile(
+    r"供应商|HTTP\s*\d{3}|Traceback|Error:|Exception|api[_ -]?key|access[_ -]?token|"
+    r"Bearer\s|Request\s*id|错误码|request_id|task_id|FFmpeg|ffprobe|max_tokens|"
+    r"validation errors?|extra_forbidden|input_value|OutputImageSensitiveContentDetected|"
+    r"Seedream|Seedance|MiniMax|DeepSeek|OpenAI|langgraph|langchain|"
+    r"https?://|/(?:Users|var|tmp|home)/", re.I)
+PRIVATE_KEYS = {"raw_msgs", "text_cache", "diagnostic_fields", "error_location", "traceback",
+                "error_type", "supplier_request_id", "error_code", "error_message"}
+ERROR_PRIVATE_KEYS = {"code", "request_id", "method", "http_status", "url", "model",
+                      "provider", "model_id", "api_host", "api_path", "endpoint",
+                      "base_url", "response", "request", "headers", "body", "task_id"}
+
+
+def public_error(value):
+    """只返回固定文案；未知错误不回显任何原文。
+
+    Return fixed messages only; unknown errors never echo original text.
+    """
+    text = str(value)
+    if text in SAFE_MESSAGES:
+        return text
+    duration = re.match(r"配音实测 (\d{1,5}(?:\.\d{1,3})?) 秒，超过镜头可用的 (\d{1,5}(?:\.\d{1,3})?) 秒", text)
+    if duration:
+        return f"配音实测 {duration[1]} 秒，超过镜头可用的 {duration[2]} 秒。请缩短旁白或调整镜头时长。"
+    for pattern, message in RULES:
+        if re.search(pattern, text, re.I):
+            return message
+    return DEFAULT_MESSAGE
+
+
+def log_failure(logger, error, *, error_id=None, **context):
+    from app.model.call_logging import production_context
+    from app.config.logging_config_loader import request_id_var
+    identifier = error_id or uuid4().hex
+    logger.error("操作失败 %s", json.dumps({
+        "error_id": identifier, "request_id": request_id_var.get(),
+        **production_context.get(), **context, **exception_details(error)}, ensure_ascii=False))
+    return identifier
+
+
+def public_payload(value, *, error_context=False):
+    """投影历史或新数据，不修改存储、恢复状态或模型配置。
+
+    Project historical or new data without changing storage, recovery state or model configuration.
+    """
+    if isinstance(value, list):
+        return [public_payload(item, error_context=error_context) for item in value]
+    if not isinstance(value, dict):
+        return value
+    failure = error_context or value.get("failed") is True or value.get("status") in {"failed", "invalid"} or value.get("kind") in {
+        "content_rejected", "submission_unknown"}
+    result = {}
+    for key, item in value.items():
+        # 产物历史采用路径增量，不能只过滤普通字典中的 error 字段。
+        # Artifact history uses incremental paths; filtering only error fields in ordinary dictionaries is
+        # insufficient.
+        if "/error/" in key:
+            if key.rsplit("/", 1)[-1] in ERROR_PRIVATE_KEYS | PRIVATE_KEYS:
+                continue
+            if key.endswith("/message") and isinstance(item, str):
+                result[key] = public_error(item)
+                continue
+        if key.endswith("/error"):
+            result[key] = public_payload(item, error_context=True) if isinstance(item, dict) else public_error(item)
+            continue
+        if key in PRIVATE_KEYS:
+            continue
+        if error_context and key in ERROR_PRIVATE_KEYS:
+            continue
+        if key in {"error", "stream_error"}:
+            result[key] = (public_payload(item, error_context=True) if isinstance(item, (dict, list))
+                           else public_error(item) if item else item)
+        elif key == "background_errors" and isinstance(item, dict):
+            result[key] = {name: "服务暂时不可用，请稍后重试。" for name in item}
+        elif key == "issues" and isinstance(item, list):
+            result[key] = [public_error(issue) if isinstance(issue, str) and DIAGNOSTIC_TEXT.search(issue)
+                           else public_payload(issue, error_context=error_context) for issue in item]
+        elif key == "response_content" and isinstance(item, str) and (
+                failure or value.get("stream_status") == "failed"):
+            result[key] = public_error(item)
+        elif key in {"message", "reason", "notice", "detail", "revision_note"} and isinstance(item, str) and (
+                failure or DIAGNOSTIC_TEXT.search(item)):
+            result[key] = public_error(item) if item else item
+        elif key == "content" and isinstance(item, dict) and value.get("role") == "assistant":
+            result[key] = public_payload(item, error_context=failure or value.get("stream_status") == "failed")
+        else:
+            result[key] = public_payload(item, error_context=error_context or key in {"audio_issue", "export_issue"})
+    if value.get("status") == "failed" and value.get("error") and value.get("id"):
+        result["error_id"] = value.get("error_id") or value["id"]
+    return result
+
+
+def public_event(event):
+    result = public_payload(event)
+    if event.get("type") == "RUN_ERROR":
+        result["message"] = public_error(event.get("message", ""))
+        result.pop("error", None)
+        external = event.get("external") or {}
+        identifier = external.get("error_id")
+        result["external"] = {"error_id": identifier} if isinstance(identifier, str) and re.fullmatch(
+            r"[a-f0-9]{32}", identifier) else {}
+    elif event.get("type") == "TOOL_CALL_RESULT":
+        if event.get("toolCallStatus") == "Error":
+            result["delta"] = public_error(event.get("delta", ""))
+        else:
+            try:
+                result["delta"] = json.dumps(public_payload(json.loads(event.get("delta", ""))), ensure_ascii=False)
+            except (ValueError, TypeError):
+                if DIAGNOSTIC_TEXT.search(str(event.get("delta", ""))):
+                    result["delta"] = DEFAULT_MESSAGE
+    return result

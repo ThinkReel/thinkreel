@@ -1,0 +1,31 @@
+/*!
+ * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-ThinkReel-Commercial
+ * Copyright (c) 2026 ThinkReel
+ */
+
+import { t } from "./i18n.js";
+
+export function actionText(action, target, approved, project, pending = false) {
+  if (action === "storyboard_repair") return pending ? t("正在提交第 {0} 集分镜声音调整…", [target])
+    : t("已提交第 {0} 集分镜声音调整，完成后请重新审阅并确认", [target]);
+  if (action === "optimize") return pending ? t("正在提交优化任务…") : t("已提交优化，修复后继续制作");
+  if (action === "export") return pending ? t("正在提交重新合成…") : t("已提交声音与字幕重新合成");
+  if (action === "asset_import") return pending ? t("正在导入参考图片…") : t("参考图片已导入，请预览并确认");
+  if (action === "asset") {
+    const name = project?.assets?.find(asset => asset.id === target)?.name || t("参考素材");
+    return pending ? t("正在保存「{0}」…", [name])
+      : approved ? t("已确认「{0}」", [name]) : t("已记录「{0}」的修改要求", [name]);
+  }
+  if (action === "script") {
+    const name = project?.candidates?.find(candidate => candidate.id === target)?.title || t("剧本");
+    return approved ? pending ? t("正在选择「{0}」…", [name]) : t("已选择「{0}」", [name])
+      : pending ? t("正在提交「{0}」的修改…", [name]) : t("已提交「{0}」的修改，后台调整并审稿", [name]);
+  }
+  if (action === "storyboard") return pending ? t("正在检查并确认第 {0} 集分镜…", [target])
+    : approved ? t("第 {0} 集分镜已确认", [target]) : t("已记录第 {0} 集分镜的修改要求", [target]);
+  return pending ? t("正在提交制作任务…") : t("已提交制作任务，后台继续处理");
+}
+
+export function activityText(event, project) {
+  return event.legacy ? actionText(event.action, event.target_id, event.approved, project) : event.text;
+}

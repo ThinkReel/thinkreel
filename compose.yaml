@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-ThinkReel-Commercial
+# Copyright (c) 2026 ThinkReel
+
+services:
+  thinkreel:
+    image: thinkreel:2.0.0
+    build:
+      context: .
+      args:
+        EXTRAS: ${EXTRAS:-object-storage}
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATA_DIR: /data
+      CONFIG: /opt/venv/config/studio.yaml
+      MODE: ${MODE:-mock}
+      API_TOKEN: ${API_TOKEN:-}
+    volumes:
+      - thinkreel-data:/data
+      - ./config/studio.yaml:/opt/venv/config/studio.yaml:ro
+    restart: unless-stopped
+    stop_grace_period: 60s
+  proxy:
+    image: nginx:1.28-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236
+    ports:
+      - "127.0.0.1:${HTTP_PORT:-8080}:8080"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      thinkreel:
+        condition: service_healthy
+    restart: unless-stopped
+volumes:
+  thinkreel-data:

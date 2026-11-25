@@ -1,0 +1,531 @@
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-ThinkReel-Commercial
+# Copyright (c) 2026 ThinkReel
+
+# ThinkReel 统一配置：配置来源 → 默认模型 → 持久化 → 模型目录。
+# ThinkReel unified configuration: source → default models → persistence → model catalog.
+# .env 只填写账号、密码和接入地址；这里配置后端选择、能力、价格及运行参数。
+# .env contains accounts, passwords and access addresses only; configure backends, capabilities,
+# prices and runtime parameters here.
+# 默认 SQLite + 本地媒体，无需 RDS/Redis/OpenSearch/对象存储凭证。
+# Default SQLite and local media require no RDS/Redis/OpenSearch/object storage credentials.
+# 修改后重启生效；切换后端不会自动搬迁已有会话、记忆、项目或媒体。
+# Restart to apply changes; switching backends does not automatically migrate sessions, memories,
+# projects or media.
+# 连接、模型覆盖和日志字段用 ${NAME} 读取环境变量（未填为空）；${NAME:-默认值} 指定默认值。
+# Connection, model override and logging fields read ${NAME} (empty if unset); ${NAME:-default}
+# provides a default.
+# *_env 已直接指定环境变量名，密码和密钥无需再包占位符。
+# *_env already names environment variables; passwords and keys do not need extra placeholder
+# wrappers.
+
+# ==================== 一、模型配置来源 ====================
+# ==================== 1. Model configuration source ====================
+# yaml：读取本文件 models/default_models。
+# yaml: Read models/default_models from this file.
+# database：读取同一 RDS 的 studio_config/active；先运行 scripts/import_studio_config.py。
+# database: Read studio_config/active from the same RDS; run scripts/import_studio_config.py
+# first.
+# RDS 连接引导配置仍取下方 persistence.rds，避免依赖尚未加载的数据库目录。
+# Bootstrap RDS connections still come from persistence.rds below to avoid depending on an
+# unloaded database catalog.
+config_store:
+  source: yaml
+  document_id: active
+# ==================== 二、默认模型 ====================
+# ==================== 2. Default models ====================
+# 默认模型先检查可用性与规格；无法满足时按统一目录的能力和价格选择。
+# Check default model availability and specifications first; otherwise select by catalog
+# capabilities and prices.
+# 2026-11-19 核对官方列表及价格。账号实际权限、接入点及单价需部署时确认。
+# Official models and prices verified on 2026-11-19; confirm actual account permissions, endpoints
+# and prices at deployment.
+default_models:
+  text: deepseek
+  image: seedream-5-flash
+  video: minimax-h3
+  speech: minimax-speech
+
+# ==================== 三、持久化与媒体存储 ====================
+# ==================== 3. Persistence and media storage ====================
+# rds / redis / opensearch 沿用原工程字段，在 persistence 下统一分组和选择后端。
+# Reuse original rds/redis/opensearch fields, grouped under persistence with backend selection.
+# 常用组合：
+# Common combinations:
+# 本地预演：metadata=sqlite, content=sqlite, cache=local, media.provider=local。
+# Local walkthrough: metadata=sqlite, content=sqlite, cache=local, media.provider=local.
+# 云端：metadata=rds, content=opensearch, media.provider=oss/cos/tos；三者必须同时配置。
+# Cloud: metadata=rds, content=opensearch, media.provider=oss/cos/tos; configure all three
+# together.
+# Redis 为可选缓存。
+# Redis is an optional cache.
+persistence:
+  # 3.1 数据源与缓存选择
+  # 3.1 Data source and cache selection.
+  # sqlite / rds；事务元数据、关联、状态和账本
+  # sqlite / rds; transactional metadata, relationships, state and ledgers.
+  metadata: sqlite
+  # 云端必须 opensearch；本地 sqlite，无需外部服务
+  # Cloud requires opensearch; local sqlite requires no external services.
+  content: sqlite
+  # local / redis；缓存失效时仍可从 SQL 读取
+  # local / redis; SQL remains readable when the cache fails.
+  cache: local
+
+  # 3.2 本地持久目录；空值使用 DATA_DIR 下的默认路径
+  # 3.2 Local persistent directories; empty values use defaults under DATA_DIR.
+  # 默认 DATA_DIR/checkpoints.sqlite3；LangGraph 检查点，仍使用 SQLite
+  # Default DATA_DIR/checkpoints.sqlite3; LangGraph checkpoints still use SQLite.
+  checkpoint_path: ""
+  # 默认 DATA_DIR/media；媒体工作副本，启用云归档后仍需保留
+  # Default DATA_DIR/media; retain media working copies even with cloud archiving.
+  media_path: ""
+
+  # 3.3 媒体归档；文件清单存 SQL，图片/视频/音频等文件可归档到对象存储
+  # 3.3 Media archiving; SQL stores manifests, while object storage can archive images, videos and
+  # audio.
+  # local 无需云凭证；oss/cos/tos 需要对应 bucket、地址/区域及 .env 的 OBJECT_*。
+  # local needs no cloud credentials; oss/cos/tos require bucket, endpoint/region and OBJECT_* in
+  # .env.
+  # 上传失败保留工作副本并重试；云归档不代替 SQL、检查点和会话工作区备份。
+  # Retain working copies and retry failed uploads; cloud archives do not replace SQL, checkpoint or
+  # session workspace backups.
+  media:
+    provider: local            # local / oss / cos / tos
+    # 云桶名；COS 使用包含账号 appid 的完整桶名
+    # Cloud bucket name; COS requires the full bucket name including the account appid.
+    bucket: ""
+    # OSS/TOS：HTTPS 服务地址；COS 可空，由 region 解析
+    # OSS/TOS HTTPS endpoint; COS can leave this empty and resolve it from region.
+    endpoint: ""
+    # COS/TOS 必填；例如 ap-shanghai / cn-beijing
+    # Required for COS/TOS, e.g. ap-shanghai / cn-beijing.
+    region: ""
+    # 桶内对象键前缀；历史文件按原对象配置恢复
+    # Object key prefix in the bucket; restore historical files using their original object settings.
+    prefix: thinkreel/media
+    access_key_env: OBJECT_ACCESS_KEY
+    secret_key_env: OBJECT_SECRET_KEY
+    # 仅临时凭证需要
+    # Required only for temporary credentials.
+    session_token_env: OBJECT_SESSION_TOKEN
+
+  # 3.4 RDS / MySQL（原工程 rds）
+  # 3.4 RDS / MySQL (original rds settings).
+  # metadata=rds 或 config_store.source=database 时使用；本地模式可留空。
+  # Used for metadata=rds or config_store.source=database; may be empty in local mode.
+  # .env 中 RDS_HOST/PORT/USERNAME/PASSWORD/DATABASE 非空时覆盖对应连接字段。
+  # Nonempty RDS_HOST/PORT/USERNAME/PASSWORD/DATABASE in .env override matching connection fields.
+  rds:
+    driver: "${RDS_DRIVER:-mysql+pymysql}"
+    host: "${RDS_HOST}"
+    port: "${RDS_PORT:-3306}"
+    username: "${RDS_USERNAME}"
+    # 密码从环境变量读取，原样填写，无需 URL 编码
+    # Read passwords from the environment verbatim without URL encoding.
+    password_env: RDS_PASSWORD
+    database: "${RDS_DATABASE}"
+    charset: "${RDS_CHARSET:-utf8mb4}"
+    # SQLAlchemy 连接池基础大小
+    # Base SQLAlchemy connection pool size.
+    pool_size: "${RDS_POOL_SIZE:-20}"
+    # 建立连接超时，单位秒
+    # Connection establishment timeout in seconds.
+    connect_timeout: "${RDS_CONNECT_TIMEOUT:-30}"
+    # true 自动建缺失库并升级表；推荐先显式 upgrade，再以 false 启动
+    # true creates missing databases and upgrades tables; prefer an explicit upgrade, then start with
+    # false.
+    create_schema: false
+
+  # 3.5 Redis 缓存（原工程 redis）
+  # 3.5 Redis cache (original redis settings).
+  # cache=redis 时使用；.env 填 REDIS_HOST/PORT/USERNAME/PASSWORD。
+  # Used for cache=redis; set REDIS_HOST/PORT/USERNAME/PASSWORD in .env.
+  # 不使用 ACL 用户时 username 留空；TLS 和端口按实例实际设置。
+  # Leave username empty without ACL users; use the instance's actual TLS and port settings.
+  redis:
+    host: "${REDIS_HOST}"
+    port: "${REDIS_PORT:-6379}"
+    username: "${REDIS_USERNAME}"
+    # 仅缓存，不作为会话、记忆或正文的唯一持久副本
+    # Cache only, never the sole persistent copy of sessions, memories or content.
+    password_env: REDIS_PASSWORD
+    # 实例开启 TLS 时 REDIS_TLS=true；默认关闭
+    # Set REDIS_TLS=true when the instance enables TLS; disabled by default.
+    tls: "${REDIS_TLS:-false}"
+
+  # 3.6 OpenSearch 正文与检索（原工程 opensearch）
+  # 3.6 OpenSearch content and search (original opensearch settings).
+  # 云端正文存 contents 索引，SQL 仅保存引用；检索投影异步生成，可从正文重建。
+  # Cloud content lives in contents indexes with SQL references only; asynchronous search
+  # projections are rebuildable from content.
+  # 主机与端口独立配置；默认 HTTPS，HTTP 实例显式设置 OPENSEARCH_SCHEME=http。
+  # Configure host and port separately; HTTPS is default, while HTTP instances require
+  # OPENSEARCH_SCHEME=http.
+  # 旧 OPENSEARCH_URL（完整 URL）仍兼容，非空时优先于拆分字段。
+  # Legacy full OPENSEARCH_URL remains supported and takes precedence over split fields when
+  # nonempty.
+  opensearch:
+    host: "${OPENSEARCH_HOST}"
+    port: "${OPENSEARCH_PORT:-9200}"
+    scheme: "${OPENSEARCH_SCHEME:-https}"
+    username: "${OPENSEARCH_USER}"
+    password_env: OPENSEARCH_PASSWORD
+    # 索引命名空间；同集群的不同工作室应使用不同前缀
+    # Index namespace; studios sharing a cluster should use different prefixes.
+    index_prefix: thinkreel
+
+# ==================== 四、模型能力与价格目录 ====================
+# ==================== 4. Model capabilities and prices ====================
+# kind 分为 text / image / video / speech；每个模型直接配置 base_url 和 key_env，无需连接别名。
+# kind is text/image/video/speech; each model directly configures base_url and key_env without
+# connection aliases.
+# base_url 是 HTTPS API 根地址；key_env 是密钥环境变量名，不是密钥值。
+# base_url is the HTTPS API root; key_env names a secret environment variable, not its value.
+# model 是供应商模型名或方舟 ep-* 推理接入点 ID；占位符显式展示环境变量与默认值。
+# model is a provider model name or Ark ep-* inference endpoint ID; placeholders explicitly show
+# environment variables and defaults.
+# 单价单位：文本=元/百万 token，图片=元/张，视频=元/秒，语音=元/千字符。
+# Price units: CNY/million tokens for text, CNY/image, CNY/second for video and CNY/thousand
+# characters for speech.
+# 文本使用输入/输出报价的较高值作为预算估值。单价 0 表示未报价，real 模式拒绝调用。
+# Budget text at the higher input/output rate; zero means unpriced and real mode rejects calls.
+# 画幅、时长、分辨率、参考素材及声音设置应与实际供应商能力一致。
+# Aspect ratio, duration, resolution, references and audio settings must match actual provider
+# capabilities.
+models:
+  deepseek:
+    # 方舟提供最新日期版；直连 DeepSeek 可选择下方 deepseek-direct。
+    # Ark offers the latest dated version; choose deepseek-direct below for direct DeepSeek access.
+    base_url: "${DEEPSEEK_BASE_URL:-https://ark.cn-beijing.volces.com/api/v3}"
+    key_env: "${DEEPSEEK_KEY_ENV:-ARK_API_KEY}"
+    kind: text
+    provider: openai
+    model: "${DEEPSEEK_MODEL:-deepseek-v4-1-flash-261017}"
+    model_env: DEEPSEEK_MODEL
+    # 高峰输出价作为输入/输出统一预算上限，元/百万 token
+    # Peak output rate as a shared input/output budget ceiling, CNY/million tokens.
+    unit_price: 8
+    # 当前 Agent 工具链按非思考模式调用
+    # The current Agent toolchain calls without reasoning mode.
+    thinking: disabled
+    max_tokens: 8192
+    # 仅后台剧本创作、剧本审稿和剧本自动修订
+    # Only background script creation, review and automatic revision.
+    script_thinking: enabled
+    # 推理与正文共用额度；DeepSeek 最大输出 384K
+    # Reasoning and body share the allowance; DeepSeek maximum output is 384K.
+    script_max_tokens: 393216
+  deepseek-direct:
+    base_url: https://api.deepseek.com
+    key_env: DEEPSEEK_API_KEY
+    kind: text
+    provider: openai
+    # 官方直连别名，当前对应 DeepSeek-V4.1-Flash-1017
+    # Official direct alias currently corresponding to DeepSeek-V4.1-Flash-1017.
+    model: "${DEEPSEEK_DIRECT_MODEL:-deepseek-flash}"
+    model_env: DEEPSEEK_DIRECT_MODEL
+    unit_price: 8
+    thinking: disabled
+    max_tokens: 8192
+    script_thinking: enabled
+    script_max_tokens: 393216
+  glm:
+    base_url: https://open.bigmodel.cn/api/paas/v4
+    key_env: ZHIPU_API_KEY
+    kind: text
+    provider: openai
+    model: "${GLM_MODEL:-glm-4.7-flash}"
+    model_env: GLM_MODEL
+    unit_price: 0
+    max_tokens: 8192
+  kimi:
+    base_url: https://api.moonshot.cn/v1
+    key_env: KIMI_API_KEY
+    kind: text
+    provider: openai
+    model: "${KIMI_MODEL:-kimi-k2.5}"
+    model_env: KIMI_MODEL
+    unit_price: 0
+    max_tokens: 8192
+  minimax-text:
+    base_url: https://api.minimax.cn/v1
+    key_env: MINIMAX_API_KEY
+    kind: text
+    provider: openai
+    model: "${MINIMAX_TEXT_MODEL:-MiniMax-M2.5}"
+    model_env: MINIMAX_TEXT_MODEL
+    unit_price: 0
+    max_tokens: 8192
+  glm-image:
+    base_url: https://open.bigmodel.cn/api/paas/v4
+    key_env: ZHIPU_API_KEY
+    kind: image
+    provider: glm
+    model: "${GLM_IMAGE_MODEL:-glm-image}"
+    model_env: GLM_IMAGE_MODEL
+    unit_price: 0.1
+    max_prompt_chars: 1000
+    sizes_by_ratio:
+      "9:16": 960x1728
+      "16:9": 1728x960
+      "1:1": 1280x1280
+  seedance-fast:
+    base_url: https://ark.cn-beijing.volces.com/api/v3
+    key_env: ARK_API_KEY
+    kind: video
+    provider: seedance
+    model: "${SEEDANCE_FAST_MODEL:-doubao-seedance-1-0-lite-i2v-250428}"
+    model_env: SEEDANCE_FAST_MODEL
+    unit_price: 0
+    durations: [5, 10]
+    resolutions: [720p]
+    reference_mode: first_frame
+    native_audio: false
+  seedance-pro:
+    base_url: https://ark.cn-beijing.volces.com/api/v3
+    key_env: ARK_API_KEY
+    kind: video
+    provider: seedance
+    model: "${SEEDANCE_PRO_MODEL:-doubao-seedance-1-5-pro-251215}"
+    model_env: SEEDANCE_PRO_MODEL
+    unit_price: 0
+    durations: [4, 5, 6, 7, 8, 9, 10, 11, 12]
+    resolutions: [720p, 1080p]
+    reference_mode: first_frame
+    native_audio: true
+  minimax-speech:
+    base_url: https://api.minimax.cn/v1
+    key_env: MINIMAX_API_KEY
+    kind: speech
+    provider: minimax
+    model: "${MINIMAX_SPEECH_MODEL:-speech-2.8-turbo}"
+    model_env: MINIMAX_SPEECH_MODEL
+    # 保守预算元/千文本字符；官方 2 元/万计费字符，1 汉字计 2 字符
+    # Conservative CNY/thousand text characters; official CNY 2/10,000 billed characters, with each
+    # Chinese character counted twice.
+    unit_price: 0.4
+    voice_id: male-qn-qingse
+    voice_ids: [male-qn-qingse]
+    voice_setting: {speed: 1, vol: 1, pitch: 0}
+    audio_setting: {sample_rate: 32000, bitrate: 128000, format: mp3, channel: 1}
+    max_speech_chars: 9999
+  minimax-speech-hd:
+    base_url: https://api.minimax.cn/v1
+    key_env: MINIMAX_API_KEY
+    kind: speech
+    provider: minimax
+    model: speech-2.8-hd
+    # 官方 3.5 元/万计费字符；汉字计双字符，保守预算
+    # Official CNY 3.5/10,000 billed characters; conservatively budget Chinese characters at double
+    # count.
+    unit_price: 0.7
+    voice_id: male-qn-qingse
+    voice_ids: [male-qn-qingse]
+    audio_setting: {sample_rate: 32000, bitrate: 128000, format: mp3, channel: 1}
+  qwen3-tts-flash:
+    base_url: "${DASHSCOPE_TTS_BASE_URL:-https://dashscope.aliyuncs.com/api/v1}"
+    key_env: DASHSCOPE_API_KEY
+    kind: speech
+    provider: qwen-tts
+    model: qwen3-tts-flash
+    # 北京官方 0.8 元/万字符
+    # Official Beijing rate: CNY 0.8/10,000 characters.
+    unit_price: 0.08
+    voice_id: Cherry
+    voice_ids: [Cherry]
+    speech_language: Auto
+    audio_setting: {sample_rate: 24000, bitrate: 128000, format: wav, channel: 1}
+    max_speech_chars: 600
+  cosyvoice-v3-flash:
+    # 必须填写北京业务空间接入地址；占位默认地址不表示已配置。
+    # Specify the Beijing workspace access endpoint; the placeholder default does not imply
+    # configuration is complete.
+    base_url: "${DASHSCOPE_COSYVOICE_BASE_URL:-https://dashscope.aliyuncs.com/api/v1}"
+    required_env: [DASHSCOPE_COSYVOICE_BASE_URL]
+    key_env: DASHSCOPE_API_KEY
+    kind: speech
+    provider: cosyvoice
+    model: cosyvoice-v3-flash
+    # 官方 1 元/万计费字符；保守按汉字双字符预留
+    # Official CNY 1/10,000 billed characters; conservatively reserve twice the Chinese character
+    # count.
+    unit_price: 0.2
+    voice_id: longanyang
+    voice_ids: [longanyang]
+    audio_setting: {sample_rate: 24000, bitrate: 128000, format: wav, channel: 1}
+    max_speech_chars: 600
+  seedream-4:
+    base_url: https://ark.cn-beijing.volces.com/api/v3
+    key_env: ARK_API_KEY
+    kind: image
+    provider: seedream
+    model: "${SEEDREAM_4_MODEL:-doubao-seedream-4-0-250828}"
+    model_env: SEEDREAM_4_MODEL
+    unit_price: 0
+    image_size: 2K
+    max_reference_images: 4
+    size_profiles:
+      2K: {"9:16": 1536x2732, "16:9": 2732x1536, "1:1": 2048x2048}
+    max_prompt_chars: 1500
+  seedream-4.5:
+    base_url: https://ark.cn-beijing.volces.com/api/v3
+    key_env: ARK_API_KEY
+    kind: image
+    provider: seedream
+    model: "${SEEDREAM_4_5_MODEL:-doubao-seedream-4-5-251128}"
+    model_env: SEEDREAM_4_5_MODEL
+    unit_price: 0
+    image_size: 2K
+    max_reference_images: 4
+    size_profiles:
+      2K: {"9:16": 1536x2732, "16:9": 2732x1536, "1:1": 2048x2048}
+    max_prompt_chars: 1500
+  seedream-5-flash:
+    base_url: https://ark.cn-beijing.volces.com/api/v3
+    key_env: ARK_API_KEY
+    kind: image
+    provider: seedream
+    model: "${SEEDREAM_5_FLASH_MODEL:-doubao-seedream-5-0-flash-260915}"
+    model_env: SEEDREAM_5_FLASH_MODEL
+    # 元/张，参考图片输入免费
+    # CNY/image; reference image input is free.
+    unit_price: 0.12
+    image_size: 2K
+    max_reference_images: 4
+    size_profiles:
+      2K: {"9:16": 1536x2732, "16:9": 2732x1536, "1:1": 2048x2048}
+    max_prompt_chars: 1500
+  minimax-image:
+    base_url: https://api.minimax.cn/v1
+    key_env: MINIMAX_API_KEY
+    kind: image
+    provider: minimax-image
+    model: "${MINIMAX_IMAGE_MODEL:-image-01}"
+    model_env: MINIMAX_IMAGE_MODEL
+    unit_price: 0
+    max_prompt_chars: 1500
+  minimax-image-live:
+    base_url: https://api.minimax.cn/v1
+    key_env: MINIMAX_API_KEY
+    kind: image
+    provider: minimax-image
+    model: "${MINIMAX_IMAGE_LIVE_MODEL:-image-01-live}"
+    model_env: MINIMAX_IMAGE_LIVE_MODEL
+    unit_price: 0
+    max_prompt_chars: 1500
+  seedance-2:
+    base_url: https://ark.cn-beijing.volces.com/api/v3
+    key_env: ARK_API_KEY
+    kind: video
+    provider: seedance
+    model: "${SEEDANCE_2_MODEL:-doubao-seedance-2-0-260128}"
+    model_env: SEEDANCE_2_MODEL
+    unit_price: 0
+    durations: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    resolutions: [720p]
+    reference_mode: reference_images
+    max_reference_images: 4
+    native_audio: true
+    max_prompt_chars: 1800
+  seedance-2-mini:
+    base_url: https://ark.cn-beijing.volces.com/api/v3
+    key_env: ARK_API_KEY
+    kind: video
+    provider: seedance
+    model: "${SEEDANCE_2_MINI_MODEL:-doubao-seedance-2-0-mini-260615}"
+    model_env: SEEDANCE_2_MINI_MODEL
+    # 保守预算元/秒；720p 16:9 无输入视频官方示例约 0.50
+    # Conservative CNY/second budget; official 720p 16:9 example without input video is about 0.50.
+    unit_price: 0.6
+    durations: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    resolutions: [480p, 720p]
+    reference_mode: reference_images
+    max_reference_images: 4
+    native_audio: true
+    max_prompt_chars: 1800
+  wan-2.6-i2v-flash:
+    kind: video
+    provider: wan
+    base_url: "${WAN_BASE_URL:-https://dashscope.aliyuncs.com/api/v1}"
+    key_env: DASHSCOPE_API_KEY
+    model: wan2.6-i2v-flash
+    unit_price: 0.3
+    unit_prices_by_resolution: {720p: 0.3, 1080p: 0.5}
+    silent_unit_prices_by_resolution: {720p: 0.15, 1080p: 0.25}
+    durations: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    resolutions: [720p, 1080p]
+    reference_mode: first_frame
+    max_reference_images: 1
+    native_audio: true
+    max_prompt_chars: 1500
+  wan-2.6-r2v-flash:
+    kind: video
+    provider: wan
+    base_url: "${WAN_BASE_URL:-https://dashscope.aliyuncs.com/api/v1}"
+    key_env: DASHSCOPE_API_KEY
+    model: wan2.6-r2v-flash
+    unit_price: 0.3
+    unit_prices_by_resolution: {720p: 0.3, 1080p: 0.5}
+    silent_unit_prices_by_resolution: {720p: 0.15, 1080p: 0.25}
+    durations: [2, 3, 4, 5, 6, 7, 8, 9, 10]
+    resolutions: [720p, 1080p]
+    reference_mode: reference_images
+    max_reference_images: 5
+    native_audio: true
+    max_prompt_chars: 1500
+  wan-2.7-r2v:
+    kind: video
+    provider: wan
+    base_url: "${WAN_BASE_URL:-https://dashscope.aliyuncs.com/api/v1}"
+    key_env: DASHSCOPE_API_KEY
+    model: wan2.7-r2v
+    unit_price: 0.6
+    unit_prices_by_resolution: {720p: 0.6, 1080p: 1.0}
+    durations: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    resolutions: [720p, 1080p]
+    reference_mode: reference_images
+    max_reference_images: 5
+    native_audio: true
+    max_prompt_chars: 5000
+  ark-text:
+    # 用账号开通的 ep-* 接入点或模型名覆盖；不要复用原工程私有接入点。
+    # Override with an account-enabled ep-* endpoint or model name; do not reuse original private
+    # endpoints.
+    kind: text
+    provider: openai
+    base_url: https://ark.cn-beijing.volces.com/api/v3
+    key_env: ARK_API_KEY
+    model: "${ARK_TEXT_MODEL:-doubao-seed-1-6-250615}"
+    model_env: ARK_TEXT_MODEL
+    unit_price: 0
+    max_tokens: 8192
+    temperature: 0.3
+  minimax-h3:
+    base_url: https://api.minimax.cn
+    key_env: MINIMAX_API_KEY
+    kind: video
+    provider: minimax-video
+    model: "${MINIMAX_H3_MODEL:-MiniMax-H3}"
+    model_env: MINIMAX_H3_MODEL
+    # 默认 768P，元/秒
+    # Default 768P, CNY/second.
+    unit_price: 0.5
+    unit_prices_by_resolution: {768P: 0.5, 2K: 0.8}
+    durations: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    resolutions: [768P, 2K]
+    reference_mode: first_frame
+    native_audio: true
+    max_prompt_chars: 1800
+  minimax-h3-max:
+    base_url: https://api.minimax.cn
+    key_env: MINIMAX_API_KEY
+    kind: video
+    provider: minimax-video
+    model: "${MINIMAX_H3_MAX_MODEL:-MiniMax-H3-Max}"
+    model_env: MINIMAX_H3_MAX_MODEL
+    unit_price: 0
+    durations: [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    resolutions: [480p, 768P]
+    reference_mode: first_frame
+    native_audio: true
+    max_prompt_chars: 1800

@@ -1,0 +1,13 @@
+{
+  "Title": "雨夜归家",
+  "Source": "年轻人结束一天工作，穿过雨巷，看见家中暖灯亮起，推门回家。",
+  "Requirements": "30 秒写实短片，两段连续镜头，保留雨声，后期配音。",
+  "EpisodeSeconds": 30,
+  "ShotSeconds": 15,
+  "Resolution": "768P",
+  "Ratio": "9:16",
+  "ModelOverrides": {"video": "minimax-h3", "image": "seedream-4.5"},
+  "BudgetCny": 100,
+  "Voiceover": true,
+  "NativeAudio": false
+}

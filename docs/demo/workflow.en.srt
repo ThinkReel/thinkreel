@@ -1,0 +1,47 @@
+1
+00:00:00,000 --> 00:00:10,000
+A clockmaker keeps a light burning for his daughter at sea. Follow this fictional story through ThinkReel, from an idea to a reviewable production workflow.
+
+2
+00:00:10,000 --> 00:00:20,000
+Describe your story, visual style, episode length and budget. Choose English or Chinese for creative content, separately from the interface and subtitle language.
+
+3
+00:00:20,000 --> 00:00:30,000
+Compare three script directions. Independent reviews examine appeal, watchability and craft. Request changes, inspect the new version, then choose the story you want to produce.
+
+4
+00:00:30,000 --> 00:00:40,000
+Review character, setting and theme references. Approve the clockmaker, workshop and lamp. Variants extend camera angles while preserving the same visual anchors.
+
+5
+00:00:40,000 --> 00:00:50,000
+Review the storyboard before video generation. Each shot carries an action, camera movement, narration and visual references. Check the whole episode, then approve it.
+
+6
+00:00:50,000 --> 00:01:00,000
+Compile confirmed shots into video prompts. Bind approved references, preserve start and end states, and check that the selected model can execute the planned scene.
+
+7
+00:01:00,000 --> 00:01:10,000
+Generate narration and measure its duration before composing the film. Plan picture beats around the audio window. Keep narration and subtitles on the same timeline.
+
+8
+00:01:10,000 --> 00:01:20,000
+Preflight checks identify timing, reference and continuity problems. Targeted repairs revise affected shots and review the result. Unresolved issues stay visible for your decision.
+
+9
+00:01:20,000 --> 00:01:30,000
+Submit video jobs per shot. ThinkReel records remote task identifiers, reserved costs and progress. Completed clips become available while other shots are still processing.
+
+10
+00:01:30,000 --> 00:01:40,000
+After an interruption, query the original task before retrying. Reuse saved clips. Unknown submissions require verification, and another paid generation requires explicit authorization.
+
+11
+00:01:40,000 --> 00:01:50,000
+Compose clips, narration and subtitles with local FFmpeg. Choose subtitle language, normalize audio and preview each episode. Model output quality still depends on your selected providers.
+
+12
+00:01:50,000 --> 00:02:00,000
+From stories to short films and episodic videos, you keep the creative choices. ThinkReel connects the production steps, preserves progress and prepares the work for delivery.

@@ -1,0 +1,269 @@
+/*!
+ * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-ThinkReel-Commercial
+ * Copyright (c) 2026 ThinkReel
+ */
+
+import { t } from "../i18n.js";
+
+import React, { useState } from "react";
+import { MediaPreview } from "./MediaPreview";
+import ProductionProgress from "./ProductionProgress";
+import ProductionActivity from "./ProductionActivity";
+import ProductionShots from "./ProductionShots";
+import ProductionJobHistory from "./ProductionJobHistory";
+import RevisionDialog from "./RevisionDialog";
+import StoryboardBoard from "./StoryboardBoard";
+import QualityRecovery from "./QualityRecovery";
+import ReferenceProgress from "./ReferenceProgress";
+import { imageProgress } from "../imageProgress";
+import { isActiveJob } from "../productionProgress";
+import { orderedJobs } from "../productionJobs";
+import { productionShots } from "../productionShots";
+import { scriptPreview } from "../scriptPreview";
+import { imageRecovery } from "../imageRecovery";
+import { stageActivity } from "../stageActivity";
+import StageNotice from "./StageNotice";
+
+export default function ProductionResults({ snapshot, api, action, updateNarration, pendingAction,
+  actionFeedback, busy, onError, onRecover, boardRef, storyboardTarget, onQualityEdit }) {
+  const [excluded, setExcluded] = useState([]);
+  const [revision, setRevision] = useState(null);
+  const [revisionDrafts, setRevisionDrafts] = useState({});
+  const project = snapshot?.project;
+  if (!project) return null;
+  const { assets = [], episodes = [] } = project;
+  const jobs = orderedJobs(snapshot.jobs);
+  const scripts = scriptPreview(project, jobs);
+  const activeJobs = jobs.filter(isActiveJob);
+  const active = !!activeJobs.length;
+  const productionStarted = episodes.some(episode => (episode.shots || []).some(shot =>
+    [shot.remote, shot.clip, shot.voice].some(artifact => artifact && Object.keys(artifact).length > 0)));
+  const problems = productionShots(project)
+    .filter(item => !excluded.includes(item.episode) && ["failed", "checking"].includes(item.state));
+  const blocked = !active && problems.length > 0;
+  const plannedShots = project.brief.episode_seconds / project.brief.shot_seconds;
+  const preview = (artifact, kind) => <MediaPreview artifact={artifact} kind={kind} api={api} onError={onError} />;
+  const confirm = (type, target, ready = true, confirmed = false) => <div className="actions">
+    {ready && !confirmed &&
+    <button className="primary" disabled={busy || active} onClick={() => action(type, target)}>
+      {pendingAction?.action === type && pendingAction.target === target && pendingAction.approved
+        ? t("正在确认…") : type === "storyboard" && snapshot.storyboard_checks?.[target]?.status === "blocked"
+          ? t("确认并自动修复分镜") : t("确认{0}", [type === "asset" ? "参考素材" : "本集分镜"])}</button>}
+    <button disabled={busy || active || (type === "asset" && productionStarted)}
+      title={type === "asset" && productionStarted ? t("音视频制作已开始，调整素材请创建新项目版本") : undefined}
+      onClick={() => {
+      const asset = type === "asset" ? assets.find(value => value.id === target) : null;
+      const episode = type === "storyboard" ? episodes.find(value => String(value.script.number) === target) : null;
+      const key = `${type}:${target}`;
+      setRevision({
+        type, target, key, name: asset?.name || t("第 {0} 集 · {1}", [target, episode?.script.title || "分镜"]),
+        description: asset?.description || episode?.script.synopsis,
+        reference: asset?.reference, invariants: asset?.invariants, visualPrompt: asset?.visual_prompt,
+        recovery: asset ? imageRecovery(asset) : null,
+      });
+      setRevisionDrafts(values => ({ ...values, [key]: values[key] ?? asset?.feedback ?? "" }));
+    }}>{ready ? t("提出修改") : t("修改或导入参考素材")}</button>
+  </div>;
+  return <section className="resultbox">
+    {revision && <RevisionDialog key={revision.key} item={revision} api={api}
+      value={revisionDrafts[revision.key] || ""} disabled={busy || active}
+      onChange={value => setRevisionDrafts(values => ({ ...values, [revision.key]: value }))}
+      onClose={() => setRevision(null)} onSubmit={async (feedback, numbers, options = {}) => {
+        const result = await action(options.ReferenceUrl ? "asset_import" : revision.type,
+          revision.target, false, feedback, numbers, options);
+        if (result?.ok) setRevisionDrafts(values => ({ ...values, [revision.key]: "" }));
+        return result;
+      }} />}
+    <div className="resulthead"><b>{project.brief.title}</b><span className="badge">
+      {project.mode === "mock" ? t("预演项目") : t("制作项目")} · {project.brief.episodes}{t("集")}</span></div>
+    <p className="muted">{t("预算 ¥")}{project.brief.budget_cny}{t("· 预留 ¥")}{project.reserved_cny.toFixed(2)}
+      · {project.brief.ratio} · {project.brief.episode_seconds}{t("秒/集")}</p>
+    <div className="review-bar">
+      {assets.length > 0 && <span className="review-count">{t("参考素材")}<b>{assets.filter(asset => asset.approved).length} / {assets.length}</b>{t("已确认")}</span>}
+      <span className={`review-feedback${actionFeedback?.saving ? " saving" : ""}`} role="status" aria-live="polite">
+        {actionFeedback && <><span aria-hidden="true">{actionFeedback.saving ? "◌" : actionFeedback.failed ? "!" : "✓"}</span> {t(actionFeedback.text)}</>}
+      </span>
+    </div>
+    {activeJobs.map(job => <StageNotice key={job.id}
+      activity={stageActivity(project, [job], snapshot.next)} />)}
+    {!!activeJobs.length && <details className="production-detail">
+      <summary>{t("展开制作进度与任务详情")}<span>{activeJobs.length}{t("个进行中")}</span></summary>
+      {activeJobs.map(job => <ProductionProgress key={job.id} project={project} job={job} next={snapshot.next} />)}
+    </details>}
+    <StoryboardBoard snapshot={snapshot} boardRef={boardRef} target={storyboardTarget}
+      confirm={number => action("storyboard", String(number))} busy={busy} />
+    {episodes.some(episode => episode.preflight?.status) && <div className="preflight-overview" aria-label={t("视频生成前检查")}>
+      <b>{t("视频生成前检查")}</b>
+      {episodes.filter(episode => episode.preflight?.status).map(episode => <p key={episode.script.number}>{t("第")}{episode.script.number}{t("集 ·")}{t(({ passed: "本次目标镜头检查通过", blocked: "部分镜头待优化，通过检查的镜头可继续",
+          checking: stageActivity(project, jobs, snapshot.next,
+            { stages: ["video", "edit", "optimize"], episodeNumber: episode.script.number })?.waiting === false
+            ? "正在检查配音、字幕与人物参考" : "检查尚未完成，可继续制作" })[episode.preflight.status])}
+        {(episode.shots || []).filter(shot => shot.preflight?.status === "blocked").map(shot =>
+          <span className="preflight-problem" key={shot.id}>{t("镜头")}{shot.order}：{shot.preflight.issues.join("；")}</span>)}
+      </p>)}
+    </div>}
+    <ProductionShots project={project} api={api} onError={onError} onRecover={onRecover} />
+    <QualityRecovery project={project} action={action} busy={busy} active={active} jobs={activeJobs} pendingAction={pendingAction}
+      onEdit={(episode, shot) => {
+        if (project.brief.voiceover && updateNarration) {
+          const narration = window.prompt(t("修改本镜旁白，保存后可优化并继续"), shot.narration);
+          if (narration !== null) updateNarration(project.id, episode.script.number, shot.id, narration);
+        } else onQualityEdit?.(episode, shot);
+      }} />
+    <div className="cards">
+      {!project.selected_script && scripts.candidates.map(candidate => <article className="card" key={candidate.id}>
+        <span className="card-type">{scripts.status || t("剧本候选")}</span>
+        <h3>{candidate.title}</h3><p>{candidate.rationale}</p>
+        {scripts.status && <p className="muted" role="status">{t("第")}{scripts.draftNumber}{t("集内容已返回，可先阅读。审稿与修订完成后开放选择，内容可能调整。")}</p>}
+        <details><summary>{t("展开剧本")}</summary>{candidate.episodes.map(episode => <div key={episode.number}>
+          <h4>{t("第")}{episode.number}{t("集 ·")}{episode.title}
+            {episode.number === scripts.draftNumber && t(" · 待复核")}</h4>
+          <pre>{episode.script}</pre><p>{t("开场：")}{episode.hook}</p>
+        </div>)}</details>
+        {scripts.revisionDraft?.candidate_id === candidate.id && <details>
+          <summary>{t("修改中的新版 · 第")}{scripts.revisionDraft.episode_number}{t("集")}{["running", "queued"].includes(scripts.revisionDraft.status) ? t(" · 待审阅") : t(" · 尚未完成")}</summary>
+          <p>{scripts.revisionDraft.feedback}</p>
+          <p className="muted">{t("整份新版尚未替换当前方案。可在任务详情中查看进度或处理失败。")}</p>
+          {scripts.revisionDraft.candidates.flatMap(c => c.episodes).map(e =>
+            <div key={e.number}><h4>{t("第")}{e.number}{t("集 ·")}{e.title}</h4><pre>{e.script}</pre></div>)}
+        </details>}
+        {(project.script_revisions || []).filter(item => item.candidate_id === candidate.id).slice().reverse().map(item =>
+          <details key={item.job_id}>
+            <summary>{t("版本对照 ·")}{item.feedback.slice(0, 36)}</summary>
+            <p>{t("修改要求：")}{item.feedback}</p>
+            <details><summary>{t("本次修改后的剧本")}</summary>{item.revised.episodes.map(e =>
+              <div key={e.number}><h4>{t("第")}{e.number}{t("集 ·")}{e.title}</h4><pre>{e.script}</pre></div>)}</details>
+            <details><summary>{t("修改前的剧本")}</summary>{item.previous.episodes.map(e =>
+              <div key={e.number}><h4>{t("第")}{e.number}{t("集 ·")}{e.title}</h4><pre>{e.script}</pre></div>)}</details>
+          </details>)}
+        <div className="actions">
+        <button disabled={busy || active || !scripts.selectable} onClick={() => action("script", candidate.id)}>
+          {scripts.status ? t("审稿完成后可选择") : pendingAction?.action === "script" && pendingAction.target === candidate.id
+            ? t("正在选择…") : t("选择这个剧本")}</button>
+        <button disabled={busy || active || !scripts.selectable} onClick={() => {
+          const key = `script:${candidate.id}`;
+          setRevision({ type: "script", target: candidate.id, key, name: candidate.title,
+            description: candidate.rationale, episodeNumbers: candidate.episodes.map(e => e.number) });
+          setRevisionDrafts(values => ({ ...values, [key]: values[key] ?? "" }));
+        }}>{t("提出修改")}</button>
+        </div>
+      </article>)}
+      {assets.map(asset => {
+        const progress = imageProgress(asset.reference, jobs, "references", snapshot.next);
+        const recovery = imageRecovery(asset, jobs, snapshot.next);
+        const variantCount = project.brief.variants_per_asset || 0;
+        const variants = Array.from({ length: Math.max(asset.variants.length, variantCount) },
+          (_, index) => asset.variants[index] || {});
+        const variantPending = variants.find(variant =>
+          ["generating", "saving"].includes(imageProgress(variant, jobs, "variants", snapshot.next)?.state))
+          || variants.find(variant => imageProgress(variant, jobs, "variants", snapshot.next));
+        const variantDone = variants.filter(variant => variant.status === "ready").length;
+        return <article className="card" key={asset.id}>
+        <span className="card-type">{t("参考素材")}</span>
+        <h3>{asset.name}</h3>{preview(asset.reference, "image")}
+        <ReferenceProgress record={asset.reference} jobs={jobs} next={snapshot.next} />
+        {variantPending && <ReferenceProgress record={variantPending} jobs={jobs} stage="variants"
+          next={snapshot.next} compact label={t("变体已完成 {0} / {1}", [variantDone, variants.length])} />}
+        <p>{asset.description}</p>
+        <details><summary>{t("视觉锚点与变体 ·")}{asset.variants.length}</summary>
+          <p>{asset.invariants}</p><p>{asset.visual_prompt}</p>
+          {variants.map((variant, i) => <div key={i}>{preview(variant, "image")}
+            <ReferenceProgress record={variant} jobs={jobs} stage="variants" next={snapshot.next}
+              compact label={variant.label || t("变体 {0}", [i + 1])} />
+          </div>)}
+        </details>
+        {asset.approved ? <>
+          <p className="approved">{t("✓ 已确认")}</p>
+          {confirm("asset", asset.id, true, true)}
+          {productionStarted && <p className="muted">{t("音视频制作已开始，调整素材请创建新项目版本。")}</p>}
+        </>
+          : asset.reference?.status === "ready" ? confirm("asset", asset.id) : <>
+            {!progress && <p className={recovery.rejected ? "revision-error" : "muted"}>{t(recovery.message)}</p>}
+            {confirm("asset", asset.id, false)}
+          </>}
+        {asset.approved && recovery.unknown && <>
+          <p className="muted">{t(recovery.message)}</p>
+        </>}
+        {asset.approved && recovery.rejected && <>
+          <p className="revision-error">{t(recovery.message)}</p>
+        </>}
+        {asset.reference?.mock && <p className="muted">{t("离线参考记录，真实模式生成图片")}</p>}
+      </article>;
+      })}
+      {episodes.map(episode => <article className="card" key={episode.script.number}>
+        <span className="card-type">{t("分集制作")}</span>
+        <h3>{t("第")}{episode.script.number}{t("集 ·")}{episode.script.title}</h3><p>{episode.script.synopsis}</p>
+        <StageNotice compact activity={stageActivity(project, jobs, snapshot.next, {
+          stages: ["storyboard", "prompts", "video", "voice", "edit", "optimize"], episodeNumber: episode.script.number,
+        })} />
+        {preview(episode.output, "video")}{episode.output?.subtitles && preview(episode.output.subtitles)}
+        {episode.output?.quality_status === "review" && <div className="quality-recovery" role="status">
+          <b>{t("待优化预览 · 声音或字幕尚未全部确认")}</b>
+          {(episode.output.quality_issues || []).map((issue, i) => <p key={i}>
+            {issue.order && t("镜头 {0}：", [issue.order])}{t(issue.message)}
+          </p>)}
+        </div>}
+        {episode.preflight?.export_issue && <p className="error" role="status">{t("本集合成待处理：")}{t(episode.preflight.export_issue.message)}{t("。其他集可继续制作。")}</p>}
+        {!!episode.shots.length && episode.shots.every(shot => shot.clip?.file) &&
+          <button disabled={busy || active}
+            onClick={() => action("export", "", true, "", [episode.script.number])}>
+            {pendingAction?.action === "export" && pendingAction.episodeNumbers?.includes(episode.script.number)
+              ? t("正在提交合成…") : t("重新合成声音与字幕")}</button>}
+        <details><summary>{episode.shots.length
+          ? t("分镜与提示词 · {0} / {1} 个镜头", [episode.shots.length, plannedShots])
+          : stageActivity(project, jobs, snapshot.next, { stages: ["storyboard"], episodeNumber: episode.script.number })
+            ? t("分镜正在制作 · 展开查看") : t("分镜尚未生成")}</summary>
+          {!episode.shots.length && <p className="muted">
+            {stageActivity(project, jobs, snapshot.next, { stages: ["storyboard"], episodeNumber: episode.script.number })
+              ? t("计划 {0} 个镜头，首稿返回后自动展示。", [plannedShots]) : t("计划 {0} 个镜头，参考素材准备完成后生成分镜。", [plannedShots])}
+          </p>}
+          {episode.shots.map(shot => <div className="shot" key={shot.id}>
+            <b>{shot.order}. {shot.beat} · {shot.duration}s</b>
+            <p>{shot.visual}<br />{t("镜头：")}{shot.camera}<br />{t("台词：")}{shot.narration}</p>
+            {shot.narration && shot.narration_timing?.estimated_seconds !== undefined && <p className="muted">{t("旁白估算")}{shot.narration_timing.estimated_seconds.toFixed(2)}{t("秒 （含停顿")}{shot.narration_timing.pause_seconds.toFixed(2)}{t("秒） / 镜头")}{shot.duration}{t("秒")}{shot.narration_timing.estimate_status === "over" ? t(" · 有超时风险，请审阅")
+                : shot.narration_timing.estimate_status === "tight" ? t(" · 时长较紧，请注意情绪停顿") : ""}
+            </p>}
+            {shot.narration_timing?.original_narration && <details><summary>
+              {shot.narration_timing.revision_status === "revised" ? t("旁白已局部缩短 · 查看原文") : t("旁白修订待审阅")}
+            </summary><p>{shot.narration_timing.original_narration}</p>
+              {shot.narration_timing.revision_note && <p>{shot.narration_timing.revision_note}</p>}
+            </details>}
+            {shot.voice?.seconds !== undefined && <p className={shot.voice.duration_status === "over" ? "error" : "muted"}>{t("配音实测")}{shot.voice.seconds.toFixed(2)}{t("秒 / 镜头")}{shot.duration}{t("秒")}{shot.voice.duration_status === "over" ? t(" · 请缩短旁白后重新配音，或调整镜头安排") : t(" · 时长通过")}
+            </p>}
+            {shot.voice?.original_audio && <details><summary>{t("已本地调速 · 试听保留的原配音")}</summary>
+              {preview(shot.voice.original_audio, "audio")}
+            </details>}
+            {project.brief.voiceover && updateNarration && <button disabled={busy || active}
+              onClick={() => {
+                const narration = window.prompt(t("修改本镜旁白（最多 200 字），保存后重新配音"), shot.narration);
+                if (narration !== null) updateNarration(project.id, episode.script.number, shot.id, narration);
+              }}>{pendingAction?.action === "narration" && pendingAction.target === shot.id
+                ? t("正在保存旁白…") : t("修改本镜旁白")}</button>}
+            {shot.video_prompt && <pre>{shot.video_prompt}</pre>}
+            {preview(shot.clip, "video")}{preview(shot.voice, "audio")}
+          </div>)}
+        </details>
+        {episode.shots.length === plannedShots && (episode.storyboard_approved ? <p className="approved">{t("✓ 分镜已确认")}</p>
+          : confirm("storyboard", String(episode.script.number)))}
+      </article>)}
+    </div>
+    <ProductionActivity activity={snapshot.activity} project={project} />
+    <ProductionJobHistory jobs={jobs} project={project} api={api} onError={onError} onRecover={onRecover} />
+    {!active && snapshot.next && <p className="muted">{blocked
+      ? t("下一步：先处理失败或待核实的镜头，再继续制作；已完成片段保留。")
+      : t("下一步：{0}", [snapshot.next[1]])}</p>}
+    {!active && snapshot.next?.[0] && <>
+      <div className="episodepick">{episodes.map(episode => <label key={episode.script.number}>
+        <input type="checkbox" checked={!excluded.includes(episode.script.number)} onChange={event =>
+          setExcluded(values => event.target.checked ? values.filter(n => n !== episode.script.number)
+            : [...values, episode.script.number])} />{t("第")}{episode.script.number}{t("集")}</label>)}</div>
+      <button className="continue" disabled={busy} onClick={() => {
+        if (blocked) { onRecover(problems[0]); return; }
+        const numbers = episodes.map(e => e.script.number).filter(n => !excluded.includes(n));
+        if (episodes.length && !numbers.length) onError(t("请至少选择一集"));
+        else action("continue", "", true, "", numbers);
+      }}>{pendingAction?.action === "continue" ? t("正在提交制作…")
+        : blocked ? t("处理失败镜头{0}", [problems.length > 1 ? ` · ${problems.length} 个` : ""]) : t("✦ 继续制作所选集")}</button>
+    </>}
+  </section>;
+}

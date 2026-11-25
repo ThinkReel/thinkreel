@@ -1,0 +1,256 @@
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-ThinkReel-Commercial
+# Copyright (c) 2026 ThinkReel
+
+"""制作提示词只描述转换逻辑，模型 API 细节留在供应商层。
+
+Production prompts describe conversion logic only; provider layers own model API details.
+"""
+import json
+from typing import Literal
+
+from app.domain import Schema
+from app.domain.entities import SpeechBeat
+from pydantic import AliasChoices, ConfigDict, Field, field_validator, model_validator
+from app.prompt.loader import render as render_template
+
+
+GENRE_TEMPLATES = {
+    "production/discover.md", "production/creative_review.md",
+    "production/creative_revision.md", "production/storyboard_visual_repair.md",
+}
+
+
+def genre_guidance():
+    return "\n\n" + render_template("production/genres.md")
+
+
+def render(name, **values):
+    """同一次请求内选择类型；修订任务已带指南时不重复注入。
+
+    Choose the type within the same request; do not reinject guides already included in revision
+    tasks.
+    """
+    result = render_template(name, **values)
+    guidance = genre_guidance() if name in GENRE_TEMPLATES else ""
+    return result + guidance if guidance and guidance not in result else result
+
+
+def legacy_prompt_variants(prompt, schema):
+    """仅去除完整已知附加指南，复用升级前的产物与未知请求身份。
+
+    Remove only complete known supplemental guides to reuse pre-upgrade artifacts and unknown
+    request identities.
+    """
+    without_genres = prompt.replace(genre_guidance(), "")
+    variants = [prompt, without_genres]
+    if schema is CreativeReview:
+        variants.extend(legacy_creative_review_prompt(value) for value in variants[:])
+    return list(dict.fromkeys(variants))
+
+
+class Summary(Schema):
+    summary: str = Field(min_length=1)
+    facts: list[str]
+    characters: list[str]
+    timeline: list[str]
+
+
+class CreativeIssue(Schema):
+    severity: Literal["blocker", "major", "minor"]
+    category: Literal["editorial", "timing", "identity", "execution", "continuity"] = "editorial"
+    location: str = Field(min_length=1, max_length=160)
+    evidence: str = Field(min_length=1, max_length=500)
+    fix: str = Field(min_length=1, max_length=500)
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def normalize_category(cls, value):
+        return value.strip().lower() if isinstance(value, str) else value
+
+
+class CreativeAssessment(Schema):
+    dimension: Literal["audience_appeal", "watchability", "craft"]
+    level: Literal["strong", "needs_improvement"]
+    evidence: str = Field(min_length=1, max_length=400)
+    fix: str = Field(default="", max_length=400)
+
+    @model_validator(mode="after")
+    def actionable(self):
+        if self.level == "needs_improvement" and not self.fix.strip():
+            raise ValueError("质量不足的评价须包含可执行优化建议")
+        return self
+
+
+QUALITY_DIMENSIONS = {"audience_appeal": "吸引力", "watchability": "观赏性", "craft": "创作质量"}
+TECHNICAL_CATEGORIES = {"timing", "identity", "execution", "continuity"}
+
+# 仅分类契约扩展，审阅内容和标准不变；保留此前已付费结果及未知 POST 的缓存身份。
+# Extend only the classification contract, retaining review content and criteria, previously paid
+# results and cache identities for unknown POSTs.
+LEGACY_REVIEW_CATEGORY_GUIDANCE = (
+    "execution（动作/素材不可执行）。视频生成前仍存在 blocker，或 timing/identity/execution 的 major，")
+REVIEW_CATEGORY_GUIDANCE = (
+    "execution（动作/素材不可执行）、continuity（跨镜头动作/空间/道具连续性冲突）。\n"
+    "视频生成前仍存在 blocker，或 timing/identity/execution/continuity 的 major，")
+
+
+def legacy_creative_review_prompt(prompt):
+    return prompt.replace(REVIEW_CATEGORY_GUIDANCE, LEGACY_REVIEW_CATEGORY_GUIDANCE)
+
+
+class DirectionCheck(Schema):
+    direction_id: str = Field(min_length=1, max_length=80)
+    status: Literal["resolved", "unresolved"]
+    evidence: str = Field(min_length=1, max_length=500)
+    # 模型有时随复查证据返回可执行建议；保留并用于下一轮，不应因此拒绝整稿。
+    # Models may return actionable suggestions with recheck evidence; retain them for the next round
+    # rather than rejecting the whole draft.
+    fix: str = Field(default="", max_length=500)
+
+
+class CreativeReview(Schema):
+    issues: list[CreativeIssue] = Field(max_length=12)
+    # 兼容已经保存的仅 issues 审稿结果；新提示词要求完整三维评价。
+    # Support saved issues-only reviews; new prompts require a complete three-dimensional evaluation.
+    assessments: list[CreativeAssessment] = Field(default_factory=list, max_length=3)
+    # 普通审稿和历史缓存不需要此字段；定向修复复查逐项核对输入中的方向。
+    # Ordinary reviews and historical caches do not need this field; targeted rechecks verify each
+    # input direction.
+    direction_checks: list[DirectionCheck] = Field(default_factory=list, max_length=360)
+
+    @property
+    def optimization_issues(self):
+        return self.issues + [
+            CreativeIssue(severity="major", location=QUALITY_DIMENSIONS[a.dimension],
+                          evidence=a.evidence, fix=a.fix)
+            for a in self.assessments if a.level == "needs_improvement"]
+
+    @property
+    def blocking(self):
+        return [issue for issue in self.optimization_issues if issue.severity in {"blocker", "major"}]
+
+
+class ShotVisualPatch(Schema):
+    """模型仅提出局部拍法；回显的台词、时长及运行状态不参与合并。
+
+    Models propose only local filming changes; exclude echoed dialogue, duration and runtime state
+    from merging.
+    """
+    model_config = ConfigDict(extra="ignore")
+    shot_id: str = Field(validation_alias=AliasChoices("shot_id", "id"))
+    direction_ids: list[str] = Field(default_factory=list, max_length=360)
+    visual: str | None = Field(default=None, min_length=1)
+    camera: str | None = Field(default=None, min_length=1)
+    start_state: str | None = None
+    end_state: str | None = None
+    continuity: Literal["cut", "continue"] | None = None
+    beat: str | None = Field(default=None, min_length=1)
+    sound: str | None = None
+    speech_beats: list[SpeechBeat] | None = Field(default=None, max_length=200)
+    asset_ids: list[str] | None = Field(default=None, min_length=1)
+    asset_variants: dict[str, int] | None = None
+
+
+class StoryboardVisualRepair(Schema):
+    patches: list[ShotVisualPatch] = Field(max_length=360, validation_alias=AliasChoices("patches", "shots"))
+
+
+def context(project):
+    selected = next((c for c in project.candidates if c.id == project.selected_script), None)
+    return json.dumps({
+        "content_language": project.brief.content_language,
+        "output_language": "English" if project.brief.content_language == "en" else "简体中文",
+        "title": project.brief.title, "requirements": project.brief.requirements,
+        "style": project.brief.style, "episodes": project.brief.episodes,
+        "episode_seconds": project.brief.episode_seconds,
+        "shot_seconds": project.brief.shot_seconds,
+        "ratio": project.brief.ratio, "resolution": project.brief.resolution,
+        "voiceover": project.brief.voiceover, "native_audio": project.brief.native_audio,
+        "creative_direction": {"title": selected.title, "rationale": selected.rationale} if selected else None,
+    }, ensure_ascii=False)
+
+
+def script_anchors(project):
+    """保留首集设定与最近三集完整剧情，不把全剧正文重复加入每次请求。
+
+    Retain first-episode settings and complete plots from the latest three episodes instead of
+    repeating the entire script per request.
+    """
+    return [{"id": c.id, "title": c.title, "rationale": c.rationale,
+             "first_episode": c.episodes[0].model_dump(),
+             "previous": [e.model_dump() for e in c.episodes[-3:]]}
+            for c in project.candidates]
+
+
+def script_prompt(project, source, number=1, anchors=None, notes=None):
+    return render("production/script.md", request=context(project), episodes=project.brief.episodes,
+                  episode_seconds=project.brief.episode_seconds, source=source, number=number,
+                  anchors=json.dumps(script_anchors(project) if anchors is None else anchors, ensure_ascii=False),
+                  notes=json.dumps(notes or [], ensure_ascii=False)) + "\n" + render("production/directing.md") + genre_guidance()
+
+
+def discover_prompt(project, notes=None):
+    scripts = [e.script.model_dump() for e in project.episodes]
+    return render("production/discover.md", request=context(project), scripts=json.dumps(scripts, ensure_ascii=False),
+                  notes=json.dumps(notes or [], ensure_ascii=False))
+
+
+def storyboard_prompt(project, episode, start=1, batch_size=None, notes=None, video_constraints=None):
+    count = project.brief.episode_seconds // project.brief.shot_seconds
+    batch_size = batch_size or count
+    assets = [{"id": a.id, "kind": a.kind, "name": a.name, "description": a.description,
+               "invariants": a.invariants,
+               "variants": [{"index": i, "label": v.get("label")} for i, v in enumerate(a.variants)]}
+              for a in project.assets]
+    return render("production/storyboard.md", request=context(project), number=episode.script.number,
+                  script=episode.script.model_dump_json(), assets=json.dumps(assets, ensure_ascii=False),
+                  count=count, start=start, end=start + batch_size - 1, duration=project.brief.shot_seconds,
+                  notes=json.dumps(notes or [], ensure_ascii=False),
+                  video_constraints=json.dumps(video_constraints or {}, ensure_ascii=False),
+                  history=json.dumps([s.model_dump(include={'order', 'visual', 'camera', 'start_state', 'end_state', 'continuity', 'beat', 'sound',
+                                                          'narration', 'narration_start', 'audio_source', 'speech_plan', 'asset_ids', 'asset_variants'})
+                                      for s in episode.shots[-12:]], ensure_ascii=False)) + "\n" + render("production/directing.md") + genre_guidance()
+
+
+class PromptItem(Schema):
+    shot_id: str
+    prompt: str = Field(min_length=1, max_length=1800)
+    # 有些模型会回显输入时长；由阶段编排核对，不能覆盖已确认的镜头安排。
+    # Some models echo input durations; stage orchestration verifies them without overriding confirmed
+    # shot arrangements.
+    duration: int | None = Field(default=None, strict=True, ge=1, le=3600)
+
+
+class PromptResult(Schema):
+    prompts: list[PromptItem] = Field(min_length=1)
+
+
+class NarrationRevision(Schema):
+    narration: str = Field(min_length=1, max_length=200)
+
+
+def narration_revision_prompt(project, episode, shot, target_seconds=None):
+    neighbors = [s.model_dump(include={"order", "visual", "beat", "narration"})
+                 for s in episode.shots if abs(s.order - shot.order) <= 1]
+    return render("production/narration_revision.md", request=context(project),
+                  context=json.dumps({"shot_id": shot.id, "order": shot.order,
+                                      "narration": shot.narration, "neighbors": neighbors}, ensure_ascii=False),
+                  duration=shot.duration, target_seconds=round(target_seconds or shot.duration * 0.85, 2))
+
+
+def execution_prompt(project, episode, context_episode=None):
+    neighbors = {s.order: s for s in (context_episode or episode).shots}
+    def boundary(order):
+        shot = neighbors.get(order)
+        return shot.model_dump(include={"order", "visual", "camera", "start_state", "end_state", "continuity",
+                                        "beat", "narration", "asset_ids"}) if shot else None
+    shots = json.dumps([{'shot_id': s.id, 'duration': s.duration, 'visual': s.visual, 'camera': s.camera,
+                     'start_state': s.start_state, 'end_state': s.end_state, 'continuity': s.continuity,
+                     'previous_shot': boundary(s.order - 1), 'next_shot': boundary(s.order + 1),
+                     'beat': s.beat, 'sound': s.sound, 'narration': s.narration,
+                     'speech_plan': [line.model_dump() for line in s.speech_plan] if s.speech_plan is not None else None,
+                     'speech_beats': [beat.model_dump() for beat in s.speech_beats],
+                     'dialogue': s.narration if project.brief.native_audio else "",
+                     'assets': [a.model_dump(include={'name', 'invariants'}) for a in project.assets
+                                                if a.id in s.asset_ids]} for s in episode.shots], ensure_ascii=False)
+    return render("production/execution.md", request=context(project), shots=shots) + "\n" + render("production/directing.md") + genre_guidance()

@@ -1,0 +1,13 @@
+{
+  "Title": "The Last Light",
+  "Source": "Every evening, a small-town clockmaker winds the lamp outside his door. He believes his daughter, who works at sea, will follow its light home. On a stormy night, the town loses power. He takes apart his most treasured clock and uses its gears to repair the lamp. At dawn, his daughter appears at the door carrying a stopped pocket watch: the first piece he made for her.",
+  "Requirements": "Create a warm, restrained short film. Use gears and light as visual metaphors, with an emotional hook at the end of each episode. Write scripts, dialogue and narration in English.",
+  "ContentLanguage": "en",
+  "Style": "Realistic cinema, warm golden light, blue-gray rainy night, film grain",
+  "Episodes": 2,
+  "EpisodeSeconds": 10,
+  "ShotSeconds": 5,
+  "BudgetCny": 50,
+  "Voiceover": true,
+  "Delivery": { "subtitles": "en" }
+}

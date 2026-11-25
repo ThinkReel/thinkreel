@@ -1,0 +1,22 @@
+{
+  "order": 1,
+  "duration": 5,
+  "beat": "好友返回，小林转头确认",
+  "visual": "小林站在门边，转头望向好友",
+  "camera": "固定中景",
+  "narration": "你回来了。",
+  "narration_start": 0,
+  "audio_source": "inherit",
+  "speech_plan": [
+    {
+      "text": "你回来了。",
+      "speaker": "lin",
+      "start": 1,
+      "end": 3,
+      "source": "native",
+      "delivery": "on_screen"
+    }
+  ],
+  "sound": "门轴轻响",
+  "asset_ids": ["lin"]
+}

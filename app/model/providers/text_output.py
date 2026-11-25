@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-ThinkReel-Commercial
+# Copyright (c) 2026 ThinkReel
+
+"""文本响应的本地校验；格式错误保留响应供存档，不重新请求供应商。
+
+Validate text responses locally; retain malformed responses for archiving without another
+provider request.
+"""
+from pydantic import ValidationError
+
+
+class TextOutputError(ValueError):
+    def __init__(self, message, output, usage, finish_reason=None):
+        super().__init__(message)
+        self.output, self.usage, self.finish_reason = output, usage, finish_reason
+
+
+def validate_text_output(output, schema, usage=None, finish_reason=None):
+    usage = usage or {}
+    if finish_reason == "length":
+        raise TextOutputError("文本输出截断，请提高 max_tokens 或减少分集时长",
+                              output, usage, finish_reason)
+    content = output.strip()
+    if content.startswith("```") and "\n" in content:
+        content = content.split("\n", 1)[1].rsplit("```", 1)[0]
+    try:
+        return schema.model_validate_json(content)
+    except ValidationError as error:
+        errors = error.errors(include_url=False)
+        locations = []
+        for item in errors[:3]:
+            location = ".".join(map(str, item["loc"])) or "JSON"
+            value = item.get("input")
+            # 只补充短枚举值；正文、超长内容及其它校验输入不进入诊断日志。
+            # Include only short enum values; exclude body text, long content and other validation inputs from
+            # diagnostic logs.
+            if (item["type"] == "literal_error" and isinstance(value, str)
+                    and 0 < len(value) <= 64 and value.isprintable()):
+                location += f"（不支持的枚举值 {value!r}）"
+            locations.append(location)
+        message = f"{schema.__name__} 返回结构不符合要求（{len(errors)} 处）：" + "、".join(locations)
+        raise TextOutputError(message, output, usage, finish_reason) from error

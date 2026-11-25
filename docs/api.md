@@ -1,0 +1,382 @@
+# 制作 API
+
+所有业务接口使用 **POST**。除 `/health` 外均以 `/api` 开头，请求字段使用大驼峰；兼容旧 snake_case 输入，返回值与 SSE 保持原格式。首页、Swagger 和 OpenAPI 文档入口使用框架 GET。每个接口有 `summary`/`description`，请求参数有字段说明，可在 `/docs` 查看。
+
+配置 `API_TOKEN` 后携带 `Authorization: Bearer TOKEN`。提交任务和后处理必须携带 `Idempotency-Key`；换一个键才是新的提交意图，不能在改变内容后复用旧键。
+
+视频任务失败时，快照中对应镜头的 `remote.error` 保留供应商 `code/message`，
+任务 `error` 返回集号、镜头编号及可读原因。例如 MiniMax `1008 / insufficient balance`
+提示供应商账户余额不足；项目预算不会为供应商账户充值。
+旧任务可能只有 `failed`，可用 `PYTHONPATH=. .venv/bin/python scripts/inspect_video_failure.py TASK_ID`
+只读查询已有 MiniMax 任务；该命令不重新提交视频、不修改项目。
+
+`POST /health` 无需鉴权。Worker 完成成功的队列检查后返回 200，正文包含 `status: "ok"`、`worker: "single"`、`worker_ready: true`。启动尚未就绪、调度检测到存储异常正在退避重试、或 Worker 已停止时返回 503、`status: "unavailable"`、`worker_ready: false`；`error` 仅返回异常类型，不包含连接串或凭证。存储恢复后的成功检查会自动恢复 200。
+
+```bash
+curl -sS http://127.0.0.1:8000/api/projects \
+  -H 'Content-Type: application/json' \
+  --data-binary @examples/brief.json
+```
+
+将返回的项目 `id` 用于后续接口：
+
+```bash
+curl -sS http://127.0.0.1:8000/api/projects/PROJECT_ID/jobs \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: script-v1' \
+  -d '{"Stage":"script","EpisodeNumbers":[]}'
+```
+
+| 方法与路径 | 内容 |
+| --- | --- |
+| `POST /models` | 可选模型、报价、密钥是否配置及视频规格，不返回密钥 |
+| `POST /projects` | 创建项目，结构参考 `examples/brief.json` |
+| `POST /projects/list`、`POST /projects/{id}` | 制作项目列表与完整快照 |
+| `POST /projects/{id}/clone` | 将制作要求复制为新项目 |
+| `POST /projects/{id}/next` | 返回下一可执行阶段，或等待用户确认的原因 |
+| `POST /projects/{id}/budget` | `{"BudgetCny":200}`，不得低于已预留费用 |
+| `POST /projects/{id}/scripts` | 导入 `ScriptCandidate` 并选中 |
+| `POST /projects/{id}/scripts/select` | `{"CandidateId":"候选ID"}` |
+| `POST /projects/{id}/scripts/revise` | 按要求修订候选，返回后台任务；需 `Idempotency-Key` |
+| `POST /projects/{id}/assets/{asset_id}/reference` | `{"Url":"公开可访问的HTTPS图片URL"}` |
+| `POST /projects/{id}/assets/{asset_id}/decision` | `{"Approved":true,"Feedback":""}` |
+| `POST /projects/{id}/episodes/{number}/storyboard` | `{"Shots":[...]}`；修改后需重新确认 |
+| `POST /projects/{id}/episodes/{number}/decision` | 确认/拒绝当前集分镜 |
+| `POST /projects/{id}/episodes/{number}/shots/{shot_id}/narration` | `{"Narration":"缩短后的旁白"}`，保留视频，清除该镜头配音和该集成片 |
+| `POST /projects/{id}/jobs` | `{"Stage":"video","EpisodeNumbers":[1,2]}` |
+| `POST /projects/{id}/jobs/list`、`POST /jobs/{job_id}` | 任务状态、事件、错误及后处理结果 |
+| `POST /jobs/{job_id}/cancel` | 在镜头/阶段边界取消本地任务 |
+| `POST /jobs/{job_id}/retry` | `{"AllowPaidRetry":false}`，默认仅复用已知断点 |
+| `POST /projects/{id}/recover-video` | 补录未知提交的远程任务 ID |
+| `POST /projects/{id}/episodes/{number}/shots/{shot_id}/check` | `{"TaskId":null}` 查询原任务；未知提交可填任务编号，成功后保存原片段，不提交新视频 |
+| `POST /projects/{id}/episodes/{number}/shots/{shot_id}/retry` | `{"AllowPaidRetry":true}` 且带 `Idempotency-Key`，先查原任务，仅确认失败后重新生成当前镜头 |
+| `POST /projects/{id}/episodes/{number}/shots/{shot_id}/generate` | 带 `Idempotency-Key`，单镜头排队生成；已有任务复用，已完成片段保留 |
+| `POST /projects/{id}/postprocess` | 音视频后处理任务，返回 202 |
+| `POST /files` | multipart `File` 上传素材，返回文件 ID |
+| `POST /files/{filename}` | 下载素材、成片或字幕二进制 |
+| `POST /files/{filename}/resolve` | 鉴权后签发预览 URL、过期时间与 MIME，本地缺失时恢复 |
+| `POST /projects/{id}/artifacts` | 返回初始产物快照与不可变增量历史 |
+| `POST /projects/{id}/notes` | `{"Kind":"quality","Content":"质检正文"}`；类型为 strategy/prompt_review/quality/publishing/analytics |
+| `POST /projects/{id}/notes/list` | 返回项目策划、质检及发布复盘正文 |
+
+分镜中的 `narration_timing` 返回保守语速与停顿估算、风险及局部修订原文；
+`voice.seconds`/`voice.duration_status` 返回实际音频时长及是否超时。
+估算超限允许保存和审阅；实测超时会暂停自动导出，缩短对应旁白后继续制作即可只重配该镜。
+保存相同旁白不清除产物，提交结果待核实的配音须先核实才能修改。
+
+`stage` 可选：`auto`、`script`、`discover`、`references`、`variants`、`storyboard`、`prompts`、`video`、`voice`、`edit`。`auto` 自动推进到下一个人工确认点或完成成片。其余前四项属于全剧，不能限定分集；省略 `episode_numbers` 时处理所有已选剧本分集。`postprocess` 使用专门接口。
+
+剧本/分镜生成后进行独立文本审稿并最多自动优化两轮，保存可用版本继续，不因剩余编辑意见令任务失败。`quality` 笔记记录 `scope/passed/mock/issues`，每条含 `severity/location/evidence/fix`；优化完成记录额外含 `optimization="completed"`、`rounds`、`revision_note`。`passed=false` 表示仍有编辑建议，不代表制作失败。新增视频及已确认失败的重试在提交前自动优化待生成镜头的提示词，保留已确认剧情、旁白、镜头及原任务查询逻辑。相同调用复用文本缓存，已完成的视频前优化按内容指纹复用，额外文本费用计入预算。结构不匹配的修订保留上一版可用内容，预算或供应商异常仍按实际故障处理。可通过项目 `notes` 查询记录；已进入制作的整体结构调整请复制新项目。文本通过不代表成片质量或投放效果通过。
+
+项目响应新增 `script_draft`，默认 `{}`；首稿返回及每轮可用修订后更新为
+`{job_id, episode_number, round, candidates}`，其中 `candidates` 仅含当前集三个方案，
+`round=0` 为首稿，`1/2` 为已应用的修订轮次。正式 `candidates` 仍只追加审稿完成的分集。
+草稿可读但不能选择，选择接口仍校验任务已结束及完整连续集数；当集定稿后清空草稿，
+失败或取消后保留待复核内容。通过 `job_id` 对应任务状态区分审稿中、等待续跑与待复核。
+不同项目默认 2 路执行，环境变量 `MAX_INFLIGHT_PROJECTS=1..4` 可配置；同一项目任务由 SQL 互斥领取，
+提交、取消、幂等与付费重试接口保持现有语义。
+
+候选卡片支持“提出修改”，可勾选集数并填写自然语言要求。修订只改指定候选；
+整份新版完成并保存前保留原候选，失败或取消时可继续阅读原稿。
+修订中的 `script_draft` 另有 `operation="revise"`、`candidate_id`、`feedback`、
+`completed`（已完成分集断点）。项目 `script_revisions` 保存修改要求及 `previous/revised` 完整版本，
+界面可展开版本对照；完成后仍须用户选择。已选定或已提交视频的项目请创建新项目版本后修改。
+
+```bash
+curl -X POST "$BASE/api/projects/$PROJECT/scripts/revise" \
+  -H "Authorization: Bearer $API_TOKEN" -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: revise-script-v1' \
+  -d '{"CandidateId":"候选ID","Feedback":"减少唱词，增加人物互动，结尾呼应开场","EpisodeNumbers":[1]}'
+```
+
+省略 `EpisodeNumbers` 或传 `[]` 调整全部集数。聊天动作也可用
+`{"Action":"script","TargetId":"候选ID","Approved":false,"Feedback":"具体修改要求","EpisodeNumbers":[1],"RequestId":"revise-v1"}`。
+对话 Agent 使用 `revise_script` 工具；任务复用剧本推理配置、预算预留与未知 POST 保护。
+
+新的审稿结果额外含 `assessments`，各条为 `dimension`（`audience_appeal/watchability/craft`）、`level`（`strong/needs_improvement`）、`evidence` 和 `fix`。任一维度为 `needs_improvement` 即触发自动优化，即使 `issues=[]`；优化完成笔记另存 `initial_issues` 与 `changes`（实际修订字段）。任务进度提示原因、优化方向和实际改动，未产生修改会如实说明。旧版仅含 `issues` 的缓存仍可解析；视频前优化指纹包含新版评价标准，避免误复用旧标准结果。评价不使用虚构的真实评分或流量预测。
+
+视频生成先执行质量检查：后期配音先生成并实测，轻微超时可在 15% 范围内本地调速，
+原音频保存在 `voice.original_audio`；字幕 cue 与实测配音共用同一时间轴。
+`episode.preflight` 返回 `status`（`checking/passed/blocked`）、本次 `shot_ids` 和时间；
+`shot.preflight` 返回 `issues/warnings/remedies/reference_asset_ids/audio_seconds/cue` 与内容指纹。
+`passed` 表示文本、音频时长和实际人物参考覆盖通过，不代表实际画面或口型已验证。
+无报告的旧项目会在下次生成前检查，原任务查询不受影响。
+任一目标集有明显配音超时、参考容量不足/不可用，或两轮优化后仍有技术冲突时，
+常规批量生成跳过问题镜头，通过检查的镜头继续；可选择 `Action=optimize` 或 `Stage=optimize`
+局部压缩台词、重新配音及复审后继续。原台词、原音频及已完成片段保留，单镜重试仍先核实原任务。
+审稿 issue 支持 `category=editorial/timing/identity/execution/continuity`，
+默认 `editorial` 兼容旧缓存；生成前 `blocker` 或技术类 `major` 阻断，剩余审美建议继续保存。
+`continuity` 为跨镜头动作、空间或道具连续性冲突，属于技术类。
+已知分类兼容首尾空白及大小写，未知分类仍报错并保存响应；提示词分类扩展后仍能复用旧缓存，
+格式失败的已保存结果先本地解析，未知 POST 不会自动重发。
+原生声音在生成前只能预估时长，实际对白与口型须生成后复核；导出字幕必须提供镜头内时间轴
+`clip.subtitle_cues=[{"start":0.25,"end":2.0,"text":"已校准的对白"}]`，缺少时会报错。
+后期配音字幕按真实音轨首尾声音边界显示，属于句段级对齐，不是逐字识别。
+分镜新增 `start_state/end_state` 和 `continuity`（默认 `cut`；`continue` 表示同机位动作延续）。
+首帧模型提交连续动作镜头时使用上一镜实际尾帧，前镜未完成则等待。成片元数据新增 `timeline`、
+`audio_source`、`subtitle_granularity`；原分镜时长与已有文件保持不变。
+
+## 聊天与会话
+
+聊天请求 DTO 位于 `app/server/request/chat_request.py`，支持原工程的 `Message`/`RequestId`/`Model`/`ModelOverrides` 与对应 snake_case 写法。
+`Resolution`、`ShotSeconds`、`Ratio`、`ImageSize`（图片档位）、`VoiceId`、`NativeAudio`、`Voiceover`
+保存为创建项目的选项；已有项目规格固定，修改时返回冲突提示。未创建项目可只配置文本模型聊天；
+`Delivery={"subtitles":"zh"}` 支持 `zh/en/bilingual/none`，字幕交付选项可在既有项目中修改，
+仅清除集级导出；`Action=export` 可保留原片段重新合成声音与字幕。字幕配置随对话消息保存。
+创建制作项目时会检查图片/视频/所需配音模型的实际密钥、价格和能力。原生声音与后期配音互斥。
+
+用户在同一会话选定另一制作题材时，助手调用 `create_project(switch_project=True)` 创建独立新项目，
+创建参数校验通过后自动取消旧项目排队及运行任务，再切换会话、保存新策略并提交剧本。
+当前会话关联和 `STATE_SNAPSHOT` 更新为新项目；旧项目的结果、请求状态、费用及任务历史保留，
+可从 `/projects/list` 查询。返回 `previous_jobs` 包含停止请求与当前状态；运行任务收尾后释放槽位。
+助手也可调用 `cancel_production` 停止当前会话项目，不影响其他项目。相同完整需求重复创建返回 `existing`，
+不同需求未带切换参数时返回 `switch_required`，助手依据用户已明确的换题材要求继续，不中断整轮。
+`submit_production(stage="script"/"auto")` 比较最新完整策略与原剧本任务提交时的策略。
+策略改变则自动创建新版本、复制最新策略、取消旧任务并更新会话；返回 `switched`、`previous_project_id` 和
+`previous_jobs`。相同策略已有完整剧本时，`script` 返回 `status="already_complete"`、`submitted=false`，
+不会提交空任务。后台剧本使用任务提交时的策略；空跑历史不改变比较基线。
+制作工具完成后立即发送 `STATE_SNAPSHOT`，客户端按会话关联及项目、任务 revision 丢弃延迟旧状态。
+
+```json
+{
+  "Message": "根据上传长文制作两集短片，每集60秒",
+  "RequestId": "story-h3-v1",
+  "Model": "deepseek",
+  "ModelOverrides": {"image": "seedream-4.5", "video": "minimax-h3"},
+  "Resolution": "768P",
+  "ShotSeconds": 15,
+  "Skill": "video-production",
+  "Attachments": []
+}
+```
+
+H3 使用 768P/2K，H3 Max 使用 480p/768P；实际 HTTP 请求将 480p 转成供应商要求的 480P。
+结构化项目示例见 `examples/brief.h3.json`。`POST /api/models` 返回模型的画幅、时长、分辨率、
+图片档位及映射、参考图上限、音色和语音参数；客户端按目录限制选择。
+`ModelOverrides` 中的 text/image/video/speech 是能力枚举，保持原值。
+选择优先级、增加规格与完整请求见 [模型配置参考](models.md)。
+
+| 方法与路径（均有 `/api` 前缀） | 内容 |
+| --- | --- |
+| `POST /skills` | 工厂可加载的八项短视频技能 |
+| `POST /sessions` | `{"Name":"新对话","Model":"auto"}` |
+| `POST /sessions/list` | 会话历史与所选模型 |
+| `POST /sessions/{id}` | 会话、Conversation 消息、关联项目、制作任务和下一步 |
+| `POST /sessions/{id}/update` | `{"Name":"新名称"}` 或 `{"Pinned":true}`，也可同时提交；返回更新后的会话，正在响应时返回 409 |
+| `POST /sessions/{id}/delete` | 删除会话及历史消息、回答事件和用量记录，返回 `{"id":"会话ID","deleted":true}`；正在响应返回 409，不存在返回 404 |
+| `POST /sessions/{id}/chat` | 消息与模型选择，返回 SSE |
+| `POST /sessions/{id}/chat/resume` | `{"MessageId":"回答消息ID","FromIndex":3}`，仅续接该回答；兼容 RequestId |
+| `POST /sessions/{id}/chat/status` | `{"MessageId":"回答消息ID"}`，返回 message_id、status、total_results、next_index |
+| `POST /sessions/{id}/actions` | 确认剧本/素材/分镜，或继续所选集；返回 `action_notice`，单独保存操作记录 |
+
+最近对话按置顶、今天、昨天、7 天内、30 天内和更早分组。右侧「更多」菜单提供重命名、
+置顶/取消置顶、分享、多选和删除；菜单可用方向键选择、Esc 关闭。名称和置顶状态保存到服务端，
+分享提供对话内容预览、复制和 Markdown 导出。多选可全选后批量删除；部分失败时保留未删除项供重试。
+删除前需确认，删除当前对话会回到新创作页面。
+关联制作项目、媒体文件和用户偏好保留。删除运行中的对话不会中断模型或制作任务，
+需等待回答完成后重试。可运行 `.venv/bin/python -m scripts.verify_session_delete` 验证删除与重启行为。
+交互验证可运行 `.venv/bin/python -m scripts.verify_session_sidebar`，脚本会启动一次性离线环境，
+检查菜单键盘操作、重命名/置顶、延迟快照返回、分享、小屏定位和批量失败重试；需安装
+`e2e` 可选依赖和 Google Chrome（`bash bin/install.sh --extra e2e`）。
+
+列表、轮询和 SSE 返回的会话元数据统一按 `revision` 合并，旧响应不能覆盖刚保存的名称或置顶状态。
+同一会话重复删除共享在途请求；切换连接凭证后，旧连接的列表和修改响应不会写入新连接的状态。
+服务层只允许修改 `name`、`pinned` 并独立校验。删除与回合注册/运行共用锁，先清理检查点及缓存，
+再事务删除历史；清理失败返回 409 并保留会话供重试。客户端断开时等待删除结束后才释放锁。
+已完成回合的订阅在记录删除后正常结束；制作项目、媒体和长期偏好仍独立保留。
+
+会话详情的 `activity` 返回确认记录、修改意见与时间，界面默认折叠展示；
+按钮操作不追加聊天消息。旧的固定确认消息对只读折叠，真实聊天与原始存档保留。
+
+可运行示例（服务启用令牌时补充 Authorization 头）：
+
+```bash
+SESSION_ID=$(curl -sS http://127.0.0.1:8000/api/sessions \
+  -H 'Content-Type: application/json' -d '{"Model":"deepseek"}' \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+curl -N "http://127.0.0.1:8000/api/sessions/$SESSION_ID/chat" \
+  -H 'Content-Type: application/json' \
+  -d '{"Message":"请制作一个雨夜回家的短视频","Model":"deepseek","RequestId":"demo-first"}'
+```
+
+聊天请求可传 `model_overrides`（image/video/speech）、`skill`（如 video-production）、`attachments`（上传得到的 filename 列表）。相同 request_id 与相同请求会重放已保存事件，不重复工具调用；同一个 ID 换内容返回 409。文本模型切换使用同一 LangGraph 检查点线程。制作任务执行期间切换制作模型返回冲突，应等任务完成。
+
+SSE 沿用原事件格式：`type`、`threadId`、`runId`、`timestamp`。主要事件是 RUN_STARTED、TOOL_CALL_START、TOOL_CALL_RESULT、TEXT_MESSAGE_CONTENT（delta）、STATE_SNAPSHOT（external 项目状态）、RUN_FINISHED、RUN_ERROR。HTTP 200 后的 Agent 错误由 RUN_ERROR 表达。
+
+事件额外带 `eventIndex`（从 0 开始）；每帧 `id` 为下一条事件的索引。例如收到 `eventIndex: 2` / `id: 3` 后，以 `FromIndex: 3` 续接，避免重复拼接文本。游标不参与消息幂等校验，相同 RequestId 可在运行中或完成后重连，不重复调用模型和工具。原 `/chat` 接口也支持 `FromIndex` 或 `Last-Event-ID` 请求头（请求头优先）；再次提交时其他消息字段必须与首次一致。独立 `/chat/resume` 接口只需请求 ID 和游标，不需要重传附件或模型设置。
+
+```bash
+curl -N "http://127.0.0.1:8000/api/sessions/$SESSION_ID/chat/resume" \
+  -H 'Content-Type: application/json' \
+  -d '{"RequestId":"demo-first","FromIndex":3}'
+```
+
+运行中的订阅等待新事件并每 15 秒发送心跳；不同订阅不会争抢事件。请求不存在返回 404；负游标返回 422，超过已保存事件数返回 400；终止回合从末尾游标续接返回空流。事件保存在 SQL，会话数据未删除时可重放，Redis 缓存过期或不可用不影响续接。进程重启后保留已发事件，并为未完成回合追加 RUN_ERROR、标记 interrupted；生产者不会自动重跑。当前采用单个 Agent 服务进程管理运行生命周期，不支持多个独立运行进程共享同一数据目录。
+
+每条回答都有持久 `message_id`，首次发送可传 `MessageId`（1–64 个字母、数字、下划线或连字符），省略时服务器生成；同一 RequestId 不可更换 MessageId。所有 SSE 事件携带同一回答的 `messageId`，最终历史消息沿用该 ID。MessageId 跨会话不能复用；查询或续接仍需匹配其所属 sessionId。RequestId 继续作为发送幂等键，旧接口和旧历史保持兼容。
+
+打开或刷新会话时，`POST /sessions/{id}` 返回历史消息及正在生成的回答，`active_streams` 提供续接信息，例如：
+
+```json
+{
+  "active_streams": [{
+    "message_id": "running-message",
+    "user_message_id": "用户消息ID",
+    "request_id": "demo-first",
+    "status": "running",
+    "next_index": 3
+  }]
+}
+```
+
+`messages` 中对应回答的 `content.response_content` 与 `next_index` 来自同一份持久事件快照。先显示这些文本，再按 MessageId + next_index 订阅后续事件；不要把会话详情文本与从 0 重放的文本直接拼接。后台在快照读取之后产生的事件也会补发。当前同一会话只允许一条回答运行，不同会话独立运行。
+
+React 打开或刷新窗口会自动恢复 `active_streams` 中的回答；生成中切换会话只取消旧窗口订阅，后台任务继续执行，切换回来重新读取文本与游标。遇到断线或 45 秒无数据时最多重试 5 次，按 0.5、1、2、4、8 秒退避。4xx 错误直接提示；重试耗尽后可点击会话再次续接。快照已包含终止事件、续接返回空流时，客户端查询消息状态确认完成，避免无意义重试。
+
+动作示例：`{"Action":"script","TargetId":"候选ID","RequestId":"select-v1"}`；素材和分镜分别使用 Action=asset/storyboard，分镜 TargetId 为集数字符串。继续制作使用 `{"Action":"continue","EpisodeNumbers":[1],"RequestId":"continue-e1"}`。
+
+参考图片未通过内容检查时，素材卡片支持“修改或导入参考素材”。修改会直接替换画面描述及视觉锚点，
+只重置对应素材的参考图和变体，已成功的其他素材与费用账本保留；相关分镜重新等待生成与确认。
+已确认的素材仍保留“提出修改”入口；已开始生成音视频时入口显示限制说明，须创建新项目版本。
+例如会话动作 `{"Action":"asset","TargetId":"素材ID","Approved":false,"VisualPrompt":"成年人物，蓝色唐式服装，舞台暖光","Invariants":"蓝色服装、黑色发冠","Feedback":"表情自然","RequestId":"asset-edit-v1"}`。
+相同字段也可用于 `POST /projects/{id}/assets/{asset_id}/decision`。
+
+已确认的 Seedream HTTP 400 `OutputImageSensitiveContentDetected` 保存为 `reference.status=failed`，
+内部记录 `error.kind=content_rejected`、供应商错误码、请求 ID 及 purpose；继续制作不会自动重提。
+超时、连接错误及未识别错误仍为 `submitting`，带 `error.kind=submission_unknown`。
+旧版只有 `submitting` 的记录同样须核实原请求，显式传 `AllowPaidRetry:true` 才能重置。
+保存修改本身不调用生成模型；继续制作会预留新的生成费用，原预留费用不假定退款。
+
+导入会话动作：`{"Action":"asset_import","TargetId":"素材ID","ReferenceUrl":"https://example.com/reference.png","RequestId":"asset-import-v1"}`。
+只下载归档图片，等待用户预览确认；不调用生成模型。结果未知的原请求也须核实并传
+`AllowPaidRetry:true` 才能替换断点。直接导入接口 `/assets/{asset_id}/reference` 支持相同标志。
+已提交视频的项目禁止修改和导入素材，须复制新项目。
+
+### 用户错误与诊断日志
+
+HTTP 400/409/422/500 返回安全文案及 `error_id`，例如
+`{"detail":"操作未完成，请稍后重试；已完成的内容会保留。","error_id":"32位问题编号"}`。
+参数校验不回显输入值、请求正文或内部校验上下文。HTTP 状态仍保留，供客户端判断认证、
+冲突与重试；响应 `X-Request-Id` 可关联请求日志。
+
+项目、任务、会话及产物历史 JSON 均执行公开数据投影，移除错误码、供应商请求 ID、
+堆栈、原始工具消息及文本生成缓存；历史存档只读处理，不影响恢复断点。
+SSE 的错误、工具失败、状态快照及重放也执行相同处理。工具异常先转换为安全反馈，
+避免下一次模型调用引用原始接口报错。页面只显示用户提示和问题编号，取消原始错误详情。
+
+日志位于 `DATA_DIR/logs/app.log`（默认 `data/logs/app.log`）。按 `error_id` 查询对应失败；
+后台制作任务的问题编号采用任务 ID，可关联 `job_id/project_id/stage`。
+模型调用日志含 `provider/model/model_id/api_host/api_path`；失败日志含供应商错误码、
+请求 ID、HTTP 状态、异常类型和代码位置。凭证、签名 URL、提示词和完整供应商响应不进入日志。
+业务提示采用明确文案映射，未知异常统一提示；配音实测秒数等必要业务信息可经过限定格式返回。
+
+`POST /files` 额外支持 TXT/MD，用于长文附件；返回 file、filename、原 name、对象键及校验信息。配置对象存储后自动归档；文本附件供 Agent 读取，音视频附件用于后处理，图片和音视频不会自动被文本模型理解。
+
+## 自定义剧本示例
+
+```json
+{
+  "Title": "自己的剧本",
+  "Rationale": "聚焦灯光和回家的视觉线索",
+  "Episodes": [
+    {
+      "Number": 1,
+      "Title": "归航",
+      "Synopsis": "钟表匠修好灯，女儿循灯回家",
+      "Script": "场景一：雨夜，老人拆开钟，取出齿轮。场景二：清晨，灯下出现女儿。",
+      "Hook": "灯灭了，海上的人还能找到家吗？",
+      "Cliffhanger": ""
+    }
+  ]
+}
+```
+
+剧本集数必须与项目一致。如项目有两集，需要按 1、2 连续提供两集。可以通过 `model_overrides` 显式选择模型：
+
+```json
+{"text":"deepseek","image":"glm-image","video":"seedance-fast","speech":"minimax-speech"}
+```
+
+分镜的 `asset_ids` 引用已确认素材，可用 `asset_variants: {"素材ID":0}` 选择其变体，索引从 0 开始；不提供则使用关键参考。首帧模式会使用第一个有效引用图，因此应把主要场景或角色放在第一项。
+
+## 恢复未知视频提交
+
+```json
+{
+  "EpisodeNumber": 1,
+  "ShotId": "镜头ID",
+  "TaskId": "供应商后台任务ID"
+}
+```
+
+仅可补录处于 `submitting` 的镜头，任务编号录入位于高级选项。历史任务记录和底部镜头栏都有「处理历史镜头」入口；每条视频任务记录也可点击「处理这次任务的镜头」。面板内可选择所有镜头：点击「查看最新进度」由系统查询已有任务，待生成镜头点击「生成此镜头」，已有任务可「检查并重试此镜头」，成功片段直接预览。面板不提示账户余额。
+
+后台任务不锁住镜头操作。有后台任务时，`check` 返回 `job` 与排队提示，由同一 Worker 查询一次并保存最新状态；仍在生成时不会持续占用查询任务。`generate` 始终排队，仅限定目标镜头，执行时已有片段或供应商任务直接复用。
+
+`retry` 需要勾选仅原任务确认失败后可能再次计费的授权，始终只保存队列任务及 `previous_remote`。Worker 执行时查询原任务：运行中终止本次重试并提示继续等待；成功下载原片段；确认 `failed/cancelled/expired` 后才同事务清除镜头断点并写入开始重试事件。查询失败、状态不明、任务编号缺失或镜头已换任务时不会重新提交。重试已开始后，排队恢复只查询新任务，不重复清除或提交。界面通过任务事件的 `retry_outcome` 与 `message` 展示 `running/completed/regenerating/regenerated/unconfirmed/changed` 结果，关闭后重新打开也可查看。排队不修改正在使用的项目快照，幂等键重放返回同一任务，相同待处理操作复用队列任务。已完成片段、其他镜头、配音及费用账本保留。
+
+```bash
+# 查看最新进度；提交未知时可将 null 替换为已有任务编号。
+curl -X POST "http://127.0.0.1:8000/api/projects/$PROJECT_ID/episodes/1/shots/$SHOT_ID/check" \
+  -H "Authorization: Bearer $API_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"TaskId":null}'
+
+# 生成尚未提交的单个镜头。
+curl -X POST "http://127.0.0.1:8000/api/projects/$PROJECT_ID/episodes/1/shots/$SHOT_ID/generate" \
+  -H "Authorization: Bearer $API_TOKEN" -H 'Idempotency-Key: shot-generate-001'
+
+# 明确接受再次计费后，仅重新生成该镜头。网络重放须复用同一幂等键。
+curl -X POST "http://127.0.0.1:8000/api/projects/$PROJECT_ID/episodes/1/shots/$SHOT_ID/retry" \
+  -H "Authorization: Bearer $API_TOKEN" -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: shot-retry-001' -d '{"AllowPaidRetry":true}'
+```
+
+未知图片/文本/语音提交须核实费用后显式允许再次付费；图片也可直接导入已有结果。
+
+## 字幕与混音
+
+```json
+{
+  "Operation": "subtitles",
+  "InputFile": "上传得到的文件ID.mp4",
+  "Cues": [
+    {"Start": 0, "End": 2.5, "Text": "灯光照亮了回家的路"},
+    {"Start": 3, "End": 5, "Text": "他等到了她"}
+  ],
+  "Burn": false
+}
+```
+
+`burn=false` 生成独立 SRT；`true` 使用 FFmpeg 烧录字幕，运行环境需要带字幕滤镜和中文字体的 FFmpeg。内置 FFmpeg 在不同平台的滤镜能力可能不同，失败时会返回明确处理错误。
+
+```json
+{
+  "Operation": "mix_audio",
+  "InputFile": "成片ID.mp4",
+  "AudioFile": "音乐ID.mp3",
+  "Volume": 0.2
+}
+```
+
+背景音乐不足时循环，按视频的原音轨长度结束。输入视频需要音轨；本项目导出的无旁白视频也会包含静音轨。`extract_audio` 与 `normalize_audio` 返回 WAV，后者采用 FFmpeg `loudnorm`。
+
+上传支持 MP4/MOV/WAV/MP3/M4A/PNG/JPG/WEBP/SRT/TXT/MD，单文件上限 500MB。文件 ID 为服务生成的相对路径；配置对象存储后，制作参考图可重新签发供应商可访问地址。仅本地模式仍需公共 HTTPS 来源供远端模型读取。
+
+历史预览：POST `/api/files/FILE_ID.mp4/resolve` 返回 `{"file":"...","url":"/media/...?...","expires_at":...,"mime":"video/mp4"}`。
+将 url 用于 img/video/audio 的 src；该签名 GET/HEAD 支持 Range，无须把 Bearer 放进 URL。
+链接过期或服务重启后重新 POST 解析；客户端历史只保存 file，不保存 Blob 或临时签名作为文件身份。
+
+常见错误：400 为制作依赖、规格或预算校验失败；401 为凭证不匹配；404 为资源不存在；409 为项目有任务运行、幂等键冲突或状态版本冲突；422 为请求结构不合法。后台执行错误保存在任务 `error` 中。
+
+POST 下载和上传的可运行示例：
+
+```bash
+curl -sS -X POST http://127.0.0.1:8000/api/projects/PROJECT_ID/artifacts
+curl -sS -X POST http://127.0.0.1:8000/api/files -F 'File=@examples/brief.json;filename=brief.txt'
+curl -sS -X POST http://127.0.0.1:8000/api/files/FILE_ID.mp4 -o output.mp4
+curl -sS http://127.0.0.1:8000/api/projects/PROJECT_ID/notes \
+  -H 'Content-Type: application/json' \
+  -d '{"Kind":"quality","Content":"结构已验，视觉和听觉待验"}'
+```
+
+产物历史的 `content.changes` 采用字段/数组索引路径，`content.removed` 表示删除项；
+按 `project_revision` 升序从初始快照应用可回溯制作状态。当前完整状态仍读取项目详情。

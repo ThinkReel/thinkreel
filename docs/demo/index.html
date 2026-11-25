@@ -1,0 +1,44 @@
+<!doctype html>
+<!--
+SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-ThinkReel-Commercial
+Copyright (c) 2026 ThinkReel
+-->
+
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ThinkReel · 从一个念头到一部作品</title>
+  <link rel="stylesheet" href="./player.css">
+</head>
+<body>
+  <main class="studio">
+    <header class="masthead">
+      <a class="wordmark" href="./index.html" aria-label="ThinkReel 动画首页"><span>✦</span> ThinkReel</a>
+      <div class="edition">PRODUCTION IN MOTION <i></i> 全流程能力演示 · <a href="./index.en.html" lang="en">English</a></div>
+      <a class="download" href="./workflow.mp4" download>下载 MP4 <span>↗</span></a>
+    </header>
+    <section class="screen" aria-label="ThinkReel 全流程动画播放器">
+      <canvas id="film" width="1920" height="1080" aria-label="通过黄仁勋重回英伟达的演示案例展示视频制作流程"></canvas>
+      <button id="start" class="start" aria-label="播放全流程动画"><span class="play-icon">▶</span><b>从一个念头开始</b><small>120 秒 · 中文解说 · 全流程演绎</small></button>
+    </section>
+    <section class="transport" aria-label="播放控制">
+      <div class="transport-top">
+        <button id="play" aria-label="播放">▶</button>
+        <button id="restart" aria-label="从头播放">↺</button>
+        <span id="clock">00:00 / 02:00</span>
+        <span id="chapter-label">01 / 开场</span>
+        <button id="sound" class="sound" aria-label="关闭声音">声音 开</button>
+        <button id="fullscreen" aria-label="全屏观看">⛶</button>
+      </div>
+      <input id="seek" type="range" min="0" max="120" step="0.01" value="0" aria-label="播放进度">
+      <nav id="chapters" aria-label="跳转制作阶段"></nav>
+    </section>
+    <footer>
+      <p><b>一个案例，走完制作链路。</b> 创意 → 剧本 → 素材 → 分镜 → 配音 → 自动质检 → 视频 → 成片</p>
+      <span>案例为故事演绎，界面为能力示意；不代表真实新闻或一次实际制作记录。</span>
+    </footer>
+  </main>
+  <script src="./workflow.js"></script>
+</body>
+</html>
