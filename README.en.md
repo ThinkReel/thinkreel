@@ -32,23 +32,23 @@ Open <http://127.0.0.1:8090/index.en.html> to play, pause, seek, jump between ch
 
 ### Actual studio screenshots
 
-These screenshots show the running English studio with the **“The Last Light”** offline project, through reference approval, storyboard review and two-episode delivery. Offline mode runs the production workflow, using reference records, test-pattern video and silent narration. The screenshots demonstrate the actual interface and operations; they do not represent real-model output quality.
+These screenshots show the current running studio with the real-model project **“三日凌空（含旁白版）” (Three Suns, with narration)**: 13 approved reference assets, six completed shots and one composed 60-second portrait episode. They include generated reference images and the actual video preview. The interface is English; the existing Chinese story, narration and asset names remain unchanged.
 
-**Reference review:** inspect reference records, visual anchors and variants, approve assets or request changes. Use **Approve all** to approve all generated references awaiting approval at once.
+**Reference review:** expand the separate reference section to inspect generated images, visual anchors and variants. It collapses by default once audiovisual production starts; the screenshot shows the approved assets expanded.
 
 ![Actual English studio: reference review and episode status](docs/assets/studio-references-en.png)
 
-**Storyboard approval:** review each episode's shots, actions, camera movement, narration and sound before production.
+**Storyboard approval:** inspect shots, actions, camera movement, narration, sound and references in the storyboard workspace, alongside preflight checks, measured narration duration and reference usage.
 
 ![Actual English studio: storyboard workspace and approval](docs/assets/studio-storyboard-en.png)
 
-**Episode delivery:** preview both composed episodes and download MP4 video and SRT subtitles.
+**Episode delivery:** preview the composed 60-second video in the full-width episode section, download MP4 video and SRT subtitles, or recompose sound and subtitles.
 
-![Actual English studio: two offline episode previews and downloads](docs/assets/studio-delivery-en.png)
+![Actual English studio: real project video preview and downloads](docs/assets/studio-delivery-en.png)
 
 The studio supports **English and Chinese**. Use the language selector in the header; the choice is remembered in this browser and applies immediately. New creative messages use the selected interface language. In **Models and production settings**, choose the **creative language** for a new project's scripts and narration, and select subtitle language independently. Existing project text is preserved when the interface changes.
 
-After installing dependencies and building the frontend, run:
+To explore a separate offline sample without model credentials (different from the real project above), install dependencies, build the frontend and run:
 
 ```bash
 .venv/bin/python -m scripts.readme_demo --language en
@@ -216,14 +216,14 @@ Detailed guides are currently primarily in Chinese; this README provides the Eng
 
 **Technical depth, grounded in practice.**
 
-If you are learning about AI agents, designing LLM applications, or turning an idea into a working project, follow the WeChat official account and join the Knowledge Planet community. Articles, tutorials and discussions are primarily in Chinese.
+If you are learning about AI agents, designing LLM applications, or turning an idea into a working project, follow the **ThinkReel** WeChat official account and join the Knowledge Planet community. Articles, tutorials and discussions are primarily in Chinese.
 
-| WeChat official account · AI agent engineering | Knowledge Planet · AI短剧实验室 |
+| WeChat official account · ThinkReel | Knowledge Planet · AI短剧实验室 |
 | :---: | :---: |
-| <a href="docs/assets/wechat-official-account.jpg"><img src="docs/assets/wechat-official-account.jpg" alt="QR code for the WeChat official account" width="200" /></a> | <a href="docs/assets/knowledge-planet-invitation.png"><img src="docs/assets/knowledge-planet-qr.png" alt="QR code for the AI短剧实验室 Knowledge Planet community" width="200" /></a> |
-| Scan with WeChat for regularly updated technical articles | Scan with WeChat to join, access tutorials and ask questions |
+| <a href="docs/assets/wechat-official-account.jpg"><img src="docs/assets/wechat-official-account.jpg" alt="QR code for the ThinkReel WeChat official account" width="200" /></a> | <a href="docs/assets/knowledge-planet-invitation.png"><img src="docs/assets/knowledge-planet-qr.png" alt="QR code for the AI短剧实验室 Knowledge Planet community" width="200" /></a> |
+| Scan with WeChat for AI agent technical articles and practical experience | Scan with WeChat to join, access tutorials and ask questions |
 
-**WeChat: understand the architecture and learn from implementation.** The account focuses on AI agent engineering, in-depth LLM application architecture and practical project experience. Topics include context and memory, tool use, workflow orchestration, evaluation and reliability, with attention to design decisions, implementation and lessons from real projects. Articles are updated regularly.
+**ThinkReel on WeChat: sharing AI agent knowledge and practice.** Explore LLM application architecture, agent development methods and practical project experience. Topics include context and memory, tool use, workflow orchestration, evaluation and reliability. Regular articles explain principles, design tradeoffs, implementation and lessons from concrete projects, with code and results to help readers put ideas into practice.
 
 **Knowledge Planet: learn through tutorials and discussion.** Join **AI短剧实验室** (AI Short Drama Lab) to access related tutorials and ask questions about tutorial exercises, agent development and AI video production. The community host answers questions and participates in discussions. Bring your use case, what you have tried and the specific issue you encountered; share your own experience as well.
 
