@@ -61,7 +61,7 @@ export function MediaPreview({ artifact, api, kind, onError }) {
       catch (err) { onError(err.message); }
       finally { setDownloading(false); }
     }}>
-      {downloading ? t("正在下载…") : t("下载{0}", [type === "video" ? "视频" : type === "audio" ? "音频" : type === "image" ? "图片" : "文件"])}
+      {downloading ? t("正在下载…") : t("下载{0}", [t(type === "video" ? "视频" : type === "audio" ? "音频" : type === "image" ? "图片" : "文件")])}
     </button>
   </div>;
 }

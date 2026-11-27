@@ -19,6 +19,9 @@ class StageOperations:
     async def image_stage(self, project, job, stage):
         work = []
         for asset in project.assets:
+            if stage == Stage.REFERENCES and job.get("payload", {}).get("asset_ids") \
+                    and asset.id not in job["payload"]["asset_ids"]:
+                continue
             base = prompts.render("production/reference.md", visual=asset.visual_prompt,
                                   invariants=asset.invariants, feedback=asset.feedback)
             if stage == Stage.REFERENCES:
@@ -256,7 +259,8 @@ class StageOperations:
                     prompt = prompts.storyboard_prompt(project, episode, start, batch_size, notes=notes,
                                                        video_constraints=constraints)
                     result = await self.text(project, prompt, ShotPlan, mock)
-                    self.validate_plan(project, result.shots, start, batch_size)
+                    result = await self.ensure_storyboard_plan(
+                        project, episode, job, result, prompt, start, batch_size)
                     if {s.id for s in result.shots} & {s.id for s in episode.shots}:
                         raise ValueError("新分镜与已有镜头 id 重复")
                     result = await self.ensure_storyboard_capabilities(project, episode, job, result, prompt)
@@ -285,7 +289,8 @@ class StageOperations:
                                         "history": [s.model_dump(include={"order", "visual", "camera", "beat", "start_state", "end_state", "continuity"})
                                                     for s in episode.shots[-12:]]},
                         on_draft=publish_draft)
-                    self.validate_plan(project, result.shots, start, batch_size)
+                    result = await self.ensure_storyboard_plan(
+                        project, episode, job, result, prompt, start, batch_size)
                     if {s.id for s in result.shots} & {s.id for s in episode.shots}:
                         raise ValueError("新分镜与已有镜头 id 重复")
                     result = await self.ensure_storyboard_capabilities(project, episode, job, result, prompt)
@@ -392,7 +397,7 @@ class StageOperations:
                                 f"镜头 {shot.order} 配音实测 {shot.voice['seconds']:.2f} 秒，"
                                 f"超过镜头 {shot.duration} 秒；请缩短旁白或调整镜头安排")
             elif stage == Stage.EDIT:
-                if not episode.output or (job.get("payload", {}).get("reexport")
+                if not episode.output or episode.output.get("reexport_required") or (job.get("payload", {}).get("reexport")
                                           and episode.output.get("export_job_id") != job["id"]):
                     await run_io(self.checkpoint, job, f"第 {number} 集：正在合成音视频与导出字幕")
                     issues = []
@@ -426,6 +431,10 @@ class StageOperations:
                             "message": message, "issues": issues}
                         await run_io(self.checkpoint, job, f"第 {number} 集合成待处理，继续其他集：{message}")
                     await run_io(self.save, project)
+                    if not episode.preflight.get("export_issue"):
+                        await run_io(self.checkpoint, job,
+                            f"第 {number} 集：成片预览已导出，声音或字幕仍待优化" if issues
+                            else f"第 {number} 集：成片已导出，可播放或下载", stage)
         if pending:
             raise Pending("部分镜头生成中")
         if stage == Stage.VIDEO and job.get("payload", {}).get("video_operation") in {None, "generate"}:

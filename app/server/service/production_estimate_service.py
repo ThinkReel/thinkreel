@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-ThinkReel-Commercial
+# Copyright (c) 2026 ThinkReel
+
+"""Estimate the whole production from recorded costs and work still to submit."""
+import math
+
+from app.domain.narration import needs_voice
+from app.server.service.budget_service import budget_totals
+
+
+def production_estimate(project, catalog):
+    brief = project.brief
+    costs = budget_totals(project)
+    committed = costs["known_cny"] + costs["estimated_cny"]
+    remaining = {"image": 0.0, "video": 0.0, "speech": 0.0, "text": 0.0}
+    unknown = set()
+    assumptions = set()
+
+    def priced(kind, units, model_id=None):
+        if units <= 0:
+            return
+        try:
+            if model_id and model_id in catalog.models:
+                spec = catalog.models[model_id]
+            else:
+                _, spec = catalog.choose(kind, brief)
+            price = (spec.price_for_resolution(brief.resolution, brief.native_audio)
+                     if kind == "video" else spec.unit_price)
+            if price <= 0:
+                unknown.add(kind)
+                return
+            remaining[kind] += units * price
+        except ValueError:
+            unknown.add(kind)
+
+    def image(record):
+        if record.get("status") not in {"ready", "submitting", "generating", "saving"} and not record.get("url"):
+            priced("image", 1)
+
+    if not project.assets:
+        unknown.add("assets")
+    for asset in project.assets:
+        image(asset.reference)
+        for index in range(max(brief.variants_per_asset, len(asset.variants))):
+            record = asset.variants[index] if index < len(asset.variants) else {}
+            image(record)
+
+    planned_shots = brief.episode_seconds // brief.shot_seconds
+    episodes = {episode.script.number: episode for episode in project.episodes}
+    storyboard_calls = prompt_calls = review_calls = 0
+    for number in range(1, brief.episodes + 1):
+        episode = episodes.get(number)
+        shots = episode.shots if episode else []
+        missing = max(0, planned_shots - len(shots))
+        priced("video", missing * brief.shot_seconds)
+        if missing and brief.voiceover:
+            # Until narration exists, use the shared timing policy's three spoken
+            # units/sec (English words are estimated at five characters each).
+            chars_per_second = 7.5 if brief.content_language == "en" else 3
+            priced("speech", missing * brief.shot_seconds * chars_per_second / 1000)
+            assumptions.add("narration")
+        for shot in shots:
+            if not shot.clip and not shot.remote:
+                priced("video", shot.duration, shot.request.get("_model_id"))
+            if needs_voice(shot, brief) and not shot.voice:
+                priced("speech", len(shot.narration) / 1000)
+        storyboard_calls += 2 * math.ceil(missing / 20)  # Draft and first review.
+        prompt_calls += math.ceil((missing + sum(not shot.request for shot in shots)) / 20)
+        review_calls += math.ceil((missing + sum(not shot.remote and not shot.clip for shot in shots)) / 20)
+
+    script_calls = 0 if project.selected_script or project.candidates else 2 * brief.episodes
+    other_calls = storyboard_calls + prompt_calls + review_calls + (not project.assets)
+    if script_calls or other_calls:
+        try:
+            _, spec = catalog.choose("text", brief)
+            if spec.unit_price <= 0:
+                unknown.add("text")
+            else:
+                # A conservative input allowance plus configured output allowance.
+                # Token counts, optional revisions and future retries are unknown.
+                context_bytes = len(brief.source.encode("utf-8"))
+                context_bytes += sum(len(episode.script.model_dump_json().encode("utf-8"))
+                                     for episode in project.episodes)
+                context_bytes += sum(len(asset.model_dump_json(exclude={"reference", "variants"}).encode("utf-8"))
+                                     for asset in project.assets)
+                input_allowance = context_bytes + 4096
+                tokens = (script_calls * (input_allowance + (spec.script_max_tokens or spec.max_tokens))
+                          + other_calls * (input_allowance + spec.max_tokens))
+                remaining["text"] = tokens * spec.unit_price / 1_000_000
+                assumptions.add("text")
+        except ValueError:
+            unknown.add("text")
+    total = committed + sum(remaining.values())
+    return {"total_cny": round(total, 6), "committed_cny": round(committed, 6),
+            "remaining_cny": round(sum(remaining.values()), 6),
+            "remaining_by_kind": {kind: round(value, 6) for kind, value in remaining.items()},
+            "partial": bool(unknown), "unknown": sorted(unknown),
+            "assumptions": sorted(assumptions)}

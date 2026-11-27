@@ -43,7 +43,7 @@ default_models:
   text: deepseek
   image: seedream-5-flash
   video: minimax-h3
-  speech: minimax-speech
+  speech: minimax-speech-hd
 
 # ==================== 三、持久化与媒体存储 ====================
 # ==================== 3. Persistence and media storage ====================
@@ -205,6 +205,13 @@ models:
     # 高峰输出价作为输入/输出统一预算上限，元/百万 token
     # Peak output rate as a shared input/output budget ceiling, CNY/million tokens.
     unit_price: 8
+    billing:
+      host: ark.cn-beijing.volces.com
+      model_version: deepseek-v4-1-flash-261017
+      input_per_million: 2
+      output_per_million: 8
+      cached_input_per_million: 0.04
+      off_peak_multiplier: 0.5
     # 当前 Agent 工具链按非思考模式调用
     # The current Agent toolchain calls without reasoning mode.
     thinking: disabled
@@ -274,25 +281,50 @@ models:
     key_env: ARK_API_KEY
     kind: video
     provider: seedance
-    model: "${SEEDANCE_FAST_MODEL:-doubao-seedance-1-0-lite-i2v-250428}"
+    model: "${SEEDANCE_FAST_MODEL:-doubao-seedance-2-0-fast-260128}"
+    display_version: doubao-seedance-2-0-fast-260128
     model_env: SEEDANCE_FAST_MODEL
-    unit_price: 0
-    durations: [5, 10]
-    resolutions: [720p]
-    reference_mode: first_frame
-    native_audio: false
+    # Seedance 2.0 Fast；保留原别名，账号接入点由环境变量覆盖。
+    # Seedance 2.0 Fast; retain the existing alias and override the account endpoint via environment.
+    # 元/秒预算估值，按官方 16:9、无输入视频示例上浮；实际按 token 计费。
+    # CNY/second budget estimates above official 16:9 examples without video input; billed by tokens.
+    # https://ark.volcengine.com/region:cn-beijing/docs/model-pricing
+    unit_price: 0.9
+    unit_prices_by_resolution: {"480p": 0.45, "720p": 0.9}
+    billing:
+      host: ark.cn-beijing.volces.com
+      model_version: doubao-seedance-2-0-fast-260128
+      output_by_resolution: {"480p": 37, "720p": 37}
+      free_failed_video: true
+    durations: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    resolutions: [480p, 720p]
+    reference_mode: reference_images
+    max_reference_images: 4
+    native_audio: true
+    max_prompt_chars: 1800
   seedance-pro:
     base_url: https://ark.cn-beijing.volces.com/api/v3
     key_env: ARK_API_KEY
     kind: video
     provider: seedance
-    model: "${SEEDANCE_PRO_MODEL:-doubao-seedance-1-5-pro-251215}"
+    model: "${SEEDANCE_PRO_MODEL:-doubao-seedance-2-0-260128}"
+    display_version: doubao-seedance-2-0-260128
     model_env: SEEDANCE_PRO_MODEL
-    unit_price: 0
-    durations: [4, 5, 6, 7, 8, 9, 10, 11, 12]
-    resolutions: [720p, 1080p]
-    reference_mode: first_frame
+    # pro 别名对应 Seedance 2.0 标准版；元/秒预算口径同上。
+    # The pro alias targets standard Seedance 2.0; same CNY/second budget basis as above.
+    unit_price: 1.1
+    unit_prices_by_resolution: {"480p": 0.55, "720p": 1.1, "1080p": 2.8, "4k": 5.6}
+    billing:
+      host: ark.cn-beijing.volces.com
+      model_version: doubao-seedance-2-0-260128
+      output_by_resolution: {"480p": 46, "720p": 46, "1080p": 51, "4k": 26}
+      free_failed_video: true
+    durations: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    resolutions: [480p, 720p, 1080p, 4k]
+    reference_mode: reference_images
+    max_reference_images: 4
     native_audio: true
+    max_prompt_chars: 1800
   minimax-speech:
     base_url: https://api.minimax.cn/v1
     key_env: MINIMAX_API_KEY
@@ -304,8 +336,178 @@ models:
     # Conservative CNY/thousand text characters; official CNY 2/10,000 billed characters, with each
     # Chinese character counted twice.
     unit_price: 0.4
+    billing:
+      host: api.minimax.cn
+      model_version: speech-2.8-turbo
+      speech_per_thousand: 0.2
     voice_id: male-qn-qingse
-    voice_ids: [male-qn-qingse]
+    # 2026-11-27 从官方 POST /v1/get_voice（voice_type=all）目录筛选中文及英文音色。
+    # Chinese and English voices selected from official POST /v1/get_voice (voice_type=all), 2026-11-27.
+    # 中文包含普通话、粤语及旧版中文音色；英文包含角色音色。保留默认音色及原六项顺序。
+    # Include Mandarin, Cantonese, legacy Chinese and English character voices; retain defaults and first six choices.
+    # https://platform.minimax.cn/docs/api-reference/voice-management-get
+    voice_ids: &minimax_voices
+      - "Chinese (Mandarin)_Reliable_Executive"
+      - "Chinese (Mandarin)_Gentleman"
+      - "Chinese (Mandarin)_Radio_Host"
+      - "Chinese (Mandarin)_Sincere_Adult"
+      - "Chinese (Mandarin)_Warm_Girl"
+      - "male-qn-qingse"
+      - "male-qn-jingying"
+      - "male-qn-badao"
+      - "male-qn-daxuesheng"
+      - "female-shaonv"
+      - "female-yujie"
+      - "female-chengshu"
+      - "female-tianmei"
+      - "male-qn-qingse-jingpin"
+      - "male-qn-jingying-jingpin"
+      - "male-qn-badao-jingpin"
+      - "male-qn-daxuesheng-jingpin"
+      - "female-shaonv-jingpin"
+      - "female-yujie-jingpin"
+      - "female-chengshu-jingpin"
+      - "female-tianmei-jingpin"
+      - "clever_boy"
+      - "cute_boy"
+      - "lovely_girl"
+      - "cartoon_pig"
+      - "bingjiao_didi"
+      - "junlang_nanyou"
+      - "chunzhen_xuedi"
+      - "lengdan_xiongzhang"
+      - "badao_shaoye"
+      - "tianxin_xiaoling"
+      - "qiaopi_mengmei"
+      - "wumei_yujie"
+      - "diadia_xuemei"
+      - "danya_xuejie"
+      - "Santa_Claus"
+      - "Grinch"
+      - "Rudolph"
+      - "Arnold"
+      - "Charming_Santa"
+      - "Charming_Lady"
+      - "Sweet_Girl"
+      - "Cute_Elf"
+      - "Attractive_Girl"
+      - "Serene_Woman"
+      - "Chinese (Mandarin)_News_Anchor"
+      - "Chinese (Mandarin)_Mature_Woman"
+      - "Chinese (Mandarin)_Unrestrained_Young_Man"
+      - "Arrogant_Miss"
+      - "Robot_Armor"
+      - "Chinese (Mandarin)_Kind-hearted_Antie"
+      - "Chinese (Mandarin)_HK_Flight_Attendant"
+      - "Chinese (Mandarin)_Humorous_Elder"
+      - "Chinese (Mandarin)_Warm_Bestie"
+      - "Chinese (Mandarin)_Male_Announcer"
+      - "Chinese (Mandarin)_Sweet_Lady"
+      - "Chinese (Mandarin)_Southern_Young_Man"
+      - "Chinese (Mandarin)_Wise_Women"
+      - "Chinese (Mandarin)_Gentle_Youth"
+      - "Chinese (Mandarin)_Kind-hearted_Elder"
+      - "Chinese (Mandarin)_Cute_Spirit"
+      - "Chinese (Mandarin)_Lyrical_Voice"
+      - "Chinese (Mandarin)_Straightforward_Boy"
+      - "Chinese (Mandarin)_Gentle_Senior"
+      - "Chinese (Mandarin)_Stubborn_Friend"
+      - "Chinese (Mandarin)_Crisp_Girl"
+      - "Chinese (Mandarin)_Pure-hearted_Boy"
+      - "Chinese (Mandarin)_Soft_Girl"
+      - "Cantonese_ProfessionalHost（F)"
+      - "Cantonese_GentleLady"
+      - "Cantonese_ProfessionalHost（M)"
+      - "Cantonese_PlayfulMan"
+      - "Cantonese_CuteGirl"
+      - "Cantonese_KindWoman"
+      - "English_Trustworthy_Man"
+      - "English_Graceful_Lady"
+      - "English_Aussie_Bloke"
+      - "English_Whispering_girl"
+      - "English_Diligent_Man"
+      - "English_Gentle-voiced_man"
+    voice_names: &minimax_voice_names
+      "Chinese (Mandarin)_Reliable_Executive": "沉稳高管"
+      "Chinese (Mandarin)_Gentleman": "温润男声"
+      "Chinese (Mandarin)_Radio_Host": "电台男主播"
+      "Chinese (Mandarin)_Sincere_Adult": "真诚青年"
+      "Chinese (Mandarin)_Warm_Girl": "温暖少女"
+      "male-qn-qingse": "青涩青年音色"
+      "male-qn-jingying": "精英青年音色"
+      "male-qn-badao": "霸道青年音色"
+      "male-qn-daxuesheng": "青年大学生音色"
+      "female-shaonv": "少女音色"
+      "female-yujie": "御姐音色"
+      "female-chengshu": "成熟女性音色"
+      "female-tianmei": "甜美女性音色"
+      "male-qn-qingse-jingpin": "青涩青年音色-beta"
+      "male-qn-jingying-jingpin": "精英青年音色-beta"
+      "male-qn-badao-jingpin": "霸道青年音色-beta"
+      "male-qn-daxuesheng-jingpin": "青年大学生音色-beta"
+      "female-shaonv-jingpin": "少女音色-beta"
+      "female-yujie-jingpin": "御姐音色-beta"
+      "female-chengshu-jingpin": "成熟女性音色-beta"
+      "female-tianmei-jingpin": "甜美女性音色-beta"
+      "clever_boy": "聪明男童"
+      "cute_boy": "可爱男童"
+      "lovely_girl": "萌萌女童"
+      "cartoon_pig": "卡通猪小琪"
+      "bingjiao_didi": "病娇弟弟"
+      "junlang_nanyou": "俊朗男友"
+      "chunzhen_xuedi": "纯真学弟"
+      "lengdan_xiongzhang": "冷淡学长"
+      "badao_shaoye": "霸道少爷"
+      "tianxin_xiaoling": "甜心小玲"
+      "qiaopi_mengmei": "俏皮萌妹"
+      "wumei_yujie": "妩媚御姐"
+      "diadia_xuemei": "嗲嗲学妹"
+      "danya_xuejie": "淡雅学姐"
+      "Santa_Claus": "Santa Claus"
+      "Grinch": "Grinch"
+      "Rudolph": "Rudolph"
+      "Arnold": "Arnold"
+      "Charming_Santa": "Charming Santa"
+      "Charming_Lady": "Charming Lady"
+      "Sweet_Girl": "Sweet Girl"
+      "Cute_Elf": "Cute Elf"
+      "Attractive_Girl": "Attractive Girl"
+      "Serene_Woman": "Serene Woman"
+      "Chinese (Mandarin)_News_Anchor": "新闻女声"
+      "Chinese (Mandarin)_Mature_Woman": "傲娇御姐"
+      "Chinese (Mandarin)_Unrestrained_Young_Man": "不羁青年"
+      "Arrogant_Miss": "嚣张小姐"
+      "Robot_Armor": "机械战甲"
+      "Chinese (Mandarin)_Kind-hearted_Antie": "热心大婶"
+      "Chinese (Mandarin)_HK_Flight_Attendant": "港普空姐"
+      "Chinese (Mandarin)_Humorous_Elder": "搞笑大爷"
+      "Chinese (Mandarin)_Warm_Bestie": "温暖闺蜜"
+      "Chinese (Mandarin)_Male_Announcer": "播报男声"
+      "Chinese (Mandarin)_Sweet_Lady": "甜美女声"
+      "Chinese (Mandarin)_Southern_Young_Man": "南方小哥"
+      "Chinese (Mandarin)_Wise_Women": "阅历姐姐"
+      "Chinese (Mandarin)_Gentle_Youth": "温润青年"
+      "Chinese (Mandarin)_Kind-hearted_Elder": "花甲奶奶"
+      "Chinese (Mandarin)_Cute_Spirit": "憨憨萌兽"
+      "Chinese (Mandarin)_Lyrical_Voice": "抒情男声"
+      "Chinese (Mandarin)_Straightforward_Boy": "率真弟弟"
+      "Chinese (Mandarin)_Gentle_Senior": "温柔学姐"
+      "Chinese (Mandarin)_Stubborn_Friend": "嘴硬竹马"
+      "Chinese (Mandarin)_Crisp_Girl": "清脆少女"
+      "Chinese (Mandarin)_Pure-hearted_Boy": "清澈邻家弟弟"
+      "Chinese (Mandarin)_Soft_Girl": "软软女孩"
+      "Cantonese_ProfessionalHost（F)": "专业女主持"
+      "Cantonese_GentleLady": "温柔女声"
+      "Cantonese_ProfessionalHost（M)": "专业男主持"
+      "Cantonese_PlayfulMan": "活泼男声"
+      "Cantonese_CuteGirl": "可爱女孩"
+      "Cantonese_KindWoman": "善良女声"
+      "English_Trustworthy_Man": "Trustworthy Man"
+      "English_Graceful_Lady": "Graceful Lady"
+      "English_Aussie_Bloke": "Aussie Bloke"
+      "English_Whispering_girl": "Whispering girl"
+      "English_Diligent_Man": "Diligent Man"
+      "English_Gentle-voiced_man": "Gentle-voiced man"
     voice_setting: {speed: 1, vol: 1, pitch: 0}
     audio_setting: {sample_rate: 32000, bitrate: 128000, format: mp3, channel: 1}
     max_speech_chars: 9999
@@ -319,8 +521,16 @@ models:
     # Official CNY 3.5/10,000 billed characters; conservatively budget Chinese characters at double
     # count.
     unit_price: 0.7
-    voice_id: male-qn-qingse
-    voice_ids: [male-qn-qingse]
+    billing:
+      host: api.minimax.cn
+      model_version: speech-2.8-hd
+      speech_per_thousand: 0.35
+    # 默认成片采用 HD + 沉稳男声；音色 ID 经账号 get_voice 只读查询核对。
+    # Default final narration uses HD and a steady male voice, verified through account get_voice.
+    voice_id: "Chinese (Mandarin)_Reliable_Executive"
+    voice_ids: *minimax_voices
+    voice_names: *minimax_voice_names
+    voice_setting: {speed: 1, vol: 1, pitch: 0}
     audio_setting: {sample_rate: 32000, bitrate: 128000, format: mp3, channel: 1}
   qwen3-tts-flash:
     base_url: "${DASHSCOPE_TTS_BASE_URL:-https://dashscope.aliyuncs.com/api/v1}"
@@ -331,6 +541,10 @@ models:
     # 北京官方 0.8 元/万字符
     # Official Beijing rate: CNY 0.8/10,000 characters.
     unit_price: 0.08
+    billing:
+      host: dashscope.aliyuncs.com
+      model_version: qwen3-tts-flash
+      speech_per_thousand: 0.08
     voice_id: Cherry
     voice_ids: [Cherry]
     speech_language: Auto
@@ -350,6 +564,10 @@ models:
     # Official CNY 1/10,000 billed characters; conservatively reserve twice the Chinese character
     # count.
     unit_price: 0.2
+    billing:
+      host: dashscope.aliyuncs.com
+      model_version: cosyvoice-v3-flash
+      speech_per_thousand: 0.1
     voice_id: longanyang
     voice_ids: [longanyang]
     audio_setting: {sample_rate: 24000, bitrate: 128000, format: wav, channel: 1}
@@ -423,22 +641,6 @@ models:
     unit_price: 0
     durations: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     resolutions: [720p]
-    reference_mode: reference_images
-    max_reference_images: 4
-    native_audio: true
-    max_prompt_chars: 1800
-  seedance-2-mini:
-    base_url: https://ark.cn-beijing.volces.com/api/v3
-    key_env: ARK_API_KEY
-    kind: video
-    provider: seedance
-    model: "${SEEDANCE_2_MINI_MODEL:-doubao-seedance-2-0-mini-260615}"
-    model_env: SEEDANCE_2_MINI_MODEL
-    # 保守预算元/秒；720p 16:9 无输入视频官方示例约 0.50
-    # Conservative CNY/second budget; official 720p 16:9 example without input video is about 0.50.
-    unit_price: 0.6
-    durations: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
-    resolutions: [480p, 720p]
     reference_mode: reference_images
     max_reference_images: 4
     native_audio: true

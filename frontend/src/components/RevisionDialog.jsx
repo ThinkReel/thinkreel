@@ -148,7 +148,8 @@ export default function RevisionDialog({ item, value, onChange, onSubmit, onClos
           <p className="revision-next">{script
             ? t("提交后自动调整并审稿。整份新版完成前保留当前剧本，完成后可对照上一版再选择。")
             : importing ? t("导入只归档图片，不调用图片生成模型。")
-            : t("保存后，点击「继续制作」{0}。", [asset ? "生成新版参考素材，将按模型价格预留费用。当前素材的变体和相关分镜需要重新生成，其他已成功的参考素材保留" : "重新生成本集分镜"])}</p>
+            : asset ? t("提交后自动生成此素材的新版参考图片，进度将在素材卡片中显示。将按模型价格预留费用，完成后请重新确认。此素材的变体和相关分镜需要重新生成。")
+              : t("保存后，点击「继续制作」{0}。", ["重新生成本集分镜"])}</p>
           {error && <p className="revision-error" role="alert">{t(error)}</p>}
         </div>
       </div>
@@ -157,7 +158,8 @@ export default function RevisionDialog({ item, value, onChange, onSubmit, onClos
         <div>
           <button type="button" disabled={saving} onClick={onClose}>{t("取消")}</button>
           <button type="submit" className="revision-save" disabled={locked || !valid}>
-            {saving ? t("正在提交…") : importing ? t("导入参考图片") : script ? t("提交剧本修改") : t("保存修改要求")}<span aria-hidden="true">{saving ? "◌" : "→"}</span>
+            {saving ? t("正在提交…") : importing ? t("导入参考图片") : script ? t("提交剧本修改")
+              : asset ? t("提交修改并生成") : t("保存修改要求")}<span aria-hidden="true">{saving ? "◌" : "→"}</span>
           </button>
         </div>
       </div>

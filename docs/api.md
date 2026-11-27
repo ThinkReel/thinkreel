@@ -33,7 +33,7 @@ curl -sS http://127.0.0.1:8000/api/projects/PROJECT_ID/jobs \
 | `POST /projects/list`、`POST /projects/{id}` | 制作项目列表与完整快照 |
 | `POST /projects/{id}/clone` | 将制作要求复制为新项目 |
 | `POST /projects/{id}/next` | 返回下一可执行阶段，或等待用户确认的原因 |
-| `POST /projects/{id}/budget` | `{"BudgetCny":200}`，不得低于已预留费用 |
+| `POST /projects/{id}/budget` | 已弃用；`{"BudgetCny":200}` 仅更新旧兼容字段，不限制制作费用 |
 | `POST /projects/{id}/scripts` | 导入 `ScriptCandidate` 并选中 |
 | `POST /projects/{id}/scripts/select` | `{"CandidateId":"候选ID"}` |
 | `POST /projects/{id}/scripts/revise` | 按要求修订候选，返回后台任务；需 `Idempotency-Key` |
@@ -43,6 +43,30 @@ curl -sS http://127.0.0.1:8000/api/projects/PROJECT_ID/jobs \
 | `POST /projects/{id}/episodes/{number}/decision` | 确认/拒绝当前集分镜 |
 | `POST /projects/{id}/episodes/{number}/shots/{shot_id}/narration` | `{"Narration":"缩短后的旁白"}`，保留视频，清除该镜头配音和该集成片 |
 | `POST /projects/{id}/jobs` | `{"Stage":"video","EpisodeNumbers":[1,2]}` |
+
+会话快照新增 `production_estimate`：`total_cny` 为已提交费用加剩余制作预估，
+`committed_cny` 为已提交费用，`remaining_cny` 和 `remaining_by_kind` 为待提交制作预估及
+`image/video/speech/text` 分项。`partial=true` 表示 `unknown` 中的素材数量或模型报价未确定；
+界面显示 `≥`，其余显示 `≈`。`assumptions` 记录 `narration`（按时长估算旁白字数）和
+`text`（按预计生成、首轮审稿次数和配置输出额度保守估算）。
+项目没有金额上限；历史 `BudgetCny` 字段不再拦截提交，也不用于制作预估。
+
+估价链路：制作要求与实际素材/分镜 → 统一模型目录选择与报价 → 已提交费用 + 尚未提交的
+图片、视频、配音、文本工作 → 会话快照 `production_estimate` → 项目制作预估展示。
+离线验证可运行 `.venv/bin/python -m scripts.verify_production_estimate`，无需调用供应商。
+
+批量确认参考素材使用 `POST /api/sessions/{id}/actions`：
+
+```json
+{"Action":"assets_confirm","AssetIds":["character-1","scene-1"],"RequestId":"approve-references-v1"}
+```
+
+`AssetIds` 必须为 1–100 个不重复的当前项目素材 ID，整批参考图片必须已生成或导入。
+校验全部通过后一次保存；未就绪或不存在的素材会使整批失败，不部分确认。
+已确认素材会跳过，不重复修改分镜；相同 `RequestId` 支持重放。
+项目有运行任务或已进入音视频制作时不可确认。
+界面“批量确认”自动提交全部已生成且待确认的素材，未生成项保持待确认。
+离线接口与数据库验证：`.venv/bin/python -m scripts.verify_batch_asset_confirmation`。
 | `POST /projects/{id}/jobs/list`、`POST /jobs/{job_id}` | 任务状态、事件、错误及后处理结果 |
 | `POST /jobs/{job_id}/cancel` | 在镜头/阶段边界取消本地任务 |
 | `POST /jobs/{job_id}/retry` | `{"AllowPaidRetry":false}`，默认仅复用已知断点 |
@@ -65,7 +89,7 @@ curl -sS http://127.0.0.1:8000/api/projects/PROJECT_ID/jobs \
 
 `stage` 可选：`auto`、`script`、`discover`、`references`、`variants`、`storyboard`、`prompts`、`video`、`voice`、`edit`。`auto` 自动推进到下一个人工确认点或完成成片。其余前四项属于全剧，不能限定分集；省略 `episode_numbers` 时处理所有已选剧本分集。`postprocess` 使用专门接口。
 
-剧本/分镜生成后进行独立文本审稿并最多自动优化两轮，保存可用版本继续，不因剩余编辑意见令任务失败。`quality` 笔记记录 `scope/passed/mock/issues`，每条含 `severity/location/evidence/fix`；优化完成记录额外含 `optimization="completed"`、`rounds`、`revision_note`。`passed=false` 表示仍有编辑建议，不代表制作失败。新增视频及已确认失败的重试在提交前自动优化待生成镜头的提示词，保留已确认剧情、旁白、镜头及原任务查询逻辑。相同调用复用文本缓存，已完成的视频前优化按内容指纹复用，额外文本费用计入预算。结构不匹配的修订保留上一版可用内容，预算或供应商异常仍按实际故障处理。可通过项目 `notes` 查询记录；已进入制作的整体结构调整请复制新项目。文本通过不代表成片质量或投放效果通过。
+剧本/分镜生成后进行独立文本审稿并最多自动优化两轮，保存可用版本继续，不因剩余编辑意见令任务失败。`quality` 笔记记录 `scope/passed/mock/issues`，每条含 `severity/location/evidence/fix`；优化完成记录额外含 `optimization="completed"`、`rounds`、`revision_note`。`passed=false` 表示仍有编辑建议，不代表制作失败。新增视频及已确认失败的重试在提交前自动优化待生成镜头的提示词，保留已确认剧情、旁白、镜头及原任务查询逻辑。相同调用复用文本缓存，已完成的视频前优化按内容指纹复用，额外文本费用记录到账本并更新制作预估。结构不匹配的修订保留上一版可用内容，供应商异常仍按实际故障处理。可通过项目 `notes` 查询记录；已进入制作的整体结构调整请复制新项目。文本通过不代表成片质量或投放效果通过。
 
 项目响应新增 `script_draft`，默认 `{}`；首稿返回及每轮可用修订后更新为
 `{job_id, episode_number, round, candidates}`，其中 `candidates` 仅含当前集三个方案，
@@ -293,7 +317,7 @@ SSE 的错误、工具失败、状态快照及重放也执行相同处理。工�
 剧本集数必须与项目一致。如项目有两集，需要按 1、2 连续提供两集。可以通过 `model_overrides` 显式选择模型：
 
 ```json
-{"text":"deepseek","image":"glm-image","video":"seedance-fast","speech":"minimax-speech"}
+{"text":"deepseek","image":"glm-image","video":"seedance-fast","speech":"minimax-speech-hd"}
 ```
 
 分镜的 `asset_ids` 引用已确认素材，可用 `asset_variants: {"素材ID":0}` 选择其变体，索引从 0 开始；不提供则使用关键参考。首帧模式会使用第一个有效引用图，因此应把主要场景或角色放在第一项。
@@ -365,7 +389,7 @@ curl -X POST "http://127.0.0.1:8000/api/projects/$PROJECT_ID/episodes/1/shots/$S
 将 url 用于 img/video/audio 的 src；该签名 GET/HEAD 支持 Range，无须把 Bearer 放进 URL。
 链接过期或服务重启后重新 POST 解析；客户端历史只保存 file，不保存 Blob 或临时签名作为文件身份。
 
-常见错误：400 为制作依赖、规格或预算校验失败；401 为凭证不匹配；404 为资源不存在；409 为项目有任务运行、幂等键冲突或状态版本冲突；422 为请求结构不合法。后台执行错误保存在任务 `error` 中。
+常见错误：400 为制作依赖或规格校验失败；401 为凭证不匹配；404 为资源不存在；409 为项目有任务运行、幂等键冲突或状态版本冲突；422 为请求结构不合法。后台执行错误保存在任务 `error` 中。
 
 POST 下载和上传的可运行示例：
 

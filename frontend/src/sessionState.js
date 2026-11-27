@@ -45,7 +45,8 @@ export class SessionState {
     }
     const result = { ...data, session, jobs: [...jobs.values()],
       ...(newerProject ? { project: previous.project, next: previous.next,
-        storyboard_checks: previous.storyboard_checks } : {}) };
+        storyboard_checks: previous.storyboard_checks,
+        production_estimate: previous.production_estimate } : {}) };
     this.snapshots.set(session.id, result);
     return result;
   }

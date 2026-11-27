@@ -142,7 +142,7 @@ class SpeechPlanOperations:
                                 content=result.model_dump_json(), issues=reason)
         revised = await self.text(project, prompt, ShotPlan, result.model_dump())
         self.validate_storyboard_repair(result.shots, revised.shots, project.brief.native_audio)
-        self.validate_plan(project, revised.shots, revised.shots[0].order, len(revised.shots))
+        revised = await self.ensure_storyboard_plan(project, episode, job, revised, task)
         try:
             self.validate_storyboard_speech(project, episode, revised.shots)
             return revised
@@ -181,7 +181,7 @@ class SpeechPlanOperations:
                                     content=revised.model_dump_json(), issues=json.dumps(issues, ensure_ascii=False))
             corrected = await self.text(project, prompt, ShotPlan, revised.model_dump())
             self.validate_storyboard_repair(result.shots, corrected.shots, project.brief.native_audio)
-            self.validate_plan(project, corrected.shots, corrected.shots[0].order, len(corrected.shots))
+            corrected = await self.ensure_storyboard_plan(project, episode, job, corrected, task)
             try:
                 self.validate_storyboard_speech(project, episode, corrected.shots)
                 return corrected
@@ -210,7 +210,7 @@ class SpeechPlanOperations:
                 self.validate_storyboard_repair(remaining, repaired.shots, project.brief.native_audio)
                 replacements = {s.id: s for s in repaired.shots}
                 corrected.shots = [replacements.get(s.id, s) for s in corrected.shots]
-                self.validate_plan(project, corrected.shots, corrected.shots[0].order, len(corrected.shots))
+                corrected = await self.ensure_storyboard_plan(project, episode, job, corrected, task)
                 self.validate_storyboard_speech(project, episode, corrected.shots)
                 return corrected
 

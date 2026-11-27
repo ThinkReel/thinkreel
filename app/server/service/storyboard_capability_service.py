@@ -116,7 +116,7 @@ class StoryboardCapabilityOperations:
                             for line in (shot.speech_plan or []) if line.source == "native"]
                 if lines(revised.shots) != lines(original.shots):
                     raise ValueError("能力调整不能删改原生台词或说话人物，原分镜已保留")
-            self.validate_plan(project, revised.shots, revised.shots[0].order, len(revised.shots))
+            revised = await self.ensure_storyboard_plan(project, episode, job, revised, task)
             for before, after in zip(original.shots, revised.shots, strict=True):
                 if (before.remote or before.clip or (shot_ids is not None and before.id not in shot_ids)) \
                         and before != after:

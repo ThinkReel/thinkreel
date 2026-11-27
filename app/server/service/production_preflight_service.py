@@ -25,7 +25,7 @@ class ProductionPreflightOperations:
         speech = self.settings.choose("speech", project.brief)[1] if project.brief.voiceover else None
         fields = {"id", "order", "duration", "visual", "camera", "start_state", "end_state", "continuity", "beat", "narration",
                   "sound", "audio_source", "narration_start", "speech_plan", "speech_beats", "asset_ids", "asset_variants", "video_prompt"}
-        content = {"version": 1, "brief": project.brief.model_dump(), "mode": self.settings.mode,
+        content = {"version": 2, "brief": project.brief.model_dump(), "mode": self.settings.mode,
                    "script": episode.script.model_dump(), "approved": episode.storyboard_approved,
                    "shots": [s.model_dump(include=fields) for s in episode.shots],
                    "assets": [a.model_dump() for a in project.assets],
@@ -292,8 +292,10 @@ class ProductionPreflightOperations:
         # earlier shots.
         for episode, targets in selections:
             for shot in targets:
+                shot.preflight["checked_fingerprint"] = self.preflight_fingerprint(project, episode, shot)
+                shot.preflight["structural_review"] = bool(job.get("_quality_structural_repair"))
                 if shot.preflight["status"] == "passed" and (not strict or not errors):
-                    shot.preflight["fingerprint"] = self.preflight_fingerprint(project, episode, shot)
+                    shot.preflight["fingerprint"] = shot.preflight["checked_fingerprint"]
             optimization = episode.storyboard_draft.get("quality_optimization", {})
             if (optimization.get("status") == "paused"
                     and optimization.get("fingerprint") == self.quality_optimization_fingerprint(project, episode)):

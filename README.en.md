@@ -8,7 +8,7 @@ Turn stories, long-form text and ideas into a reviewable, recoverable video prod
 
 [中文](README.md) · [English](README.en.md)
 
-[Quick start](#quick-start) · [Demo](#demo) · [Models](#connect-real-models) · [Documentation](#documentation) · [Commercial licensing](docs/licensing.md)
+[Quick start](#quick-start) · [Demo](#demo) · [Models](#connect-real-models) · [Docs](#documentation) · [Learning & community](#learning--community) · [Commercial licensing](docs/licensing.md)
 
 </div>
 
@@ -30,13 +30,21 @@ python3 -m http.server 8090 --bind 127.0.0.1 --directory docs/demo
 
 Open <http://127.0.0.1:8090/index.en.html> to play, pause, seek, jump between chapters and toggle sound. The player makes no model or production API calls. See the [English demo notes](docs/demo/README.en.md) for provenance and export instructions.
 
-### Production highlights
+### Actual studio screenshots
 
-![English reference planning and variants, a frame from the capability animation](docs/assets/reference-review-en.png)
+These screenshots show the running English studio with the **“The Last Light”** offline project, through reference approval, storyboard review and two-episode delivery. Offline mode runs the production workflow, using reference records, test-pattern video and silent narration. The screenshots demonstrate the actual interface and operations; they do not represent real-model output quality.
 
-Approve character and scene references, then inspect shots, narration and production state before continuing. These frames illustrate production steps in the capability animation; they are not actual studio screenshots.
+**Reference review:** inspect reference records, visual anchors and variants, approve assets or request changes. Use **Approve all** to approve all generated references awaiting approval at once.
 
-![English storyboard review, a frame from the capability animation](docs/assets/storyboard-en.png)
+![Actual English studio: reference review and episode status](docs/assets/studio-references-en.png)
+
+**Storyboard approval:** review each episode's shots, actions, camera movement, narration and sound before production.
+
+![Actual English studio: storyboard workspace and approval](docs/assets/studio-storyboard-en.png)
+
+**Episode delivery:** preview both composed episodes and download MP4 video and SRT subtitles.
+
+![Actual English studio: two offline episode previews and downloads](docs/assets/studio-delivery-en.png)
 
 The studio supports **English and Chinese**. Use the language selector in the header; the choice is remembered in this browser and applies immediately. New creative messages use the selected interface language. In **Models and production settings**, choose the **creative language** for a new project's scripts and narration, and select subtitle language independently. Existing project text is preserved when the interface changes.
 
@@ -46,7 +54,7 @@ After installing dependencies and building the frontend, run:
 .venv/bin/python -m scripts.readme_demo --language en
 ```
 
-Open <http://127.0.0.1:18099/?lang=en> to explore the actual studio with the **The Last Light · Offline demo** conversation and its English project. Select that conversation in the sidebar. This isolated offline sample stops at storyboard approval and removes its temporary project on exit. See [language settings](docs/i18n.en.md) for API fields and behavior.
+Open <http://127.0.0.1:18099/?lang=en> and select **The Last Light · Offline demo** in the sidebar. The isolated sample stops at episode 1's storyboard approval. Review and approve it, then click **Continue selected episodes**; approve episode 2's storyboard and continue again to preview both offline episodes. Press `Ctrl+C` to exit and remove the temporary project. Use `--port 18098` to choose a different port. See [language settings](docs/i18n.en.md) for API fields and behavior.
 
 ## What you can do
 
@@ -56,7 +64,7 @@ Open <http://127.0.0.1:18099/?lang=en> to explore the actual studio with the **T
 | Character and scene references | Extract characters, settings and visual motifs; confirm reference images before generating variants to support continuity. |
 | Reviewable storyboards | Plan actions, camera movements, narration, audio and references before submitting video jobs. |
 | Per-shot generation and recovery | Persist remote task IDs, completed assets and progress; query existing tasks and reuse results after interruptions. |
-| Budget and model selection | Select from configured, available models, reserve estimated production costs and allow explicit model overrides. |
+| Production estimates and model selection | Estimate costs from video duration, reference images and variants, narration and text production using configured, available models; allow explicit model overrides. |
 | Audio, subtitles and delivery | Measure narration, plan timing and use local FFmpeg to export episodic MP4 and SRT, burn subtitles, normalize loudness and mix music. |
 | Self-hosting and integration | Start with SQLite and local media; optionally configure MySQL/RDS, OpenSearch and OSS/COS/TOS. Extend through APIs, CLI and agent skills. |
 
@@ -76,7 +84,7 @@ flowchart LR
     J --> K["Episode MP4 + SRT"]
 ```
 
-Script selection, asset approval and storyboard approval are the main creative checkpoints. Automatic production waits when confirmation is required. Review suggestions, budget constraints and technical conflicts remain inspectable. Recovery checks existing jobs first; unknown submissions require verification or explicit authorization for another paid request.
+Script selection, asset approval and storyboard approval are the main creative checkpoints. Automatic production waits when confirmation is required. Review suggestions and technical conflicts remain inspectable. Recovery checks existing jobs first; unknown submissions require verification or explicit authorization for another paid request.
 
 ## Quick start
 
@@ -112,7 +120,7 @@ Open **<http://127.0.0.1:8000/?lang=en>**. API documentation is at <http://127.0
 
 Select **English** in the header and **Create in English** in production settings, then send this brief in the creative conversation:
 
-> Create a two-episode short film, 10 seconds per episode and 5 seconds per shot. During a storm, a small-town clockmaker repairs the light outside his door while waiting for his daughter to return from sea. Use a realistic cinematic style, warm golden light against a blue-gray rainy night, narration, and a CNY 50 budget.
+> Create a two-episode short film, 10 seconds per episode and 5 seconds per shot. During a storm, a small-town clockmaker repairs the light outside his door while waiting for his daughter to return from sea. Use a realistic cinematic style, warm golden light against a blue-gray rainy night, and narration.
 
 1. Wait for script candidates and choose a direction.
 2. Review and approve reference assets in the production workspace.
@@ -140,7 +148,7 @@ bash bin/run.sh
 | Speech | MiniMax Speech, Qwen3-TTS, CosyVoice | `MINIMAX_API_KEY` / `DASHSCOPE_API_KEY` |
 | Web research | Tavily | `TAVILY_API_KEY` |
 
-Availability, specifications and prices depend on your provider account. A configured price of `0` means unpriced and blocks real-mode calls. Automatic selection compares configured prices, rather than live pricing or quality scores. Production budgets reserve estimated costs; provider invoices determine actual charges. Chat text costs are recorded separately and are not capped by the production budget.
+Availability, specifications and prices depend on your provider account. A configured price of `0` means unpriced and blocks real-mode calls. Automatic selection compares configured prices, rather than live pricing or quality scores. Production estimates include submitted costs and remaining work, updating as assets, storyboards and narration become available. Missing asset counts or prices are marked with `≥` and explained. Text uses conservative allowances for generation, initial reviews, context and configured output limits; extra revisions, optimization and retries add costs. Production has no spending ceiling; calculated costs and pending estimates remain separate, and provider invoices determine actual charges. Chat text costs are recorded separately.
 
 An adapter does not imply that every model combination has been validated with paid requests. See the [model guide](docs/models.md) and [web research guide](docs/web-search.md) for details.
 
@@ -204,11 +212,30 @@ Detailed guides are currently primarily in Chinese; this README provides the Eng
 | [Attribution and infringement evidence](docs/ip-protection.md) | File-wide SPDX notices, delivery provenance and detection limits |
 | [Authors](AUTHORS.md) | Project author attribution, contact and third-party authorship |
 
+## Learning & community
+
+**Technical depth, grounded in practice.**
+
+If you are learning about AI agents, designing LLM applications, or turning an idea into a working project, follow the WeChat official account and join the Knowledge Planet community. Articles, tutorials and discussions are primarily in Chinese.
+
+| WeChat official account · AI agent engineering | Knowledge Planet · AI短剧实验室 |
+| :---: | :---: |
+| <a href="docs/assets/wechat-official-account.jpg"><img src="docs/assets/wechat-official-account.jpg" alt="QR code for the WeChat official account" width="200" /></a> | <a href="docs/assets/knowledge-planet-invitation.png"><img src="docs/assets/knowledge-planet-qr.png" alt="QR code for the AI短剧实验室 Knowledge Planet community" width="200" /></a> |
+| Scan with WeChat for regularly updated technical articles | Scan with WeChat to join, access tutorials and ask questions |
+
+**WeChat: understand the architecture and learn from implementation.** The account focuses on AI agent engineering, in-depth LLM application architecture and practical project experience. Topics include context and memory, tool use, workflow orchestration, evaluation and reliability, with attention to design decisions, implementation and lessons from real projects. Articles are updated regularly.
+
+**Knowledge Planet: learn through tutorials and discussion.** Join **AI短剧实验室** (AI Short Drama Lab) to access related tutorials and ask questions about tutorial exercises, agent development and AI video production. The community host answers questions and participates in discussions. Bring your use case, what you have tried and the specific issue you encountered; share your own experience as well.
+
+You can also contact the community host on Knowledge Planet to discuss commercial licensing, project partnerships and other commercial opportunities.
+
+Report project bugs and suggest features through [GitHub Issues](https://github.com/ThinkReel/thinkreel/issues). Code and documentation improvements are welcome through pull requests.
+
 ## Open source and commercial licensing
 
 Original project code is publicly licensed under **AGPL-3.0-only**. Learning, modification, commercial use and charging for distribution are permitted. Distributing covered works brings source and copyleft obligations; operating a modified network version requires offering Corresponding Source to interacting users under section 13.
 
-For proprietary integrations or deployments and distributions that cannot comply with applicable AGPL obligations, contact the maintainers through a [GitHub issue](https://github.com/ThinkReel/thinkreel/issues) to discuss a separate commercial license. A valid agreement defines its scope. Ordinary generated videos do not automatically inherit the software license; model, input and third-party rights still apply.
+For proprietary integrations or deployments and distributions that cannot comply with applicable AGPL obligations, contact the host through the [AI短剧实验室 Knowledge Planet community](#learning--community), or contact the maintainers through a [GitHub issue](https://github.com/ThinkReel/thinkreel/issues), to discuss a separate commercial license. You can also use these channels to discuss project partnerships and other commercial opportunities. A valid agreement defines the license scope. Ordinary generated videos do not automatically inherit the software license; model, input and third-party rights still apply.
 
 AGPL permits commercial use, compliant forks and resale. It protects source-sharing obligations and **does not prohibit all competition or resale**. Later commercial terms cannot retroactively revoke compliant public grants. The code license does not grant trademark rights to the project name or marks.
 

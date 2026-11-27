@@ -11,6 +11,7 @@ from app.domain import uid
 from app.utils.time import now
 from app.persistence.local_store import Conflict
 from app.persistence.repository import Repository
+from app.server.service.async_io import run_io
 
 
 class SessionManager:
@@ -43,12 +44,49 @@ class SessionManager:
     async def get_session(self, session_id):
         return await self.repository.get("sessions", session_id)
 
-    async def update_session(self, session_id, **changes):
-        session = await self.get_session(session_id)
-        revision = session["revision"]
-        session.update(changes, updated_at=now(), revision=revision + 1)
-        await self.repository.commit([("sessions", session, revision)])
-        return session
+    async def update_session(self, session_id, *, require_idle=False, **changes):
+        def save():
+            metadata = self.repository.metadata
+            with metadata.connect() as db:
+                session = metadata.get("sessions", session_id, db=db, lock=True)
+                if require_idle and metadata.query("chat_turns", filters={
+                        "session_id": session_id, "status": "running"}, limit=1, db=db):
+                    raise Conflict("该对话正在响应，请等待回答完成后再切换项目")
+                for project_id in {session.get("project_id"), changes.get("project_id")} - {None}:
+                    self._link_project(metadata, db, session_id, project_id)
+                revision = session["revision"]
+                session.update(changes, updated_at=now(), revision=revision + 1)
+                metadata.write(db, "sessions", session, revision)
+                return session
+        return await run_io(save)
+
+    @staticmethod
+    def _link_project(metadata, db, session_id, project_id):
+        metadata.get("projects", project_id, db=db)
+        link_id = hashlib.sha256(f"{session_id}:{project_id}".encode()).hexdigest()
+        try:
+            metadata.get("session_projects", link_id, db=db)
+        except KeyError:
+            metadata.write(db, "session_projects", {
+                "id": link_id, "session_id": session_id, "project_id": project_id,
+                "created_at": now(), "revision": 0}, None)
+
+    async def remember_projects(self, session_id, project_ids):
+        def save():
+            metadata = self.repository.metadata
+            with metadata.connect() as db:
+                metadata.get("sessions", session_id, db=db, lock=True)
+                for project_id in project_ids:
+                    try:
+                        self._link_project(metadata, db, session_id, project_id)
+                    except KeyError:
+                        pass  # 已删除项目不从历史恢复。
+        await run_io(save)
+
+    async def project_links(self, session_id):
+        await self.get_session(session_id)
+        return await self.repository.query("session_projects", filters={"session_id": session_id},
+                                           order_by=[("created_at", "asc"), ("id", "asc")])
 
     async def list_sessions(self, user_id="local", *, limit=None, cursor=None):
         return await self.repository.query("sessions", filters={"user_id": user_id}, limit=limit,

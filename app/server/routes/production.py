@@ -2,7 +2,7 @@
 # Copyright (c) 2026 ThinkReel
 
 from app.server.request.production_request import (
-    Brief, BudgetUpdate, Decision, ImportReference, NarrationUpdate, PostProcess,
+    Brief, BudgetUpdate, Decision, ImportReference, NarrationUpdate, EpisodeNarrationUpdate, NarrationVoiceUpdate, PostProcess,
     Recovery, Retry, CheckVideo, ScriptCandidate, SelectScript, ScriptRevision, ShotPlan, Submit, ProductionNote, DialogueReview,
 )
 from app.server.routes.parameters import ResourceId, AssetId, EpisodeNumber, ShotId, IdempotencyKey
@@ -36,7 +36,8 @@ def register(router, service, runtime):
                  summary="查询原任务后重试当前镜头", description="需要付费授权及幂等键；先查询已有任务，仅确认失败时重新生成，运行中或成功时复用原任务。")
     def retry_video(id: ResourceId, number: EpisodeNumber, shot_id: ShotId, body: Retry,
                     idempotency_key: IdempotencyKey):
-        return service.retry_video(id, number, shot_id, body.allow_paid_retry, idempotency_key)
+        return service.retry_video(id, number, shot_id, body.allow_paid_retry, idempotency_key,
+                                   allow_unconfirmed_retry=body.allow_unconfirmed_retry)
 
     @router.post(
         "/api/projects",
@@ -83,8 +84,9 @@ def register(router, service, runtime):
 
     @router.post(
         "/api/projects/{id}/budget",
-        summary="调整制作预算",
-        description="新预算不能低于已预留费用。",
+        summary="更新历史预算字段（已弃用）",
+        description="仅兼容旧客户端，不设置费用上限，也不影响制作预估。",
+        deprecated=True,
     )
     def budget(id: ResourceId, body: BudgetUpdate):
         return service.update_budget(id, body.budget_cny)
@@ -147,10 +149,25 @@ def register(router, service, runtime):
     @router.post(
         "/api/projects/{id}/episodes/{number}/shots/{shot_id}/narration",
         summary="修改镜头旁白",
-        description="保留视频，清除旧配音及成片；限制每秒不超过三字。",
+        description="保留视频和修改前成片预览，按需重配并重新合成；保存旁白时长估算。",
     )
     def narration(id: ResourceId, number: EpisodeNumber, shot_id: ShotId, body: NarrationUpdate):
         return service.update_narration(id, number, shot_id, body.narration)
+
+    @router.post("/api/projects/{id}/episodes/{number}/narration",
+                 summary="批量修改分集旁白与字幕",
+                 description="一次校验并保存镜头旁白；保留视频、素材与制作费用，随后重新合成。")
+    def episode_narration(id: ResourceId, number: EpisodeNumber, body: EpisodeNarrationUpdate):
+        return service.update_episode_narration(id, number, body)
+
+    @router.post("/api/projects/{id}/narration/voices", summary="查看可用旁白音色与调节能力")
+    def narration_voices(id: ResourceId):
+        return service.narration_voices(id)
+
+    @router.post("/api/projects/{id}/narration/voice", summary="在原项目修改旁白配音",
+                 description="校验音色及模型控制项，保留视频、文本和原成片预览；随后重新合成。")
+    def narration_voice(id: ResourceId, body: NarrationVoiceUpdate):
+        return service.configure_narration_voice(id, body)
 
     @router.post(
         "/api/projects/{id}/jobs",

@@ -39,6 +39,10 @@ def render(dialect):
     # 已执行的基线不可改写；后续字段由独立版本增量提供。
     # Never rewrite executed baselines; add later fields through separate versioned increments.
     removed = []
+    history = metadata.tables["thinkreel_session_projects"]
+    groups = list(TABLE_GROUPS)
+    metadata.remove(history)
+    TABLE_GROUPS[:] = [group for group in TABLE_GROUPS if "thinkreel_session_projects" not in group[2]]
     for name in ("thinkreel_sessions", "thinkreel_projects"):
         table = metadata.tables[name]
         for field in (("delivery", "pinned", "content_language") if name == "thinkreel_sessions"
@@ -52,6 +56,8 @@ def render(dialect):
     try:
         return render_baseline(dialect)
     finally:
+        metadata._add_table(history.name, history.schema, history)
+        TABLE_GROUPS[:] = groups
         for table, column, checks in removed:
             table._columns.add(column)
             table.constraints.update(checks)

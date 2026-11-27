@@ -34,6 +34,14 @@ class NarrationUpdate(domain.NarrationUpdate, ApiRequest):
     pass
 
 
+class EpisodeNarrationUpdate(domain.EpisodeNarrationUpdate, ApiRequest):
+    pass
+
+
+class NarrationVoiceUpdate(domain.NarrationVoiceUpdate, ApiRequest):
+    pass
+
+
 class Recovery(domain.Recovery, ApiRequest):
     pass
 

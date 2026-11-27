@@ -25,10 +25,9 @@ class QualityDirectionOperations:
             orders.update(s.order for s in episode.shots if lower <= s.order <= upper)
         matched = {s.id for s in episode.shots if s.order in orders or re.search(
             r"(?<![\w])" + re.escape(s.id) + r"(?![\w])", location)}
-        # 无法定位或只指向冻结镜头时保守保留本次目标，不能因此绕过检查。
-        # Conservatively retain the current target when localization fails or points only to frozen shots;
-        # do not bypass checks.
-        return matched & eligible_ids or eligible_ids
+        # Unknown locations retain the full scope. A known frozen shot does not
+        # make every editable shot responsible for an isolated issue in that shot.
+        return matched & eligible_ids if matched else eligible_ids
 
     def build_quality_directions(self, episode, issues, eligible_ids):
         eligible_ids = set(eligible_ids)
@@ -67,6 +66,16 @@ class QualityDirectionOperations:
             editable = targets & eligible_ids
             if issue.get("category") == "continuity" or not editable:
                 editable = neighbors & eligible_ids
+            # Any edit to an endpoint can affect a continuing neighbor, even when
+            # the review labels the original issue as timing or execution.
+            while True:
+                previous_editable = editable.copy()
+                for previous, shot in zip(episode.shots, episode.shots[1:]):
+                    if shot.continuity == "continue" and {previous.id, shot.id} & editable:
+                        neighbors.update((previous.id, shot.id))
+                        editable.update({previous.id, shot.id} & eligible_ids)
+                if editable == previous_editable:
+                    break
             directions.append({
                 "direction_id": key, "category": issue.get("category", "execution"),
                 "location": issue.get("location", ""), "evidence": issue.get("evidence", ""),
@@ -81,7 +90,7 @@ class QualityDirectionOperations:
 
     def normalize_quality_directions(self, episode, directions, eligible_ids):
         issues = [{**d, "fix": d.get("instruction", ""), "direction_feedback": d.get("feedback", "")}
-                  for d in directions]
+                  for d in directions if self.quality_issue_shot_ids(episode, d, eligible_ids)]
         normalized = self.build_quality_directions(episode, issues, eligible_ids)
         for direction in normalized:
             # 根因一致的旧方向只保留一次，已应用的修改仍提供给独立复查。

@@ -25,13 +25,36 @@ class AudioSettings(Schema):
     channel: Literal[1, 2] = 1
 
 
+class BillingSettings(Schema):
+    """CNY rates, scoped to the configured supplier and model version."""
+    host: str
+    model_version: str
+    input_per_million: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    output_per_million: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    cached_input_per_million: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    output_by_resolution: dict[str, float] = Field(default_factory=dict)
+    speech_per_thousand: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    off_peak_multiplier: float = Field(default=1, gt=0, le=1)
+    free_failed_video: bool = False
+
+    @model_validator(mode="after")
+    def check(self):
+        if any(not math.isfinite(v) or v <= 0 for v in self.output_by_resolution.values()):
+            raise ValueError("视频 token 单价必须为正数")
+        if (self.input_per_million is None) != (self.output_per_million is None):
+            raise ValueError("文本输入和输出单价必须同时配置")
+        return self
+
+
 class ModelSpec(Schema):
     kind: Literal["text", "image", "video", "speech"]
     provider: Literal["openai", "glm", "seedream", "seedance", "minimax", "minimax-image", "minimax-video", "wan", "qwen-tts", "cosyvoice"]
     model: str
+    display_version: str | None = Field(default=None, min_length=1)
     base_url: str
     key_env: str
     unit_price: float = Field(ge=0, allow_inf_nan=False)
+    billing: BillingSettings | None = None
     unit_prices_by_resolution: dict[str, float] = Field(default_factory=dict)
     silent_unit_prices_by_resolution: dict[str, float] = Field(default_factory=dict)
     max_tokens: int = Field(default=8192, ge=1024, le=393216)
@@ -48,6 +71,7 @@ class ModelSpec(Schema):
     native_audio: bool = False
     voice_id: str = "male-qn-qingse"
     voice_ids: list[str] = Field(default_factory=list)
+    voice_names: dict[str, str] = Field(default_factory=dict)
     voice_setting: VoiceSettings = Field(default_factory=VoiceSettings)
     audio_setting: AudioSettings = Field(default_factory=AudioSettings)
     max_speech_chars: int = Field(default=9999, ge=1, le=100000)
@@ -69,6 +93,19 @@ class ModelSpec(Schema):
                      "video": {"seedance", "minimax-video", "wan"}, "speech": {"minimax", "qwen-tts", "cosyvoice"}}
         if self.provider not in supported[self.kind]:
             raise ValueError("模型能力与适配协议不匹配")
+        if self.billing:
+            rates = self.billing
+            if (rates.input_per_million is not None and self.kind != "text"
+                    or rates.speech_per_thousand is not None and self.kind != "speech"
+                    or rates.output_by_resolution and (self.kind != "video" or self.provider != "seedance")
+                    or rates.free_failed_video and self.provider != "seedance"):
+                raise ValueError("用量计费字段与模型能力不匹配")
+            if (self.kind == "text" and rates.input_per_million is None
+                    or self.kind == "speech" and rates.speech_per_thousand is None
+                    or self.kind == "video" and not rates.output_by_resolution):
+                raise ValueError("用量计费必须配置对应能力的单价")
+            if any(resolution not in self.resolutions for resolution in rates.output_by_resolution):
+                raise ValueError("视频 token 单价必须对应支持的分辨率")
         if self.provider == "qwen-tts":
             if self.model != "qwen3-tts-flash" or self.max_speech_chars > 600:
                 raise ValueError("Qwen HTTP 适配器支持 qwen3-tts-flash，单段最多 600 字符")
@@ -129,6 +166,9 @@ class ModelSpec(Schema):
                 raise ValueError("分辨率单价必须对应模型支持的分辨率且为正数")
         if self.voice_ids and self.voice_id not in self.voice_ids:
             raise ValueError("默认音色必须包含在 voice_ids 中")
+        if any(key not in (self.voice_ids or [self.voice_id]) or not name.strip()
+               for key, name in self.voice_names.items()):
+            raise ValueError("音色名称必须对应可选音色且不能为空")
         for profile in self.size_profiles.values():
             if not profile or any(not value.strip() for value in profile.values()):
                 raise ValueError("图片档位必须包含有效的画幅尺寸")
@@ -141,6 +181,8 @@ class ModelSpec(Schema):
 
     @property
     def model_version(self):
+        if self.model.startswith("ep-") and self.display_version:
+            return self.display_version
         # 官方模型别名对应版本，2026-11-21 核对：
         # Official model aliases and corresponding versions, verified on 2026-11-21:
         # 官方价格参考 / Official pricing reference: https://api-docs.deepseek.com/quick_start/pricing

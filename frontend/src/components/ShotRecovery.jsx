@@ -33,12 +33,23 @@ export default function ShotRecovery({ item, studio, close, select, viewStoryboa
   const pending = current?.state === "pending";
   const generationBlock = current?.generationBlock;
   const canRetry = !current?.playable && ["failed", "submitting", "submitted", "succeeded"].includes(remote.status);
+  const rejected = !remote.task_id && remote.status === "failed" && remote.submission_state === "rejected";
+  const unknown = !remote.task_id && remote.status === "submitting";
+  const missingTask = !remote.task_id && !rejected && !unknown;
   const retryJob = orderedJobs(studio.snapshot?.jobs).filter(value =>
     value.payload?.video_operation === "retry" && value.episode_numbers?.includes(item.episode)
     && value.payload?.shot_ids?.includes(shot.id) && (!retryJobId || value.id === retryJobId)).at(-1);
   const retryResult = retryJob?.events?.filter(value => value.retry_outcome).at(-1);
-  const outcomeNotice = retryResult?.message || (retryJob?.status === "failed" ? recoveryMessage(retryJob.error) : "");
-  const reason = recoveryMessage(remote.error?.message || "");
+  const outcomeNotice = retryJob?.status === "failed" ? recoveryMessage(retryJob.error) : retryResult?.message || "";
+  const interruptedJob = orderedJobs(studio.snapshot?.jobs).filter(value =>
+    value.status === "failed" && ["video", "auto", "optimize"].includes(value.stage)
+    && value.episode_numbers?.includes(item.episode)
+    && (!value.payload?.shot_ids?.length || value.payload.shot_ids.includes(shot.id))).at(-1);
+  const reason = recoveryMessage(remote.error?.message || (!current?.playable && interruptedJob?.error) || "");
+  const retryBlock = generationBlock?.reason || (missingTask ? t("原任务编号缺失，请先关联已有任务。")
+    : queued ? t("此镜头操作已排队，结果自动更新。")
+    : disabled ? t("当前操作正在处理中，请等待完成或刷新状态后再操作。")
+    : !confirmed ? t("请先勾选下方确认项，再重试此镜头。") : "");
   const choose = value => select({ ...value, scopeKeys: item.scopeKeys });
   useEffect(() => {
     dialog.current.showModal();
@@ -54,14 +65,16 @@ export default function ShotRecovery({ item, studio, close, select, viewStoryboa
     setError("");
     try {
       const result = await studio.recoverShot(project.id, item.episode, shot.id, operation,
-        operation === "retry" ? { AllowPaidRetry: true } : operation === "generate" ? {}
+        operation === "retry" ? { AllowPaidRetry: true, AllowUnconfirmedRetry: unknown } : operation === "generate" ? {}
           : { TaskId: remote.task_id || taskId.trim() || null },
         operation !== "check" ? retryKey.current : undefined);
       if (operation !== "check") retryKey.current = crypto.randomUUID();
       if (operation === "retry") setRetryJobId(result.id);
       setConfirmed(false);
       setNotice(operation !== "check"
-        ? operation === "retry" ? t("已安排检查原任务：仍在运行就继续等待，已完成就保存片段，确认失败后才重新生成。")
+        ? operation === "retry" ? remote.task_id
+          ? t("已安排检查原任务：仍在运行就继续等待，已完成就保存片段，确认失败后才重新生成。")
+          : t("已安排重新提交此镜头，已完成片段保留。")
           : t("已安排第 {0} 集镜头 {1}生成，完成后会自动更新片段。", [item.episode, shot.order])
         : recoveryMessage(result.notice));
     } catch (failure) { setError(recoveryMessage(failure.message)); }
@@ -100,7 +113,7 @@ export default function ShotRecovery({ item, studio, close, select, viewStoryboa
       onClick={() => generationBlock.action === "storyboard" ? viewStoryboard?.(item) : viewProduction?.()}>
       {generationBlock.action === "storyboard" ? t("查看并确认分镜") : t("返回项目完成准备")}</button>}
     {!current?.playable && !pending && <>
-      {!remote.task_id && <details><summary>{t("高级选项：关联已有任务")}</summary>
+      {!remote.task_id && !rejected && <details><summary>{t("关联已有任务并查看进度")}</summary>
       <label className="recovery-task">{t("供应商任务编号")}<input aria-label={t("供应商任务编号")} value={remote.task_id || taskId}
           readOnly={!!remote.task_id} disabled={disabled} maxLength={150}
           placeholder={t("输入已有视频任务编号")}
@@ -114,14 +127,20 @@ export default function ShotRecovery({ item, studio, close, select, viewStoryboa
         {working === "check" ? t("正在查询…") : t("查看最新进度")}</button>
       </>}
       {canRetry && <div className="recovery-retry">
-        <b>{t("检查原任务后重试此镜头")}</b>
-        <p>{t("系统先查询原任务：仍在运行就继续等待，已完成就保存片段，确认失败后才重新生成。查询未成功时保留原任务。")}</p>
-        {!remote.task_id && <p>{t("原任务编号缺失，请先通过高级选项关联已有任务。")}</p>}
+        <b>{t(remote.task_id ? "检查原任务后重试此镜头" : "重新提交此镜头")}</b>
+        <p>{t(rejected ? "模型服务已明确拒绝提交，没有创建视频任务。请先处理上述原因，再重试此镜头。"
+          : unknown ? "没有收到原提交结果，也没有任务编号。可先关联已有任务；直接重新提交可能产生重复任务和重复计费。"
+          : "系统先查询原任务：仍在运行就继续等待，已完成就保存片段，确认失败后才重新生成。查询未成功时保留原任务。")}</p>
         <label className="recovery-confirm"><input type="checkbox" checked={confirmed} disabled={disabled}
-          onChange={event => setConfirmed(event.target.checked)} />{t("同意原任务确认失败后，仅重试此镜头，可能再次计费")}</label>
-        {generationBlock && <p>{t(generationBlock.reason)}</p>}
-        <button className="continue" disabled={disabled || !!generationBlock || !confirmed || !!queued || !remote.task_id} onClick={() => run("retry")}>
-          {working === "retry" ? t("正在提交…") : queued ? t("镜头操作已排队") : t("检查并重试此镜头")}</button>
+          onChange={event => setConfirmed(event.target.checked)} />{t(unknown
+            ? "我已核实原提交情况，同意仅重新提交此镜头，并接受可能重复计费的风险"
+            : rejected ? "我已处理失败原因，同意重新提交此镜头，可能产生模型费用"
+            : "同意原任务确认失败后，仅重试此镜头，可能再次计费")}</label>
+        {retryBlock && <p id="retry-block-reason" role="status">{retryBlock}</p>}
+        <button className="continue" aria-describedby={retryBlock ? "retry-block-reason" : undefined}
+          disabled={!!retryBlock} onClick={() => run("retry")}>
+          {working === "retry" ? t("正在提交…") : queued ? t("镜头操作已排队")
+            : t(remote.task_id ? "检查并重试此镜头" : "确认并重新提交此镜头")}</button>
       </div>}
     </>}
     {queued && <p role="status">{queued.status === "running" ? t("正在处理此镜头，结果自动更新。") : t("此镜头操作已排队，结果自动更新。")}</p>}

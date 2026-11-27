@@ -29,8 +29,11 @@ HTTP/业务错误另有状态码。视频提交返回 `task_id` 和 `submitted`�
 [官方模型表](https://api-docs.deepseek.com/quick_start/pricing) 于 2026-11-21 核对，
 实际请求仍使用 `deepseek-flash`；别名升级后需同步维护映射。
 公开目录的 `version` 为显示版本，`model` 为实际调用标识，两者分别保留。
-使用方舟 `ep-*` 时，选项和鼠标提示显示模型配置名（例如 `seedream-5-flash`），
-不展示接入点 ID，也不推测其绑定的模型版本。接入点 ID 仍用于实际 API 请求。
+使用方舟 `ep-*` 时，可在 YAML 中通过 `display_version` 指定接入点绑定的版本，
+选项和鼠标提示展示该版本；未填写时显示配置名（例如 `seedream-5-flash`）。
+实际 API 请求仍发送接入点 ID；更换接入点绑定时需同步维护显示版本。
+`seedance-fast` 显示 `doubao-seedance-2-0-fast-260128`，
+`seedance-pro` 显示 `doubao-seedance-2-0-260128`；默认目录已移除未使用的 Seedance Mini。
 鼠标提示提供完整显示名称及密钥/报价状态。
 运行模式单独展示，选择模型不会切换运行模式。
 调用模型、API 地址、密钥变量名、能力、请求参数和价格完全相同的目录项，在下拉框合并为一项，
@@ -126,18 +129,22 @@ UNKNOWN（包括超过 24 小时查询期）保留待核实状态，不自动重
 视频提示词和旁白修订继续使用原有文本设置，不自动开启推理。
 推理调用等待上限为 600 秒，普通制作调用仍为 180 秒；超时不自动重复提交。
 其他文本模型未配置剧本参数时沿用自身设置；只有确认模型支持 `thinking.type` 协议后才设置 enabled。
-后期配音默认选择 MiniMax `speech-2.8-turbo`（目录 ID `minimax-speech`），
-真实制作需配置 `MINIMAX_API_KEY`。2026-11-22 核对官方按量报价为 2 元/万计费字符，
-其中 1 个汉字计 2 个字符；项目按文本字符数预留费用，故配置 `unit_price: 0.4`
-元/千文本字符作为保守预算，1,000 个汉字约预留 0.4 元。实际费用以供应商账单为准。
-现有 MiniMax 同步语音接口可直接使用该模型，默认音色保持 `male-qn-qingse`。
-`MINIMAX_SPEECH_MODEL` 留空时使用此默认值，非空时仍优先使用环境变量指定模型。
+后期配音默认选择 MiniMax `speech-2.8-hd`（目录 ID `minimax-speech-hd`），
+默认声线为「沉稳高管」`Chinese (Mandarin)_Reliable_Executive`，使用已有 `MINIMAX_API_KEY`。
+2026-11-27 核对官方按量报价为 3.5 元/万计费字符，其中 1 个汉字计 2 个字符；
+配置 `unit_price: 0.7` 元/千文本字符作为保守预算，1,000 个汉字约预留 0.7 元，
+150 个汉字约预留 0.105 元。实际费用以供应商账单为准。
+HD 作为偏重成片质量的默认方案；音色喜好仍需试听，配置及目录查询不代表已做音质盲测。
+原 `minimax-speech` 保留 Turbo 作为速度与成本优先的选项；`MINIMAX_SPEECH_MODEL`
+只覆盖这一目录项，不覆盖新的 HD 默认项，后者可通过 `MINIMAX_SPEECH_HD_MODEL` 显式覆盖。
+重启后新对话选中 HD；已有项目或会话显式指定的模型、音色不会自动改写或触发收费重生成。
 
-2026-11-23 增加以下可切换配音配置；默认项保持不变，尚未执行付费试听对比：
+可切换的配音配置如下；尚未执行付费试听对比：
 
 | 目录 ID | 协议 / 音色 | 预算元/千文本字符 | 启用条件 |
 | --- | --- | --- | --- |
-| `minimax-speech-hd` | MiniMax T2A / male-qn-qingse | 0.7 | 复用 MINIMAX_API_KEY |
+| `minimax-speech-hd`（默认） | MiniMax T2A / 沉稳高管 | 0.7 | 复用 MINIMAX_API_KEY |
+| `minimax-speech` | MiniMax T2A / 青涩青年 | 0.4 | 复用 MINIMAX_API_KEY；速度与成本优先 |
 | `qwen3-tts-flash` | 百炼非流式 HTTP / Cherry | 0.08 | 北京 DASHSCOPE_API_KEY；单段 ≤600 字符 |
 | `cosyvoice-v3-flash` | 百炼 SpeechSynthesizer HTTP / longanyang | 0.2（保守） | 北京密钥及 DASHSCOPE_COSYVOICE_BASE_URL 业务空间根地址 |
 
@@ -150,7 +157,20 @@ Qwen 固定 24kHz 单声道 WAV，speed/vol/pitch 仅接受默认值；`speech_l
 中文项目可配置 Chinese。CosyVoice 将 speed/vol/pitch 转为 rate/volume/音调倍率，支持 `speech_instructions`。
 显式设置 `voice_id` 必须属于所选模型，不能把 MiniMax 音色传给 Qwen 或 CosyVoice。
 
-新建后期配音项目时设置 `model_overrides: {"speech":"minimax-speech-hd"}`，
+MiniMax 两个目录项共用中文及英文音色列表：从 2026-11-27 官方 `POST /v1/get_voice`
+（`voice_type: all`）返回的 327 种系统音色中，保留 64 种中文及 16 种英文音色。
+中文包含普通话、粤语及旧版声线，英文包含角色声线；其他语言不进入可选列表。
+现有六项排列在列表开头，默认音色保持不变；音色名称使用官方返回的 `voice_name`。
+`voice_names` 仅用于显示和选择说明，实际请求仍发送原始 `voice_id`，含空格的编号需完整保留。
+原来的青涩青年音色保留，已有项目仍能复用已生成的音频。
+
+已有成片可直接说：
+
+> 把当前项目配音切换为 MiniMax HD 的沉稳高管男声，保留画面、台词、背景音乐和字幕，重新配音并合成。
+
+Agent 查询音色目录后调用 `configure_narration_voice`，再提交 `edit`；
+该操作会产生新的配音费用，但不会重做视频或创建项目。只改变默认配置不会自动执行这一步。
+新建后期配音项目可显式设置 `model_overrides: {"speech":"minimax-speech-hd"}`，
 或改为上述 Qwen/CosyVoice 目录 ID，并将 `voice_id` 留空以使用对应默认音色。
 音频设置、语言和指令都计入输入指纹，不能复用另一套配置的旧配音。
 百炼 URL 结果在供应商返回后先存档，再通过媒体下载器做 GET；下载失败续跑仅恢复音频，
@@ -190,7 +210,7 @@ default_models:
   text: deepseek
   image: seedream-5-flash
   video: minimax-h3
-  speech: minimax-speech
+  speech: minimax-speech-hd
 ```
 
 新建对话会直接选中可用的默认模型；未配置默认偏好的类别按后端相同的单价排序选择。
@@ -207,9 +227,11 @@ default_models:
 | `base_url` | 模型直接使用的 HTTPS API 根地址；可用完整环境变量占位符 |
 | `key_env` | API 密钥所在的环境变量名，例如 ARK_API_KEY；不是密钥值，可用占位符选择变量名 |
 | `model` / `model_env` | 供应商模型名；model_env 有值时优先，支持账号 ep-* 接入点 |
+| `display_version` | 可选，接入点绑定的模型版本，仅在 model 为 ep-* 时用于版本显示和日志；不改变调用标识 |
 | `kind` / `provider` | text/openai、image/glm或seedream或minimax-image、video/seedance或minimax-video、speech/minimax或qwen-tts或cosyvoice |
 | `required_env` | 除密钥以外的必填接入环境变量；未填不会标记为已配置 |
 | `unit_price` | 配置预算单价，0 为未报价，real 模式拒绝调用 |
+| `billing` | 可选实际用量单价；绑定 host 与 model_version，提交时保存快照，换供应商或版本后不沿用旧报价 |
 | `unit_prices_by_resolution` | 可选视频分辨率 → 元/秒单价；预算优先采用当前分辨率价格，未配置时使用 unit_price |
 | `silent_unit_prices_by_resolution` | 可选无声视频分辨率 → 元/秒单价；仅未启用原生声音时采用，后期配音另外预留 |
 | `aspect_ratios` | 可选 9:16、16:9、1:1，图片和视频共同过滤 |
@@ -229,9 +251,54 @@ default_models:
 | `script_thinking` | 可选 enabled/disabled，仅后台剧本生成、剧本审稿/复审及剧本修订覆盖 thinking |
 | `script_max_tokens` | 可选 1024–393216，剧本专用输出额度；未配置沿用 max_tokens，默认 DeepSeek 为 393216 |
 
+制作预算采用“先预留、收到用量后结算”。界面显示“已核算”与“待核算预估”，
+分别代表按返回用量计算的金额和仍保留的估值；两者之和为当前预计占用。
+预算限制包含两部分。结算记录只追加，不改写原预留；轮询、缓存复用和下载重试不会重复收费。
+如实际用量超过预留甚至预算，账本仍记录完整核算金额，并阻止继续付费直到提高预算。
+
+当前用量核算配置（人民币，2026-11-27 核对）：
+
+| 模型 | 用量字段与单价 |
+| --- | --- |
+| 方舟 DeepSeek V4.1 Flash | `prompt_tokens` 输入 2 元/百万、缓存命中 0.04 元/百万；`completion_tokens` 输出 8 元/百万，非高峰乘 0.5 |
+| Seedance 2.0 Fast | `usage.completion_tokens`，480p/720p 为 37 元/百万 |
+| Seedance 2.0 标准版 | `usage.completion_tokens`，480p/720p 为 46、1080p 为 51、4k 为 26 元/百万 |
+| MiniMax Turbo / HD | `extra_info.usage_characters`，0.2 / 0.35 元/千计费字符；不使用 `word_count` |
+| Qwen3 TTS / CosyVoice v3 Flash | `usage.characters`，0.08 / 0.1 元/千计费字符 |
+
+Seedance 当前只输入参考图片，上述为无输入视频单价；官方明确不收费的失败任务释放预留。
+POST 超时、缺失用量、没有提交时价格快照的历史请求保留原预留，不推断为免费。
+图片按每张配置价预留；没有用量报价的其他模型继续显示估值。
+DeepSeek 直连的官方文档以美元报价，未配置人民币换算费率时仅按实际 token 和 `unit_price` 估算，
+不会套用方舟报价。`billing.host/model_version` 必须与实际配置匹配，`ep-*` 通过
+`display_version` 指明绑定版本；变更接入点绑定版本时须同步更新这两个版本字段。
+
+方舟非高峰以请求提交时间判断：工作日 UTC 01–04、06–10 为高峰，其他时段为非高峰；
+节假日未自动识别，跨时段请求及账号折扣可能与账单不同。最终费用以供应商账单为准。
+价格来源：[方舟](https://docs.volcengine.com/docs/ark/model-pricing?lang=zh)、
+[MiniMax](https://platform.minimaxi.com/docs/api-reference/speech-t2a-http.md)、
+[DeepSeek 直连](https://api-docs.deepseek.com/quick_start/pricing)。
+
+```mermaid
+flowchart LR
+  A[检查预算] --> B[保存预留与价格快照]
+  B --> C[供应商生成]
+  C --> D[保存返回用量]
+  D --> E[追加结算与释放差额]
+  E --> F[下载与制作]
+  C --> G[结果未知：保留预留]
+```
+
+离线验证（伪供应商 + 真实 SQL，不产生费用）：
+
+```bash
+.venv/bin/python -m scripts.verify_budget_settlement
+```
+
 剧本任务采用局部模型副本，不修改共享目录或聊天模型。输出额度计入预算预留，为推理与正文留余量，
 输出按 token 上限预留，不再把已经是 token 数的额度乘以字符估算系数。
-供应商实际费用仍以用量和账单为准。任务日志记录 `text_task/thinking/max_tokens`，不记录思考正文。
+收到供应商用量后会追加结算记录，释放未使用的输出额度；推理 token 已包含在 completion_tokens，
+不重复加算。任务日志记录 `text_task/thinking/max_tokens`，不记录思考正文。
 例如默认 DeepSeek 条目中的任务设置：
 
 ```yaml

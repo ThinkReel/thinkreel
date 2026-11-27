@@ -9,6 +9,7 @@ separately.
 from app.server.service.generation_service import GenerationOperations
 from app.server.service.production_stages import StageOperations
 from app.server.service.narration_service import NarrationOperations
+from app.server.service.narration_voice_service import NarrationVoiceOperations
 from app.server.service.video_recovery_service import VideoRecoveryOperations
 from app.server.service.creative_quality_service import CreativeQualityOperations
 from app.server.service.production_preflight_service import ProductionPreflightOperations
@@ -20,11 +21,12 @@ from app.server.service.speech_plan_service import SpeechPlanOperations
 from app.server.service.script_revision_service import ScriptRevisionOperations
 from app.server.service.image_recovery_service import ImageRecoveryOperations
 from app.server.service.storyboard_capability_service import StoryboardCapabilityOperations
+from app.server.service.storyboard_plan_service import StoryboardPlanOperations
 from app.domain.errors import Pending as Pending
 from datetime import datetime, timezone
 import json
 
-from app.domain import Brief, Episode, Project, Stage, uid
+from app.domain import Brief, Episode, Project, Stage, EpisodeNarrationUpdate, uid
 from app.media.processor import Media
 from app.persistence.local_store import Conflict
 from app.server.service.media_service import MediaRegistry
@@ -71,9 +73,10 @@ def artifact_changes(previous, current):
     return {"changes": changes, "removed": removed}
 
 
-class ProductionService(GenerationOperations, StageOperations, NarrationOperations, VideoRecoveryOperations,
+class ProductionService(GenerationOperations, StageOperations, NarrationOperations, NarrationVoiceOperations, VideoRecoveryOperations,
                         CreativeQualityOperations, ProductionPreflightOperations, SubtitleOperations, AudioExportOperations,
-                        SpeechPlanOperations, ScriptRevisionOperations, StoryboardCapabilityOperations, ImageRecoveryOperations):
+                        SpeechPlanOperations, ScriptRevisionOperations, StoryboardCapabilityOperations, ImageRecoveryOperations,
+                        StoryboardPlanOperations):
     def __init__(self, storage, settings):
         self.storage = production_store(storage, settings)
         self.settings = settings
@@ -284,6 +287,52 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
         self.editable(project)
         self.unproduced(project)
         asset = self.asset(project, asset_id)
+        self.apply_asset_decision(project, asset, decision)
+        self.save(project)
+        return project
+
+    def confirm_assets(self, id, asset_ids):
+        """Validate the entire batch before applying decisions and saving once."""
+        from app.domain import Decision
+        if not asset_ids or len(asset_ids) > 100 or len(set(asset_ids)) != len(asset_ids):
+            raise ValueError("请提供 1–100 个不重复的素材 ID")
+        project = self.project(id)
+        self.editable(project)
+        self.unproduced(project)
+        assets = [self.asset(project, asset_id) for asset_id in asset_ids]
+        if any(asset.reference.get("status") != "ready" for asset in assets):
+            raise ValueError("请先生成或导入可用的关键参考素材")
+        pending = [asset for asset in assets if not asset.approved]
+        for asset in pending:
+            self.apply_asset_decision(project, asset, Decision(approved=True))
+        if pending:
+            self.save(project)
+        return project, len(pending)
+
+    def revise_reference(self, id, asset_id, decision, key):
+        """Save the edit and its scoped generation job in the same transaction."""
+        from app.domain.commands import Submit
+        if decision.approved:
+            raise ValueError("重新生成素材需要修改要求")
+        request = Submit(stage=Stage.REFERENCES, asset_ids=[asset_id])
+        payload = request.model_dump(mode="json", exclude_none=True)
+        for existing in self.jobs(id):
+            if existing["key"] == key:
+                if existing["payload"] != payload:
+                    raise Conflict("同一幂等键不能提交不同任务")
+                return self.project(id), existing
+        if not key or len(key) > 150:
+            raise ValueError("请提供 1–150 字符的 Idempotency-Key")
+        project = self.project(id)
+        self.editable(project)
+        self.validate_stage(project, Stage.REFERENCES, [])
+        asset = self.asset(project, asset_id)
+        self.apply_asset_decision(project, asset, decision)
+        job = self.new_job(project, request, key, [e.script.number for e in project.episodes])
+        self.save(project, [("jobs", job, None)])
+        return project, job
+
+    def apply_asset_decision(self, project, asset, decision):
         if decision.approved and (not asset.reference or asset.reference.get("status") != "ready"):
             raise ValueError("请先生成或导入可用的关键参考素材")
         if not decision.approved:
@@ -303,8 +352,6 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
             episode.shots = []
             episode.storyboard_draft = {}
             episode.storyboard_approved = False
-        self.save(project)
-        return project
 
     @staticmethod
     def check_asset_reset(asset, allow_paid_retry):
@@ -415,7 +462,7 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
         return project
 
     @staticmethod
-    def validate_plan(project, shots, start=1, count=None):
+    def validate_plan(project, shots, start=1, count=None, previous=None):
         count = count or project.brief.episode_seconds // project.brief.shot_seconds
         if len(shots) != count or [s.order for s in shots] != list(range(start, start + count)):
             raise ValueError("分镜数量或顺序不符合项目目标时长")
@@ -428,10 +475,17 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
                     raise ValueError("首镜不能延续上一镜，请将 continuity 设为 cut")
                 if not shot.start_state or not shot.end_state:
                     raise ValueError("连续动作镜头必须填写起止状态")
-                if index_in_plan:
-                    previous = shots[index_in_plan - 1]
-                    if shot.start_state != previous.end_state or set(shot.asset_ids) != set(previous.asset_ids):
-                        raise ValueError("连续动作镜头必须承接上一镜结束状态并保持素材一致")
+                preceding = shots[index_in_plan - 1] if index_in_plan else previous
+                if preceding is not None:
+                    if shot.start_state != preceding.end_state or set(shot.asset_ids) != set(preceding.asset_ids):
+                        raise ValueError(
+                            "连续动作镜头必须承接上一镜结束状态并保持素材一致；"
+                            f"镜头 {preceding.order}（{preceding.id}）→镜头 {shot.order}（{shot.id}）："
+                            f"前镜 end_state={preceding.end_state!r}，后镜 start_state={shot.start_state!r}；"
+                            f"前镜 asset_ids={sorted(preceding.asset_ids)!r}，"
+                            f"后镜 asset_ids={sorted(shot.asset_ids)!r}。"
+                            "保留 continue 时统一两端原值；前镜不可修改时后镜必须承接其原值，"
+                            "或将可修改的后镜改为有依据的 cut 并同步修订画面。")
             if shot.duration != project.brief.shot_seconds:
                 raise ValueError("分镜时长不符合模型支持范围")
             if not set(shot.asset_ids).issubset(assets):
@@ -506,18 +560,25 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
         if request.stage in {Stage.SCRIPT, Stage.DISCOVER, Stage.REFERENCES, Stage.VARIANTS} and request.episode_numbers:
             raise ValueError("此阶段属于全剧制作，不支持限定分集")
         self.validate_stage(project, request.stage, numbers)
+        for asset_id in request.asset_ids or []:
+            self.asset(project, asset_id)
         if request.storyboard_operation:
             for number in numbers:
                 episode = self.episode(project, number)
                 self.validate_plan(project, episode.shots)
                 if any(s.remote or s.clip or s.voice for s in episode.shots):
                     raise ValueError("已进入视频制作的分镜不能调整声音方案")
-        job = {"id": uid(), "revision": 0, "project_id": id, "key": idempotency_key,
-               "payload": payload, "stage": request.stage.value, "episode_numbers": numbers,
-               "status": "queued", "created_at": now(), "updated_at": now(),
-               "cancel_requested": False, "error": "", "events": []}
+        job = self.new_job(project, request, idempotency_key, numbers)
         self.storage.save("jobs", job)
         return job
+
+    @staticmethod
+    def new_job(project, request, key, numbers):
+        return {"id": uid(), "revision": 0, "project_id": project.id, "key": key,
+               "payload": request.model_dump(mode="json", exclude_none=True),
+               "stage": request.stage.value, "episode_numbers": numbers,
+               "status": "queued", "created_at": now(), "updated_at": now(),
+               "cancel_requested": False, "error": "", "events": []}
 
     def submit_post(self, id, request, key):
         project = self.project(id)
@@ -542,34 +603,72 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
     def update_budget(self, id, budget):
         project = self.project(id)
         self.editable(project)
-        if budget < project.reserved_cny:
-            raise ValueError("新预算不能低于已经预留的费用")
         project.brief.budget_cny = budget
         self.save(project)
         return project
 
     def update_narration(self, id, number, shot_id, narration):
+        return self.update_episode_narration(id, number, EpisodeNarrationUpdate(
+            shots=[{"shot_id": shot_id, "narration": narration}]))
+
+    def update_episode_narration(self, id, number, request):
+        """Validate the whole edit before saving once; never change generated video requests."""
+        request = EpisodeNarrationUpdate.model_validate(request)
         project = self.project(id)
         self.editable(project)
-        if not project.brief.voiceover:
-            raise ValueError("仅后期配音项目可以单独修改旁白")
         episode = self.episode(project, number)
-        shot = next((s for s in episode.shots if s.id == shot_id), None)
-        if not shot:
-            raise ValueError("镜头不存在")
-        if shot.voice.get("status") == "submitting":
-            raise ValueError("配音提交结果待核实，请先核实后再修改旁白")
-        if narration == shot.narration:
-            return project
-        shot.narration, shot.voice = narration, {}
-        self.sync_voice_plan(shot)
-        shot.narration_timing = estimate_narration(narration, voice_window(shot))
-        for item in episode.shots:
-            item.preflight = {}
-        episode.preflight = {}
-        episode.output = {}
-        self.save(project)
+        if project.brief.native_audio:
+            raise ValueError("原声项目不能直接覆盖声音计划；请先确认原声与后期旁白的安排")
+        by_id = {s.id: s for s in episode.shots}
+        changes = []
+        for update in request.shots:
+            shot = by_id.get(update.shot_id)
+            if shot is None:
+                raise ValueError(f"镜头不存在：{update.shot_id}")
+            if shot.voice.get("status") == "submitting":
+                raise ValueError("配音提交结果待核实，请先核实后再修改旁白")
+            if shot.audio_source in {"native", "native_then_voiceover"} or any(
+                    line.source == "native" for line in shot.speech_plan or []):
+                raise ValueError("已确认原生对白不可自动覆盖，请先确认声音安排")
+            draft = shot.model_copy(deep=True)
+            draft.narration = update.narration
+            if draft.audio_source == "silence" or not project.brief.voiceover:
+                draft.audio_source = "voiceover"
+            self.sync_voice_plan(draft)
+            draft.narration_timing = estimate_narration(draft.narration, voice_window(draft))
+            if shot.narration != draft.narration or shot.audio_source != draft.audio_source:
+                draft.voice = {}
+                changes.append((shot, draft))
+        settings_changed = not project.brief.voiceover or (
+            request.subtitles is not None and request.subtitles != project.brief.delivery.subtitles)
+        if changes or settings_changed:
+            project.brief.voiceover = True
+            if request.subtitles is not None:
+                project.brief.delivery.subtitles = request.subtitles
+            for shot, draft in changes:
+                shot.narration, shot.voice = draft.narration, draft.voice
+                shot.audio_source, shot.speech_plan = draft.audio_source, draft.speech_plan
+                shot.speech_beats, shot.narration_timing = draft.speech_beats, draft.narration_timing
+            # Subtitle mode is project-wide, so other exports must also be regenerated.
+            for item in project.episodes if settings_changed else [episode]:
+                for shot in item.shots:
+                    shot.preflight = {}
+                item.preflight = {}
+                self.mark_export_pending(item)
+            self.save(project)
         return project
+
+    @staticmethod
+    def mark_export_pending(episode):
+        """Keep the previous preview downloadable until the updated export succeeds."""
+        if episode.output:
+            episode.output["reexport_required"] = True
+            episode.output["quality_status"] = "review"
+            issues = [issue for issue in episode.output.get("quality_issues", [])
+                      if issue.get("kind") != "pending_edit"]
+            episode.output["quality_issues"] = issues + [{
+                "kind": "pending_edit", "blocking": False,
+                "message": "这是修改前的成片；旁白或字幕已更新，等待重新合成。"}]
 
     def save_job(self, job):
         revision = job["revision"]
@@ -669,7 +768,7 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
 
     def export_ready(self, project, episode):
         issue = episode.preflight.get("export_issue", {})
-        return not episode.output and all(s.clip for s in episode.shots) \
+        return (not episode.output or episode.output.get("reexport_required")) and all(s.clip for s in episode.shots) \
             and issue.get("fingerprint") != self.export_fingerprint(project, episode)
 
     def next_action(self, project, numbers=None):

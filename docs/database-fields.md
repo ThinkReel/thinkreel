@@ -162,8 +162,8 @@
 | project_id | VARCHAR(200) | VARCHAR(200) | 否 | — | 项目唯一业务标识 |
 | revision | BIGINT | BIGINT | 否 | 0 | 非负修订号；CAS 更新使用旧修订校验 |
 | mode | VARCHAR(16) | VARCHAR(16) | 否 | — | 项目运行模式，如 mock/real |
-| budget_micro_cny | BIGINT | BIGINT | 否 | — | 项目预算；整数 micro-CNY，1000000=1元 |
-| reserved_micro_cny | BIGINT | BIGINT | 否 | — | 项目累计预留金额；须等于账本合计且不超过预算 |
+| budget_micro_cny | BIGINT | BIGINT | 否 | — | 历史兼容字段；整数 micro-CNY，1000000=1元；写入时自动扩至至少累计费用，不作为金额上限 |
+| reserved_micro_cny | BIGINT | BIGINT | 否 | — | 项目累计费用预留与结算调整；须等于账本合计 |
 | selected_script | VARCHAR(200) | VARCHAR(200) | 是 | NULL | 已选候选剧本 ID；未选择可为空 |
 | title | VARCHAR(120) | VARCHAR(120) | 否 | — | 项目标题 |
 | requirements | TEXT | TEXT | 否 | — | 制作要求文本 |
@@ -538,3 +538,30 @@ SQL 到期领取、租约与退避；媒体二进制不写入 SQL。
 - CheckConstraint：`revision >= 0`
 - PrimaryKeyConstraint：`id`
 - UniqueConstraint：`config_id`
+
+## 会话项目
+
+同一会话可保留并切回多个项目
+
+### thinkreel_session_projects
+
+会话内历史项目关联；切换保留项目、素材与费用
+
+| 字段 | MySQL 类型 | SQLite 类型 | 可空 | 适配器默认 | 说明 |
+| --- | --- | --- | --- | --- | --- |
+| id | BIGINT | INTEGER | 否 | 自增 | 数据库自增主键；仅用于内部行标识，不作为业务ID |
+| link_id | VARCHAR(200) | VARCHAR(200) | 否 | — | 会话项目关联唯一业务标识 |
+| revision | BIGINT | BIGINT | 否 | 0 | 非负修订号；CAS 更新使用旧修订校验 |
+| session_id | VARCHAR(200) | VARCHAR(200) | 否 | — | 来源或所属会话标识 |
+| project_id | VARCHAR(200) | VARCHAR(200) | 否 | — | 关联项目标识 |
+| created_at | VARCHAR(40) | VARCHAR(40) | 否 | — | 创建时间；UTC ISO-8601，固定微秒精度 |
+
+约束与索引：
+
+- CheckConstraint：`revision >= 0`
+- ForeignKeyConstraint：`session_id → thinkreel_sessions.session_id`
+- ForeignKeyConstraint：`project_id → thinkreel_projects.project_id`
+- PrimaryKeyConstraint：`id`
+- UniqueConstraint：`link_id`
+- UniqueConstraint：`session_id, project_id`
+- `ix_session_projects_session`（`thinkreel_session_projects.session_id, thinkreel_session_projects.created_at`）：按会话读取历史项目

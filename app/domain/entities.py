@@ -4,6 +4,7 @@
 from typing import Literal
 
 from pydantic import Field, model_validator
+from app.domain.speech import NarrationVoiceOptions
 from app.domain.values import Schema, uid
 
 
@@ -24,10 +25,13 @@ class Brief(Schema):
     resolution: str = Field(default="768P", min_length=1, max_length=40)
     image_size: str | None = Field(default=None, min_length=1, max_length=40)
     variants_per_asset: int = Field(default=2, ge=1, le=8)
-    budget_cny: float = Field(default=100, gt=0, le=100000, allow_inf_nan=False)
+    # Legacy persistence/API compatibility only; does not restrict production.
+    budget_cny: float = Field(default=100, gt=0, allow_inf_nan=False, deprecated=True)
     model_overrides: dict[str, str] = Field(default_factory=dict)
     voiceover: bool = True
     voice_id: str | None = Field(default=None, min_length=1, max_length=100)
+    narration_voice: NarrationVoiceOptions = Field(default_factory=NarrationVoiceOptions)
+    preserve_original_audio: bool = True
     native_audio: bool = False
     delivery: DeliveryOptions = Field(default_factory=DeliveryOptions)
 
@@ -181,9 +185,8 @@ class Project(Schema):
     selected_script: str | None = None
     assets: list[Asset] = Field(default_factory=list)
     episodes: list[Episode] = Field(default_factory=list)
-    # 保守预留费用，不自动退还无法确认是否计费的请求。
-    # Reserve costs conservatively; do not automatically refund requests whose billing status is
-    # unknown.
+    # 已核算费用 + 未确认请求的保守预留；结算以追加账本调整，不改写原记录。
+    # Settled costs plus conservative pending reservations; reconcile through append-only adjustments.
     reserved_cny: float = 0
     ledger: list[dict] = Field(default_factory=list)
     text_cache: dict = Field(default_factory=dict)

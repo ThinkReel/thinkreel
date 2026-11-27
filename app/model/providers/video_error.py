@@ -8,6 +8,13 @@ Limited video failure fields; do not store complete provider responses or asset 
 from app.utils.diagnostics import failure_reason, safe_reason
 
 
+def confirmed_video_rejection(fields):
+    """Only explicit rejection responses prove that no video task was created."""
+    status = fields.get("http_status")
+    return (status in {400, 401, 402, 403, 404, 422, 429}
+            or status == 200 and bool(fields.get("error_code")))
+
+
 def video_error(value):
     if not isinstance(value, dict):
         return {}

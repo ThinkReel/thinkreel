@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-ThinkReel-Commercial
+# Copyright (c) 2026 ThinkReel
+
+# 本地凭证；保留已说明用途的空模板。
+# Local credentials; keep the documented empty template.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+service-account*.json
+
+# 运行数据、依赖和生成产物。
+# Runtime data, dependencies and generated artifacts.
+/data/
+/frontend/data/
+/.idea/
+/.venv/
+/venv/
+/dist/
+/build/
+*.egg-info/
+__pycache__/
+*.py[cod]
+node_modules/
+/frontend/dist/
+.DS_Store
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.log
+*.sqlite
+*.sqlite3
+*.db
+
+# 本地验证与预览（参见 scripts/README.md）。
+# Local verification and previews (see scripts/README.md).
+/tests/
+/scripts/verify*
+/scripts/cloud_fakes.py
+/scripts/preview*
+/scripts/inspect_audio_models.py
+/scripts/inspect_video_failure.py
+/bin/verify.sh
+/demos/
+.coverage
+htmlcov/
+
+# 付费课程教材在本地维护，不进入公开仓库。
+# Paid course materials stay local, outside the public repository.
+/docs/course/

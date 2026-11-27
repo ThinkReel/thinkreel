@@ -12,6 +12,8 @@ export const stageLabels = { optimize: "质检优化", script: "剧本候选", d
 export const isActiveJob = job => ["queued", "running"].includes(job.status);
 const present = value => value && Object.keys(value).length > 0;
 const count = (items, predicate) => items.filter(predicate).length;
+const exportedForJob = (episode, job) => !!episode.output?.file && !episode.output.reexport_required
+  && !episode.preflight?.export_issue && (!job.payload?.reexport || episode.output.export_job_id === job.id);
 
 export function jobStage(job, next) {
   if (job.stage !== "auto") return job.stage;
@@ -51,8 +53,10 @@ export function stageProgress(project, job, next) {
       unit = t("份分集剧本");
     }
   } else if (stage === "references") {
-    total = assets.length;
-    done = count(assets, a => a.reference?.status === "ready");
+    const scopedAssets = job.payload?.asset_ids?.length
+      ? assets.filter(a => job.payload.asset_ids.includes(a.id)) : assets;
+    total = scopedAssets.length;
+    done = count(scopedAssets, a => a.reference?.status === "ready");
     unit = t("张参考图");
   } else if (stage === "variants") {
     total = assets.length * project.brief.variants_per_asset;
@@ -78,11 +82,13 @@ export function stageProgress(project, job, next) {
     unit = t("段配音");
   } else if (stage === "edit") {
     total = episodes.length;
-    done = count(episodes, e => present(e.output));
+    done = count(episodes, e => exportedForJob(e, job));
     unit = t("集成片");
   }
   if (stage === "references" || stage === "variants") {
-    const records = stage === "references" ? assets.map(a => a.reference || {})
+    const records = stage === "references" ? assets
+      .filter(a => !job.payload?.asset_ids?.length || job.payload.asset_ids.includes(a.id))
+      .map(a => a.reference || {})
       : assets.flatMap(a => a.variants || []);
     const generating = count(records, r => r.status === "submitting");
     const downloading = count(records, r => r.status === "generated");
@@ -112,7 +118,28 @@ export function stageProgress(project, job, next) {
   return { stage, done, total, unit, detail, percent };
 }
 
-export function latestStep(job) {
+export function completedJobResult(job, project) {
+  const stage = jobStage(job);
+  const fallback = { label: t(stage === "storyboard" ? "分镜已生成" : "本轮已完成"),
+    detail: t("本轮任务已结束，请查看制作结果") };
+  if (stage !== "edit" || !project) return fallback;
+  const numbers = job.episode_numbers || [];
+  const episodes = (project.episodes || []).filter(e => !numbers.length || numbers.includes(e.script.number));
+  if (!episodes.length) return fallback;
+  const exported = episodes.filter(e => exportedForJob(e, job));
+  if (exported.length < episodes.length) return { label: t("合成待处理"),
+    detail: t("已导出 {0} / {1} 集，未完成的分集请查看处理提示", [exported.length, episodes.length]) };
+  if (exported.some(e => e.output.quality_status === "review")) return { label: t("预览已生成 · 待优化"),
+    detail: t("成片预览已导出，声音或字幕仍待优化") };
+  return { label: t("合成已完成"),
+    detail: t("第 {0} 集成片已导出，可播放或下载", [exported.map(e => e.script.number).join("、")]) };
+}
+
+export function latestStep(job, project) {
+  // Terminal tasks must not present an old in-progress checkpoint as current activity.
+  if (job.status === "succeeded") return completedJobResult(job, project).detail;
+  if (job.status === "cancelled") return t("任务已取消，已完成内容保留");
+  if (job.status === "failed") return t("任务已停止，请查看错误详情");
   const event = job.events?.at(-1);
   const message = event?.message || (job.status === "queued" ? t("等待后台开始制作") : t("正在准备制作"));
   const start = message.match(/^开始 (\w+)$/);

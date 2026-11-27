@@ -117,13 +117,15 @@ class VideoRecoveryOperations:
             notice = self.video_failure(project, shot)
         return {"project": project, "notice": notice}
 
-    def retry_video(self, id, number, shot_id, allow_paid_retry, key):
+    def retry_video(self, id, number, shot_id, allow_paid_retry, key, *, allow_unconfirmed_retry=False):
         if not allow_paid_retry:
             raise ValueError("请明确确认仅此镜头重新生成可能再次计费")
         if not key or len(key) > 150:
             raise ValueError("请提供 1–150 字符的 Idempotency-Key")
         payload = {"stage": Stage.VIDEO.value, "episode_numbers": [number],
                    "shot_ids": [shot_id], "allow_paid_retry": True}
+        if allow_unconfirmed_retry:
+            payload["allow_unconfirmed_retry"] = True
         for existing in self.jobs(id):
             if existing["key"] == key:
                 comparison = {k: v for k, v in existing["payload"].items()
@@ -133,11 +135,16 @@ class VideoRecoveryOperations:
                 return existing
         project = self.project(id)
         _, shot = self.recovery_shot(project, number, shot_id)
-        if not shot.clip and not shot.remote.get("task_id"):
+        rejected = shot.remote.get("status") == "failed" and shot.remote.get("submission_state") == "rejected"
+        unknown = shot.remote.get("status") == "submitting"
+        if (not shot.clip and not shot.remote.get("task_id")
+                and not rejected and not (unknown and allow_unconfirmed_retry)):
             raise Conflict("无法查询原任务，本次未重新生成；请先关联已有任务编号")
         self.validate_stage(project, Stage.VIDEO, [number])
-        return self.queue_video_operation(project, number, shot, "retry", key,
-                                          allow_paid_retry=True, previous_remote=dict(shot.remote))
+        options = {"allow_paid_retry": True, "previous_remote": dict(shot.remote)}
+        if allow_unconfirmed_retry:
+            options["allow_unconfirmed_retry"] = True
+        return self.queue_video_operation(project, number, shot, "retry", key, **options)
 
     def video_retry_notice(self, job, outcome, message, *, project=None, previous=None):
         latest = self.storage.get("jobs", job["id"])
@@ -157,45 +164,68 @@ class VideoRecoveryOperations:
     async def execute_video_retry(self, project, shot, job):
         latest = await run_io(self.storage.get, "jobs", job["id"])
         started = latest["payload"].get("retry_started", False)
+        resuming = started
         if not started:
             if shot.clip:
                 await run_io(self.video_retry_notice, job, "completed", "原任务已完成，片段已保存，本次未重新生成。")
                 return
             original = job["payload"]["previous_remote"].get("task_id")
-            if not original or shot.remote.get("task_id") != original:
-                await run_io(self.video_retry_notice, job, "changed", "镜头任务已更新，本次未重新生成，请查看最新进度。")
-                return
-            await run_io(self.checkpoint, job, "正在查询原任务，确认失败后才重新生成")
-            checked_at = shot.remote.get("checked_at")
-            try:
-                await self.video(project, shot, check_only=True)
-            except Pending:
-                await run_io(self.video_retry_notice, job, "running", "原任务仍在运行，已继续等待，本次未重新生成。")
-                return
-            except DiagnosticError:
-                # 必须是本次查询确认的终止结果，不能使用缓存的 failed 状态。
-                # Require a terminal result confirmed by this query, not a cached failed state.
-                if shot.remote.get("status") != "failed" or shot.remote.get("checked_at") == checked_at:
-                    await run_io(self.video_retry_notice, job, "unconfirmed", "未能确认原任务状态，本次未重新生成，请稍后再试。")
+            if not original:
+                previous = job["payload"]["previous_remote"]
+                rejected = previous.get("status") == "failed" and previous.get("submission_state") == "rejected"
+                authorized_unknown = (previous.get("status") == "submitting"
+                                      and job["payload"].get("allow_unconfirmed_retry") is True)
+                if shot.remote != previous or not (rejected or authorized_unknown):
+                    await run_io(self.video_retry_notice, job, "changed",
+                                 "镜头任务已更新，本次未重新生成，请查看最新进度。")
                     return
-            except Exception:
-                await run_io(self.video_retry_notice, job, "unconfirmed", "查询原任务未成功，本次未重新生成，请稍后再试。")
-                return
+                episode = next(e for e in project.episodes if any(s.id == shot.id for s in e.shots))
+                await self.prepare_video_retry(project, episode, shot, job)
+                shot.remote = {}
+                await run_io(self.video_retry_notice, job, "regenerating",
+                             "正在重新提交此镜头；已完成片段保留。",
+                             project=project, previous=previous)
+                started = True
             else:
-                await run_io(self.video_retry_notice, job, "completed", "原任务已完成，片段已保存，本次未重新生成。")
-                return
-            episode = next(e for e in project.episodes if any(s.id == shot.id for s in e.shots))
-            await self.prepare_video_retry(project, episode, shot, job)
-            previous = dict(shot.remote)
-            shot.remote = {}
-            # 重置与已开始重试标记同时提交，重启或排队恢复不会再次清除新任务。
-            # Commit reset and retry-start markers together so restart or queue recovery does not clear new
-            # tasks again.
-            await run_io(self.video_retry_notice, job, "regenerating", "原任务已确认失败，正在重新生成此镜头。",
-                         project=project, previous=previous)
-        if not shot.remote and started:
+                await self.execute_existing_video_retry(project, shot, job, original)
+                latest = await run_io(self.storage.get, "jobs", job["id"])
+                if not latest["payload"].get("retry_started"):
+                    return
+                started = True
+        if not shot.remote and resuming:
             episode = next(e for e in project.episodes if any(s.id == shot.id for s in e.shots))
             await self.prepare_video_retry(project, episode, shot, job)
         await self.video(project, shot)
         if shot.clip:
-            await run_io(self.video_retry_notice, job, "regenerated", "原任务已确认失败，此镜头已重新生成并保存。")
+            await run_io(self.video_retry_notice, job, "regenerated", "此镜头已重新生成并保存，已完成片段保留。")
+
+    async def execute_existing_video_retry(self, project, shot, job, original):
+        """Existing tasks are always queried before any regeneration."""
+        if shot.remote.get("task_id") != original:
+            await run_io(self.video_retry_notice, job, "changed", "镜头任务已更新，本次未重新生成，请查看最新进度。")
+            return
+        await run_io(self.checkpoint, job, "正在查询原任务，确认失败后才重新生成")
+        checked_at = shot.remote.get("checked_at")
+        try:
+            await self.video(project, shot, check_only=True)
+        except Pending:
+            await run_io(self.video_retry_notice, job, "running", "原任务仍在运行，已继续等待，本次未重新生成。")
+            return
+        except DiagnosticError:
+            # Require a terminal result confirmed by this query, not cached failure.
+            if shot.remote.get("status") != "failed" or shot.remote.get("checked_at") == checked_at:
+                await run_io(self.video_retry_notice, job, "unconfirmed", "未能确认原任务状态，本次未重新生成，请稍后再试。")
+                return
+        except Exception:
+            await run_io(self.video_retry_notice, job, "unconfirmed", "查询原任务未成功，本次未重新生成，请稍后再试。")
+            return
+        else:
+            await run_io(self.video_retry_notice, job, "completed", "原任务已完成，片段已保存，本次未重新生成。")
+            return
+        episode = next(e for e in project.episodes if any(s.id == shot.id for s in e.shots))
+        await self.prepare_video_retry(project, episode, shot, job)
+        previous = dict(shot.remote)
+        shot.remote = {}
+        # Persist reset with the started marker so recovery cannot clear a new task.
+        await run_io(self.video_retry_notice, job, "regenerating", "原任务已确认失败，正在重新生成此镜头。",
+                     project=project, previous=previous)

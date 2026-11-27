@@ -12,16 +12,18 @@ import json
 import os
 import logging
 from app.prompt import production as prompts
+from app.prompt.loader import load
 from app.model.providers.factory import create_provider as Provider
 from app.domain.errors import Pending, TextSubmissionUnconfirmed
 from app.utils.time import now
 from app.model.call_logging import diagnostic_context, log_call
 from app.utils.diagnostics import DiagnosticError, failure_reason, safe_reason
 from app.model.providers.text_output import TextOutputError, validate_text_output
-from app.model.providers.video_error import video_error, video_error_text
+from app.model.providers.video_error import video_error, video_error_text, confirmed_video_rejection
 from app.model.providers.image_error import image_error_kind
 from app.model.text_tasks import current_text_task, text_task_spec
 from app.utils.public_errors import log_failure, public_error
+from app.server.service.budget_service import price_snapshot, settle
 
 
 logger = logging.getLogger(__name__)
@@ -60,11 +62,11 @@ class GenerationOperations:
     def reserve(self, project, model_id, spec, units, purpose):
         price = spec.price_for_resolution(project.brief.resolution, project.brief.native_audio) if spec.kind == "video" else spec.unit_price
         amount = 0 if self.settings.mode == "mock" else round(units * price, 6)
-        if project.reserved_cny + amount > project.brief.budget_cny:
-            raise ValueError("预算不足：请提高项目预算或选择更便宜的模型")
         project.reserved_cny = round(project.reserved_cny + amount, 6)
         project.ledger.append({"at": now(), "model": model_id, "purpose": purpose,
                                "units": units, "reserved_cny": amount, "mock": self.settings.mode == "mock"})
+        return {"entry_index": len(project.ledger) - 1,
+                **price_snapshot(spec, project.brief.resolution, project.brief.native_audio)}
 
     async def text(self, project, prompt, schema, mock_value):
         input_key = hashlib.sha256((prompt + schema.__name__).encode()).hexdigest()
@@ -109,9 +111,14 @@ class GenerationOperations:
             return result
         if spec is None:
             model_id, spec = self.settings.choose("text", project.brief)
-        self.reserve(project, model_id, spec, (len(prompt) + len(json.dumps(schema.model_json_schema())) +
-                                              spec.max_tokens) / 1_000_000, "text:" + schema.__name__)
+        # UTF-8 bytes provide a conservative input-token allowance, including the actual
+        # system instruction, schema and message overhead; output already uses token units.
+        input_bytes = len((load("production/structured_output.md") + prompt +
+                           json.dumps(schema.model_json_schema(), ensure_ascii=False)).encode("utf-8")) + 256
+        billing = self.reserve(project, model_id, spec, (input_bytes + spec.max_tokens) / 1_000_000,
+                               "text:" + schema.__name__)
         metadata = {"input_key": input_key, "profile": profile} if profile is not None else {}
+        metadata["billing"] = billing
         project.text_cache[key] = {"status": "submitting", "model": model_id, **metadata}
         await run_io(self.save, project)
         log_call("任务模式", spec, mode=self.settings.mode, project_id=project.id, model_id=model_id,
@@ -131,6 +138,7 @@ class GenerationOperations:
                 # 已收到的响应与无法确认的 POST 分开；改进校验后可本地重解析，无需再次付费。
                 # Separate received responses from uncertain POSTs; improved validation can reparse locally
                 # without paying again.
+                settle(project, billing, error.usage)
                 project.text_cache[key] = {
                     "status": "invalid", "model": model_id, "usage": error.usage, **metadata,
                     "result": {"output": error.output, "finish_reason": error.finish_reason}}
@@ -138,6 +146,7 @@ class GenerationOperations:
                 raise TextOutputError(
                     str(error) + "；模型返回已保存，修复格式后可复用，不自动重复请求",
                     error.output, error.usage, error.finish_reason) from error
+        settle(project, billing, usage)
         project.text_cache[key] = {"status": "ready", "model": model_id,
                                    "result": result.model_dump(), "usage": usage, **metadata}
         await run_io(self.save, project)
@@ -273,10 +282,24 @@ class GenerationOperations:
             # 检查和重签均在费用预留、submitting 存档之前完成。
             # Complete checks and resigning before reserving fees or archiving submitting state.
             body = await self.build_shot_video(project, shot, continuity_frame=True, submission=True)
-            self.reserve(project, model_id, spec, shot.duration, "video:" + shot.id)
-            shot.remote = {"status": "submitting", "model_id": model_id}
+            billing = self.reserve(project, model_id, spec, shot.duration, "video:" + shot.id)
+            shot.remote = {"status": "submitting", "model_id": model_id, "billing": billing}
             await run_io(self.save, project)
-            task_id = await Provider(spec).video(body)
+            try:
+                task_id = await Provider(spec).video(body)
+            except Exception as error:
+                fields = getattr(error, "diagnostic_fields", {})
+                rejected = confirmed_video_rejection(fields)
+                shot.remote.update(
+                    status="failed" if rejected else "submitting",
+                    submission_state="rejected" if rejected else "unknown",
+                    error={"message": public_error(error)})
+                if rejected:
+                    shot.remote["checked_at"] = now()
+                    if billing["rates"].get("free_failed_video"):
+                        settle(project, billing, actual=0)
+                await run_io(self.save, project)
+                raise
             shot.remote.update(status="submitted", task_id=task_id)
             await run_io(self.save, project)
         if shot.remote["status"] == "submitting":
@@ -293,6 +316,9 @@ class GenerationOperations:
             if status in {"failed", "cancelled", "expired"}:
                 shot.remote["status"] = "failed"
                 shot.remote["error"] = video_error(result.get("error"))
+                billing = shot.remote.get("billing")
+                if billing and billing["rates"].get("free_failed_video"):
+                    settle(project, billing, actual=0)
                 await run_io(self.save, project)
                 log_call("镜头失败", spec, level=logging.ERROR, model_id=model_id,
                          task_id=shot.remote.get("task_id"), status=status,
@@ -308,6 +334,10 @@ class GenerationOperations:
                     shot.remote.pop("error", None)
                     await run_io(self.save, project)
                 raise Pending("视频生成中，稍后继续查询同一 task_id")
+            shot.remote["usage"] = result.get("usage") or {}
+            settle(project, shot.remote.get("billing"), shot.remote["usage"])
+            shot.remote.update(status="succeeded")
+            await run_io(self.save, project)
             url = result.get("content", {}).get("video_url")
             if not url:
                 raise ValueError("视频任务成功但未返回视频 URL")
@@ -354,19 +384,23 @@ class GenerationOperations:
             return
         if shot.voice.get("status") == "submitting":
             raise ValueError("语音提交结果待核实；请显式允许付费重试")
-        model_id, spec = self.settings.choose("speech", project.brief)
+        model_id, spec = self.narration_spec(project.brief)
         if len(shot.narration) > spec.max_speech_chars:
             raise ValueError(f"本镜配音超过 {model_id} 的 {spec.max_speech_chars} 字符上限，请局部缩短台词")
-        self.reserve(project, model_id, spec, len(shot.narration) / 1000, "voice:" + shot.id)
+        billing = self.reserve(project, model_id, spec, len(shot.narration) / 1000, "voice:" + shot.id)
         shot.voice = {"status": "submitting", "model": model_id,
-                      "input_fingerprint": self.voice_fingerprint(project, shot)}
+                      "input_fingerprint": self.voice_fingerprint(project, shot), "billing": billing}
         await run_io(self.save, project)
         if self.settings.mode == "mock":
+            settle(project, billing, actual=0)
             voice = await self.media.mock_voice(shot.narration)
             log_call("模拟返回", spec, mode="mock", project_id=project.id,
                      model_id=model_id, shot_id=shot.id)
         else:
             data, info = await Provider(spec).speech(shot.narration, project.brief.voice_id)
+            shot.voice["usage"] = info
+            settle(project, billing, info)
+            await run_io(self.save, project)
             if info.get("remote_audio_url"):
                 shot.voice.update(remote_audio_url=info["remote_audio_url"], usage=info, status="generated")
                 await run_io(self.save, project)

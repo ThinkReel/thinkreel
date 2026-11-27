@@ -113,7 +113,7 @@ class ModelCatalog:
             # 环境变量绑定名不同不影响调用；地址、凭证来源、能力、参数和价格均须相同。
             # Different environment binding names do not affect calls; addresses, credential sources,
             # capabilities, parameters and prices must match.
-            identity = spec.model_dump_json(exclude={"model_env"})
+            identity = spec.model_dump_json(exclude={"model_env", "display_version"})
             groups.setdefault(identity, []).append((key, spec))
         visible = []
         aliases = {}
@@ -133,6 +133,7 @@ class ModelCatalog:
                  "sizes_by_ratio": v.sizes_by_ratio, "size_profiles": v.size_profiles,
                  "image_size": v.image_size, "max_reference_images": v.max_reference_images,
                  "voice_id": v.voice_id, "voice_ids": v.voice_ids or [v.voice_id],
+                 "voice_names": v.voice_names,
                  "max_speech_chars": v.max_speech_chars,
                  "voice_setting": v.voice_setting.model_dump(), "audio_setting": v.audio_setting.model_dump()}
                 for k, v in visible]

@@ -8,17 +8,23 @@ Production operation commands independent of transport protocols.
 from typing import Literal
 from pydantic import Field, model_validator
 from app.domain.values import Schema, Stage
+from app.domain.speech import NarrationVoiceOptions
 
 
 class Submit(Schema):
     stage: Stage
     episode_numbers: list[int] = Field(default_factory=list, max_length=100)
+    asset_ids: list[str] | None = Field(default=None, min_length=1, max_length=100)
     storyboard_operation: Literal["repair"] | None = None
     confirm_after_repair: bool = False
     reexport: Literal[True] | None = None
 
     @model_validator(mode="after")
     def storyboard_only(self):
+        if self.asset_ids is not None and self.stage != Stage.REFERENCES:
+            raise ValueError("限定素材仅适用于参考素材生成")
+        if self.asset_ids and len(set(self.asset_ids)) != len(self.asset_ids):
+            raise ValueError("素材 ID 不能重复")
         if self.reexport and self.stage != Stage.EDIT:
             raise ValueError("重新合成仅适用于剪辑导出阶段")
         if self.storyboard_operation and self.stage != Stage.STORYBOARD:
@@ -93,6 +99,7 @@ class DialogueReview(Schema):
 
 class Retry(Schema):
     allow_paid_retry: bool = False
+    allow_unconfirmed_retry: bool = False
 
 
 class ImportReference(Schema):
@@ -106,3 +113,30 @@ class BudgetUpdate(Schema):
 
 class NarrationUpdate(Schema):
     narration: str = Field(max_length=200)
+
+class NarrationVoiceUpdate(NarrationVoiceOptions):
+    preserve_original_audio: bool | None = None
+    voice_id: str | None = Field(default=None, min_length=1, max_length=100)
+    model_code: str | None = Field(default=None, min_length=1, max_length=100)
+    regenerate: bool = False
+
+    @model_validator(mode="after")
+    def has_change(self):
+        if not self.regenerate and not (self.model_fields_set - {"regenerate"}):
+            raise ValueError("请提供声线、语速、音调、音量或重新配音要求")
+        return self
+
+
+class ShotNarrationUpdate(NarrationUpdate):
+    shot_id: str = Field(min_length=1)
+
+
+class EpisodeNarrationUpdate(Schema):
+    shots: list[ShotNarrationUpdate] = Field(min_length=1, max_length=360)
+    subtitles: Literal["zh", "en", "bilingual", "none"] | None = None
+
+    @model_validator(mode="after")
+    def unique_shots(self):
+        if len({shot.shot_id for shot in self.shots}) != len(self.shots):
+            raise ValueError("镜头 ID 不能重复")
+        return self

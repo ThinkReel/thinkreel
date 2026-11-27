@@ -316,6 +316,15 @@ class Media:
                                  end=min(shot.narration_start + end, shot.duration))
             elif native:
                 audio = clip
+            elif source == "voiceover" and not shot.narration.strip():
+                # Empty narration must not erase an existing soundtrack. Keep it without
+                # treating ambience as dialogue or inventing an ASR subtitle timeline.
+                if brief.preserve_original_audio and re.search(r"Stream .*Audio:", await self.probe(clip)):
+                    audio = clip
+                    source = "original"
+            if source == "voiceover" and audio and audio != clip and brief.preserve_original_audio:
+                if re.search(r"Stream .*Audio:", await self.probe(clip)):
+                    source = "original_with_voiceover"
             if brief.delivery.subtitles != "none":
                 if local_cue:
                     cues.append(Cue(start=offset + local_cue["start"], end=offset + local_cue["end"],
@@ -393,6 +402,21 @@ class Media:
                              "[native][voice]amix=inputs=2:normalize=0:duration=longest[mixed]")
                     args += ["-filter_complex", graph, "-map", "[mixed]"]
                     af = []
+                elif source == "original_with_voiceover":
+                    # Keep the raw clip's music/ambience throughout the shot. Only lower it
+                    # during narration, then restore full level; never mix a previous final export.
+                    start = shot.narration_start
+                    end = min(shot.duration, start + await self.duration(audio))
+                    original_filters = (
+                        "aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS,"
+                        f"apad=whole_len={shot.duration * 48000},atrim=end_sample={shot.duration * 48000},"
+                        f"volume=0.35:enable='between(t,{start},{end})'")
+                    args = ["-i", clip, "-i", audio, "-map", "0:v:0",
+                            "-filter_complex",
+                            f"[0:a:0]{original_filters}[original];[1:a:0]{audio_filters}[voice];"
+                            "[original][voice]amix=inputs=2:normalize=0:duration=longest[mixed]",
+                            "-map", "[mixed]"]
+                    af = []
                 else:
                     af = ["-af", audio_filters]
                 await self.run(*args, "-vf", filters, *af, "-t", shot.duration,
@@ -400,9 +424,14 @@ class Media:
                                "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2", out)
             listing.write_text("\n".join(f"file '{p.name}'\nduration {s.duration}"
                                          for p, (s, _, _, _) in zip(normalized, prepared, strict=True)))
+            final_audio_filters = "aresample=async=1:first_pts=0"
+            # Loudness normalization has no meaningful target for generated silence;
+            # some FFmpeg versions produce non-finite samples for short silent films.
+            if any(audio for _, _, audio, _ in prepared):
+                final_audio_filters += ",loudnorm=I=-16:TP=-1.5:LRA=11"
             await self.run("-f", "concat", "-safe", "1", "-i", listing,
                            "-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy",
-                           "-af", "aresample=async=1:first_pts=0,loudnorm=I=-16:TP=-1.5:LRA=11",
+                           "-af", final_audio_filters,
                            "-c:a", "aac", "-ar", "48000", "-ac", "2", "-t", offset,
                            "-movflags", "+faststart", output)
         except BaseException:

@@ -63,7 +63,12 @@ export default function useStudio(token, onError, onUnauthorized) {
     if (!actionFeedback?.jobId) return;
     const job = snapshot?.jobs?.find(item => item.id === actionFeedback.jobId);
     if (!job || ["queued", "running"].includes(job.status)) return;
-    setActionFeedback({ saving: false, failed: job.status !== "succeeded", text: job.status === "succeeded"
+    const assetRevision = actionFeedback.action === "asset";
+    setActionFeedback({ saving: false, failed: job.status !== "succeeded", text: assetRevision
+      ? job.status === "succeeded" ? t("新版参考图片已生成，请预览并确认")
+        : job.status === "cancelled" ? t("参考图片生成已取消，请查看素材卡片")
+          : t("新版参考图片生成失败，请查看素材卡片中的提示")
+      : job.status === "succeeded"
       ? t("第 {0} 集分镜已自动修复并确认，可继续制作", [actionFeedback.target])
       : job.status === "cancelled" ? t("自动修复已取消，原分镜已保留")
         : t("自动修复未通过，原分镜已保留，请查看任务提示") });
@@ -347,10 +352,11 @@ export default function useStudio(token, onError, onUnauthorized) {
       });
       uncertainActions.current.delete(signature);
       apply(result);
-      const repairJobId = Action === "storyboard" && Approved ? result.action_notice?.job_id : null;
+      const repairJobId = (Action === "storyboard" && Approved) || (Action === "asset" && !Approved)
+        ? result.action_notice?.job_id : null;
       setActionFeedback({ text: result.action_notice?.text
         || actionText(Action, TargetId, Approved, snapshot?.project),
-        saving: !!repairJobId, jobId: repairJobId, target: TargetId });
+        saving: !!repairJobId, jobId: repairJobId, target: TargetId, action: Action });
       await listSessions().catch(() => {});
       return { ok: true };
     } catch (error) {
@@ -393,6 +399,29 @@ export default function useStudio(token, onError, onUnauthorized) {
       setBusy(false);
     }
   }, [api, apply]);
+  const switchProject = useCallback(async projectId => {
+    if (busyRef.current || !currentRef.current || projectId === snapshot?.project?.id) return;
+    const id = currentRef.current, version = ++epoch.current;
+    busyRef.current = true;
+    setBusy(true);
+    setProgress(t("正在切换项目…"));
+    setActionFeedback(null);
+    onError("");
+    try {
+      const data = await api.json(`/api/sessions/${id}/projects/switch`, { ProjectId: projectId });
+      if (version !== epoch.current || currentRef.current !== id) return;
+      applySnapshot(data);
+      await listSessions();
+    } catch (error) {
+      if (version === epoch.current) onError(error.message);
+    } finally {
+      if (version === epoch.current) {
+        busyRef.current = false;
+        setBusy(false);
+        setProgress("");
+      }
+    }
+  }, [api, applySnapshot, listSessions, onError, snapshot?.project?.id]);
   return { api, ...catalog, skills, sessions, snapshot, messages, current, busy, progress, open, newChat, send,
-    action, updateNarration, recoverShot, pendingAction, actionFeedback, deleteSession, updateSession };
+    action, updateNarration, recoverShot, switchProject, pendingAction, actionFeedback, deleteSession, updateSession };
 }

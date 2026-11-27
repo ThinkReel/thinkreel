@@ -21,6 +21,7 @@ BUSINESS_IDS = {
     "production_notes": "note_id", "index_outbox": "outbox_id",
     "chat_turns": "turn_id", "chat_events": "event_id", "chat_usage": "usage_id",
     "model_configs": "config_id",
+    "session_projects": "link_id",
 }
 
 
@@ -299,6 +300,7 @@ TABLE_COMMENTS = {
 }
 
 FIELD_COMMENTS = {
+    "link_id": "会话项目关联唯一业务标识",
     "id": "数据库自增主键；仅用于内部行标识，不作为业务ID",
     "message_id": "消息唯一业务标识",
     "memory_id": "记忆唯一业务标识",
@@ -462,6 +464,18 @@ INDEX_COMMENTS = {
     "ix_turns_status": "按状态查询未完成回合",
     "ix_usage_session": "按会话读取用量和预算记录",
 }
+
+session_projects = entity("session_projects", text("session_id"), text("project_id"),
+                          timestamp("created_at"), constraints=(
+    ForeignKeyConstraint(["session_id"], ["thinkreel_sessions.session_id"], ondelete="CASCADE"),
+    ForeignKeyConstraint(["project_id"], ["thinkreel_projects.project_id"], ondelete="CASCADE"),
+    UniqueConstraint("session_id", "project_id", name="uq_session_projects_pair"),
+))
+Index("ix_session_projects_session", session_projects.c.session_id, session_projects.c.created_at)
+TABLE_COMMENTS["thinkreel_session_projects"] = "会话内历史项目关联；切换保留项目、素材与费用"
+INDEX_COMMENTS["ix_session_projects_session"] = "按会话读取历史项目"
+TABLE_GROUPS = [*TABLE_GROUPS, ("会话项目", "同一会话可保留并切回多个项目", ("thinkreel_session_projects",))]
+ENTITIES["session_projects"] = session_projects
 
 for table in metadata.tables.values():
     table.comment = TABLE_COMMENTS[table.name]

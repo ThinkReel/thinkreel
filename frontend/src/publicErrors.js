@@ -19,6 +19,10 @@ const safeMessages = new Set([
   "生成结果待确认，请先核实已有结果，再决定是否重新生成，避免重复付费。",
   "项目预算不足，请提高预算或调整制作方案。",
   "模型账户余额不足，请补足余额后继续；已完成的内容会保留。",
+  "模型服务认证失败，请检查 API Key 和访问权限后重试；已完成的内容会保留。",
+  "模型服务请求过于频繁，请稍后重试；已完成的内容会保留。",
+  "模型服务连接中断，提交结果可能未确认。请先查看已有任务，再决定是否重新提交。",
+  "原任务编号缺失，请关联已有任务，或确认提交结果未知时重新提交的风险后重试。",
   "当前操作正在处理中，请等待完成或刷新状态后再操作。",
   "当前版本已进入制作，请创建新项目版本后修改。",
   "请先准备并确认参考素材，再继续制作。",
@@ -45,5 +49,16 @@ export function userError(text) {
   const measured = typeof text === "string" && duration.test(text)
     ? text.match(/[\d.]+/g) : null;
   if (measured) return t("配音实测 {0} 秒，超过镜头可用的 {1} 秒。请缩短旁白或调整镜头时长。", measured);
+  // Classify legacy failures into fixed messages without exposing provider text.
+  if (typeof text === "string" && !safeMessages.has(text)) {
+    if (/余额不足|insufficient[ _-]?(?:balance|credit|quota)|not enough (?:balance|credit)|Arrearage/i.test(text))
+      return t("模型账户余额不足，请补足余额后继续；已完成的内容会保留。");
+    if (/预算不足|预算不能低于/.test(text))
+      return t("项目预算不足，请提高预算或调整制作方案。");
+    if (/HTTP\s*40[13]|invalid[_ -]?(?:api[_ -]?)?key|authentication|unauthorized/i.test(text))
+      return t("模型服务认证失败，请检查 API Key 和访问权限后重试；已完成的内容会保留。");
+    if (/HTTP\s*429|rate[_ -]?limit|too many requests/i.test(text))
+      return t("模型服务请求过于频繁，请稍后重试；已完成的内容会保留。");
+  }
   return t(safeMessages.has(text) ? text : "操作未完成，请稍后重试；已完成的内容会保留。");
 }

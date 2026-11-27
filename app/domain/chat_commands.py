@@ -70,3 +70,18 @@ class ChatAction(Schema):
     reference_url: str | None = Field(default=None, max_length=4000)
     episode_numbers: list[int] = Field(default_factory=list)
     request_id: str = Field(default_factory=uid, pattern=r"^[a-zA-Z0-9_-]{1,100}$")
+    asset_ids: list[str] = Field(default_factory=list, max_length=100,
+                                 description="批量确认的参考素材 ID；仅用于 assets_confirm")
+
+    @model_validator(mode="after")
+    def validate_batch_confirmation(self):
+        if self.action == "assets_confirm":
+            if not self.asset_ids or any(not asset_id.strip() for asset_id in self.asset_ids):
+                raise ValueError("请至少选择一项参考素材")
+            if len(set(self.asset_ids)) != len(self.asset_ids):
+                raise ValueError("素材 ID 不能重复")
+            if not self.approved or self.feedback or self.target_id:
+                raise ValueError("批量确认仅支持确认指定参考素材")
+        elif self.asset_ids:
+            raise ValueError("素材 ID 列表仅适用于批量确认")
+        return self

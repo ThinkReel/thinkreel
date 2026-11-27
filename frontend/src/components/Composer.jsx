@@ -6,13 +6,11 @@
 import { t, getLanguage } from "../i18n.js";
 
 import React, { useEffect, useRef, useState } from "react";
-import { initialChoices, modelAvailable, selectModel } from "../api/modelSelection";
+import { initialChoices, modelAvailable, modelLabel, selectModel } from "../api/modelSelection";
 
 const skillNames = { "video-production": "视频制作", storyboard: "分镜设计", "audio-subtitles": "音频与字幕",
   "seedance-generation": "Seedance 视频生成", "content-strategy": "内容策划", "web-research": "联网搜索",
   "prompt-optimization": "提示词优化", "quality-review": "成片质检", "publishing-analytics": "发布与复盘" };
-const modelLabel = model => model.model?.startsWith("ep-")
-  ? model.id : model.version || model.model || model.id;
 const modelDetails = model => model
   ? `${modelLabel(model)}${model.default ? t("\n推荐模型") : ""}`
     + (!model.configured ? t("\n未配置 API 密钥") : !model.priced ? t("\n未配置价格") : "")
@@ -205,7 +203,9 @@ export default function Composer({ api, models, skills, mode, session, projectLa
       {audio === "voiceover" && <select aria-label={t("音色")} disabled={busy} value={voice}
         onChange={e => setVoice(e.target.value)}>
         <option value="">{t("音色 · 默认")}</option>
-        {voices.map(value => <option key={value}>{value}</option>)}
+        {voices.map(value => <option key={value} value={value} title={value}>
+          {t(speech?.voice_names?.[value] || value)}
+        </option>)}
       </select>}
       <select aria-label={t("镜头时长")} disabled={busy} value={seconds} onChange={e => setSeconds(Number(e.target.value))}>
         {durations.map(value => <option key={value} value={value}>{value}{t("秒/镜头")}</option>)}

@@ -41,8 +41,8 @@ export function failureSummary(job, project) {
       [asset.reference, ...(asset.variants || [])].some(record => record?.error?.kind === "content_rejected"));
     return t("{0}参考图片未通过内容检查，请在素材卡片中修改描述或导入图片后继续。", [failed.length ? failed.map(asset => asset.name).join("、") + "：" : ""]);
   }
-  if (/insufficient balance|账户余额不足/i.test(text))
-    return t("原视频任务已失败，已完成片段保留；可处理历史镜头。");
+  if (/余额不足|insufficient[ _-]?(?:balance|credit|quota)|Arrearage/i.test(text))
+    return userError(text);
   if (/validation errors?|extra_forbidden|Extra inputs are not permitted/i.test(text))
     return t("模型返回格式未通过校验，制作已停止；请查看错误详情");
   const failed = jobStage(job || {}) === "video"

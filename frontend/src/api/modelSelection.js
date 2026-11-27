@@ -5,6 +5,9 @@
 
 export const modelKinds = ["text", "image", "video", "speech"];
 export const modelAvailable = (model, mode) => mode === "mock" || (model.configured && model.priced);
+export const modelLabel = model => model.model?.startsWith("ep-")
+  ? (model.version && !model.version.startsWith("ep-") ? model.version : model.id)
+  : model.version || model.model || model.id;
 
 export function selectModel(models, mode, kind, selection, options = {}) {
   let candidates = models.filter(model => model.kind === kind && modelAvailable(model, mode));

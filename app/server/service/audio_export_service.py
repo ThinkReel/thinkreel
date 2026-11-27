@@ -26,7 +26,7 @@ class AudioExportOperations:
             if isinstance(value, list):
                 return [normalize(item) for item in value]
             return value
-        content = {"brief": project.brief.model_dump(), "shots": [
+        content = {"audio_mix_version": 2, "brief": project.brief.model_dump(), "shots": [
             shot.model_dump(include={"id", "duration", "narration", "narration_start", "audio_source",
                                      "speech_plan", "clip", "voice", "dialogue_check"})
             for shot in episode.shots]}
@@ -34,6 +34,14 @@ class AudioExportOperations:
 
     async def prepare_export_audio(self, project, episode):
         issues = []
+        if any(audio_source(shot, project.brief) == "voiceover" for shot in episode.shots) \
+                and not any(shot.narration.strip() for shot in episode.shots):
+            issues.append({
+                "kind": "narration", "blocking": False,
+                "message": "本集开启了后期配音，但所有镜头的旁白文本为空；本次仅保留原片已有声音，"
+                           "不会自动创作旁白或生成环境音、音乐。请先填写镜头旁白后重新合成"
+                           + ("；当前也没有旁白字幕可生成" if project.brief.delivery.subtitles != "none" else ""),
+            })
         for shot in episode.shots:
             await self.audit_native_dialogue(project, shot)
             if shot.dialogue_check.get("status") == "review":

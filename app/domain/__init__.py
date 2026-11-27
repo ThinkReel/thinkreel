@@ -13,7 +13,7 @@ from app.domain.entities import (
 )
 from app.domain.commands import (
     Submit, Decision, SelectScript, ScriptRevision, Recovery, Cue, PostProcess, Retry,
-    ImportReference, BudgetUpdate, NarrationUpdate, CheckVideo, DialogueReview,
+    ImportReference, BudgetUpdate, NarrationUpdate, EpisodeNarrationUpdate, NarrationVoiceUpdate, CheckVideo, DialogueReview,
 )
 
 __all__ = [
@@ -21,5 +21,5 @@ __all__ = [
     "ScriptResult", "AssetSpec", "Discovery", "Asset", "Shot", "ShotPlan",
     "Episode", "Project", "Submit", "Decision", "SelectScript", "Recovery",
     "Cue", "PostProcess", "Retry", "ImportReference", "BudgetUpdate", "NarrationUpdate", "CheckVideo",
-    "SpeechLine", "DialogueReview", "ScriptRevision",
+    "SpeechLine", "DialogueReview", "ScriptRevision", "EpisodeNarrationUpdate", "NarrationVoiceUpdate",
 ]

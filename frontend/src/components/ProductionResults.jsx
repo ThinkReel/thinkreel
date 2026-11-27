@@ -15,7 +15,7 @@ import RevisionDialog from "./RevisionDialog";
 import StoryboardBoard from "./StoryboardBoard";
 import QualityRecovery from "./QualityRecovery";
 import ReferenceProgress from "./ReferenceProgress";
-import { imageProgress } from "../imageProgress";
+import { imageProgress, referenceRevisionProgress } from "../imageProgress";
 import { isActiveJob } from "../productionProgress";
 import { orderedJobs } from "../productionJobs";
 import { productionShots } from "../productionShots";
@@ -23,6 +23,7 @@ import { scriptPreview } from "../scriptPreview";
 import { imageRecovery } from "../imageRecovery";
 import { stageActivity } from "../stageActivity";
 import StageNotice from "./StageNotice";
+import { budgetTotals } from "../budget";
 
 export default function ProductionResults({ snapshot, api, action, updateNarration, pendingAction,
   actionFeedback, busy, onError, onRecover, boardRef, storyboardTarget, onQualityEdit }) {
@@ -32,12 +33,15 @@ export default function ProductionResults({ snapshot, api, action, updateNarrati
   const project = snapshot?.project;
   if (!project) return null;
   const { assets = [], episodes = [] } = project;
+  const costs = budgetTotals(project);
+  const estimate = snapshot.production_estimate;
   const jobs = orderedJobs(snapshot.jobs);
   const scripts = scriptPreview(project, jobs);
   const activeJobs = jobs.filter(isActiveJob);
   const active = !!activeJobs.length;
   const productionStarted = episodes.some(episode => (episode.shots || []).some(shot =>
     [shot.remote, shot.clip, shot.voice].some(artifact => artifact && Object.keys(artifact).length > 0)));
+  const readyAssets = assets.filter(asset => !asset.approved && asset.reference?.status === "ready");
   const problems = productionShots(project)
     .filter(item => !excluded.includes(item.episode) && ["failed", "checking"].includes(item.state));
   const blocked = !active && problems.length > 0;
@@ -48,7 +52,7 @@ export default function ProductionResults({ snapshot, api, action, updateNarrati
     <button className="primary" disabled={busy || active} onClick={() => action(type, target)}>
       {pendingAction?.action === type && pendingAction.target === target && pendingAction.approved
         ? t("正在确认…") : type === "storyboard" && snapshot.storyboard_checks?.[target]?.status === "blocked"
-          ? t("确认并自动修复分镜") : t("确认{0}", [type === "asset" ? "参考素材" : "本集分镜"])}</button>}
+          ? t("确认并自动修复分镜") : t("确认{0}", [t(type === "asset" ? "参考素材" : "本集分镜")])}</button>}
     <button disabled={busy || active || (type === "asset" && productionStarted)}
       title={type === "asset" && productionStarted ? t("音视频制作已开始，调整素材请创建新项目版本") : undefined}
       onClick={() => {
@@ -76,14 +80,28 @@ export default function ProductionResults({ snapshot, api, action, updateNarrati
       }} />}
     <div className="resulthead"><b>{project.brief.title}</b><span className="badge">
       {project.mode === "mock" ? t("预演项目") : t("制作项目")} · {project.brief.episodes}{t("集")}</span></div>
-    <p className="muted">{t("预算 ¥")}{project.brief.budget_cny}{t("· 预留 ¥")}{project.reserved_cny.toFixed(2)}
-      · {project.brief.ratio} · {project.brief.episode_seconds}{t("秒/集")}</p>
-    <div className="review-bar">
-      {assets.length > 0 && <span className="review-count">{t("参考素材")}<b>{assets.filter(asset => asset.approved).length} / {assets.length}</b>{t("已确认")}</span>}
+    <p className="muted production-costs">
+      <span title={t("制作预估包含已提交费用及剩余视频、参考图与变体、配音和文本制作费用；按当前分镜和配置报价更新，额外修改与重试会增加费用。")}>
+        {t("制作预估")}{estimate ? <> {estimate.partial ? "≥" : "≈"} ¥{estimate.total_cny.toFixed(2)}</>
+          : <> · {t("待估算")}</>}
+      </span>
+      <span title={t("按供应商用量与配置单价核算；待核算金额包含处理中、缺少用量及历史请求，最终以供应商账单为准。")}>
+      {t("· 已核算 ¥")}{costs.known.toFixed(2)}
+      {costs.estimated > 0 && <>{t("· 待核算预估 ¥")}{costs.estimated.toFixed(2)}</>}
+      </span>
+      <span>· {project.brief.ratio} · {project.brief.episode_seconds}{t("秒/集")}</span></p>
+    {estimate && (estimate.partial || estimate.assumptions.length > 0) &&
+      <p className="muted production-estimate-note">
+        {estimate.unknown.includes("assets") && t("参考素材数量待确定，暂未计入图片费用。")}
+        {estimate.unknown.some(kind => kind !== "assets") && t("部分模型暂无可用报价，预估尚不完整。")}
+        {estimate.assumptions.includes("narration") && t("旁白暂按时长估算，分镜确定后按实际字数更新。")}
+        {estimate.assumptions.includes("text") && t("文本按预计制作与审稿次数保守估算，实际用量可能更低。")}
+      </p>}
+    {actionFeedback && <div className="review-bar">
       <span className={`review-feedback${actionFeedback?.saving ? " saving" : ""}`} role="status" aria-live="polite">
         {actionFeedback && <><span aria-hidden="true">{actionFeedback.saving ? "◌" : actionFeedback.failed ? "!" : "✓"}</span> {t(actionFeedback.text)}</>}
       </span>
-    </div>
+    </div>}
     {activeJobs.map(job => <StageNotice key={job.id}
       activity={stageActivity(project, [job], snapshot.next)} />)}
     {!!activeJobs.length && <details className="production-detail">
@@ -110,8 +128,8 @@ export default function ProductionResults({ snapshot, api, action, updateNarrati
           if (narration !== null) updateNarration(project.id, episode.script.number, shot.id, narration);
         } else onQualityEdit?.(episode, shot);
       }} />
-    <div className="cards">
-      {!project.selected_script && scripts.candidates.map(candidate => <article className="card" key={candidate.id}>
+    {!project.selected_script && scripts.candidates.length > 0 && <div className="cards">
+      {scripts.candidates.map(candidate => <article className="card" key={candidate.id}>
         <span className="card-type">{scripts.status || t("剧本候选")}</span>
         <h3>{candidate.title}</h3><p>{candidate.rationale}</p>
         {scripts.status && <p className="muted" role="status">{t("第")}{scripts.draftNumber}{t("集内容已返回，可先阅读。审稿与修订完成后开放选择，内容可能调整。")}</p>}
@@ -148,8 +166,27 @@ export default function ProductionResults({ snapshot, api, action, updateNarrati
         }}>{t("提出修改")}</button>
         </div>
       </article>)}
+    </div>}
+    {assets.length > 0 && <details className="production-section reference-section" open={!productionStarted}>
+      <summary className="production-section-heading">
+        <h2>{t("参考素材")}</h2>
+        <span className="review-count"><b>{assets.filter(asset => asset.approved).length} / {assets.length}</b>{t("已确认")}</span>
+      </summary>
+      {!productionStarted && assets.some(asset => !asset.approved) &&
+        <div className="reference-review-actions">
+          <button className="batch-confirm" disabled={busy || active || !readyAssets.length}
+            title={t("一次确认全部已生成且待确认的参考素材，未生成的素材保持待确认。")}
+            onClick={() => action("assets_confirm", "", true, "", [], {
+              AssetIds: readyAssets.map(asset => asset.id),
+            })}>
+            {pendingAction?.action === "assets_confirm" ? t("正在批量确认…")
+              : t("批量确认（{0}）", [readyAssets.length])}
+          </button>
+        </div>}
+      <div className="cards reference-cards">
       {assets.map(asset => {
-        const progress = imageProgress(asset.reference, jobs, "references", snapshot.next);
+        const progress = referenceRevisionProgress(asset, jobs, snapshot.next, pendingAction)
+          || imageProgress(asset.reference, jobs, "references", snapshot.next, asset.id);
         const recovery = imageRecovery(asset, jobs, snapshot.next);
         const variantCount = project.brief.variants_per_asset || 0;
         const variants = Array.from({ length: Math.max(asset.variants.length, variantCount) },
@@ -158,10 +195,12 @@ export default function ProductionResults({ snapshot, api, action, updateNarrati
           ["generating", "saving"].includes(imageProgress(variant, jobs, "variants", snapshot.next)?.state))
           || variants.find(variant => imageProgress(variant, jobs, "variants", snapshot.next));
         const variantDone = variants.filter(variant => variant.status === "ready").length;
-        return <article className="card" key={asset.id}>
+        return <article className={`card${progress?.active ? " reference-updating" : ""}`}
+          key={asset.id}>
         <span className="card-type">{t("参考素材")}</span>
         <h3>{asset.name}</h3>{preview(asset.reference, "image")}
-        <ReferenceProgress record={asset.reference} jobs={jobs} next={snapshot.next} />
+        <ReferenceProgress record={asset.reference} jobs={jobs} next={snapshot.next}
+          assetId={asset.id} progress={progress} />
         {variantPending && <ReferenceProgress record={variantPending} jobs={jobs} stage="variants"
           next={snapshot.next} compact label={t("变体已完成 {0} / {1}", [variantDone, variants.length])} />}
         <p>{asset.description}</p>
@@ -190,9 +229,19 @@ export default function ProductionResults({ snapshot, api, action, updateNarrati
         {asset.reference?.mock && <p className="muted">{t("离线参考记录，真实模式生成图片")}</p>}
       </article>;
       })}
-      {episodes.map(episode => <article className="card" key={episode.script.number}>
-        <span className="card-type">{t("分集制作")}</span>
-        <h3>{t("第")}{episode.script.number}{t("集 ·")}{episode.script.title}</h3><p>{episode.script.synopsis}</p>
+      </div>
+    </details>}
+    {episodes.length > 0 && <section className="production-section episode-section" aria-label={t("分集制作")}>
+      <div className="production-section-heading">
+        <h2>{t("分集制作")}</h2>
+        <span className="section-count">{episodes.length}{t("集")}</span>
+      </div>
+      <div className="episode-cards">
+      {episodes.map(episode => <article className="card episode-card" key={episode.script.number}>
+        <h3>{t("第")}{episode.script.number}{t("集 ·")}{episode.script.title}</h3>
+        {episode.script.synopsis && <details className="episode-synopsis">
+          <summary>{t("剧情梗概")}</summary><p>{episode.script.synopsis}</p>
+        </details>}
         <StageNotice compact activity={stageActivity(project, jobs, snapshot.next, {
           stages: ["storyboard", "prompts", "video", "voice", "edit", "optimize"], episodeNumber: episode.script.number,
         })} />
@@ -246,12 +295,13 @@ export default function ProductionResults({ snapshot, api, action, updateNarrati
         {episode.shots.length === plannedShots && (episode.storyboard_approved ? <p className="approved">{t("✓ 分镜已确认")}</p>
           : confirm("storyboard", String(episode.script.number)))}
       </article>)}
-    </div>
+      </div>
+    </section>}
     <ProductionActivity activity={snapshot.activity} project={project} />
     <ProductionJobHistory jobs={jobs} project={project} api={api} onError={onError} onRecover={onRecover} />
     {!active && snapshot.next && <p className="muted">{blocked
       ? t("下一步：先处理失败或待核实的镜头，再继续制作；已完成片段保留。")
-      : t("下一步：{0}", [snapshot.next[1]])}</p>}
+      : t("下一步：{0}", [t(snapshot.next[1])])}</p>}
     {!active && snapshot.next?.[0] && <>
       <div className="episodepick">{episodes.map(episode => <label key={episode.script.number}>
         <input type="checkbox" checked={!excluded.includes(episode.script.number)} onChange={event =>

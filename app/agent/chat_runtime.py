@@ -27,6 +27,7 @@ from app.deep.model_usage_callback import ModelUsageCallback
 from app.deep.subagents.definitions import subagent_registry
 from app.deep.user_deep_agent_manager import UserDeepAgentManager
 from app.domain import Decision, Submit, Stage, ScriptRevision
+from app.server.service.production_estimate_service import production_estimate
 from app.event.base_event import BaseEvent
 from app.event.lifecycle_event import RunStartedEvent, RunFinishedEvent, RunErrorEvent
 from app.event.text_message_event import TextMessageContentEvent
@@ -47,6 +48,7 @@ from app.agent.presentation import public_text, error_message
 from app.utils.public_errors import log_failure, public_error, public_event, public_payload
 from app.server.service.stream_processor import StreamProcessor, StreamSubscription
 from app.server.service.conversation_service import ConversationService
+from app.server.service.session_project_service import SessionProjectService
 from app.utils.time import now
 from app.utils.web_search import TavilyWebSearch
 from app.utils.chat_messages import current_chat_event
@@ -66,6 +68,7 @@ class ChatRuntime:
         self.sessions = SessionManager(self.repository)
         self.streams = StreamProcessor(self.sessions)
         self.conversations = ConversationService(self.sessions)
+        self.session_projects = SessionProjectService(self.sessions, service)
         self.memories = MemoryManager(self.repository)
         self.agents = UserDeepAgentManager()
         self.resources = AsyncExitStack()
@@ -125,14 +128,26 @@ class ChatRuntime:
                 for p in sorted(SKILLS.glob("*/SKILL.md"))]
 
     async def snapshot(self, session_id):
+        projects = await self.session_projects.list(session_id)
         session = await self.sessions.get_session(session_id)
         project = self.service.project(session["project_id"]) if session["project_id"] else None
-        return public_payload({"session": session, "project": project.model_dump() if project else None,
+        return public_payload({"session": session, "projects": projects, "project": project.model_dump() if project else None,
+                "production_estimate": production_estimate(project, self.service.settings) if project else None,
                 "storyboard_checks": {str(e.script.number): self.service.storyboard_readiness(project, e)
                                       for e in project.episodes if e.shots and not e.storyboard_approved}
                                      if project else {},
                 "jobs": self.service.jobs(project.id) if project else [],
                 "next": self.service.next_action(project) if project else None})
+
+    async def switch_project(self, session_id, project_id):
+        async with self.prepare_locks.setdefault(session_id, asyncio.Lock()):
+            lock = self.locks.setdefault(session_id, asyncio.Lock())
+            if lock.locked():
+                raise Conflict("该对话正在响应，请等待回答完成后再切换项目")
+            async with lock, self.project_locks.setdefault(session_id, asyncio.Lock()):
+                await self.session_projects.ensure_idle(session_id)
+                await self.session_projects.switch(session_id, project_id, require_idle=True)
+                return await self.snapshot(session_id)
 
     async def update_session(self, session_id, **changes):
         async with self.prepare_locks.setdefault(session_id, asyncio.Lock()):
@@ -184,7 +199,9 @@ class ChatRuntime:
         if lock.locked():
             raise Conflict("该会话正在响应，请等待完成")
         async with lock:
-            turn, fresh = await self.sessions.begin_turn(session_id, body.request_id, body.model_dump())
+            # Keep pre-batch action payloads compatible with persisted request IDs.
+            payload = body.model_dump(exclude={"asset_ids"} if not body.asset_ids else set())
+            turn, fresh = await self.sessions.begin_turn(session_id, body.request_id, payload)
             if not fresh:
                 if turn["status"] != "finished":
                     raise Conflict("该操作尚未成功完成，请刷新确认当前状态后重试")
@@ -221,13 +238,24 @@ class ChatRuntime:
                             episode_numbers=body.episode_numbers), f"chat:{body.request_id}")
                         event["job_id"] = result["id"]
                         text = "已提交剧本修改，后台调整并审稿；完成后可对照上一版再选择"
+                elif body.action == "assets_confirm":
+                    _, count = self.service.confirm_assets(id, body.asset_ids)
+                    event["asset_ids"] = body.asset_ids
+                    event["confirmed_count"] = count
+                    text = f"已批量确认 {count} 项参考素材"
                 elif body.action == "asset":
                     asset = self.service.asset(project, body.target_id)
-                    self.service.decide_asset(id, body.target_id,
-                        Decision(approved=body.approved, feedback=body.feedback,
+                    decision = Decision(approved=body.approved, feedback=body.feedback,
                                  visual_prompt=body.visual_prompt, invariants=body.invariants,
-                                 allow_paid_retry=body.allow_paid_retry))
-                    text = f"已确认「{asset.name}」" if body.approved else f"已记录「{asset.name}」的修改要求"
+                                 allow_paid_retry=body.allow_paid_retry)
+                    if body.approved:
+                        self.service.decide_asset(id, body.target_id, decision)
+                        text = f"已确认「{asset.name}」"
+                    else:
+                        _, job = self.service.revise_reference(
+                            id, body.target_id, decision, f"chat:{body.request_id}")
+                        event["job_id"] = job["id"]
+                        text = f"已提交「{asset.name}」的修改，正在生成新版参考图片"
                 elif body.action == "asset_import":
                     if not body.reference_url:
                         raise ValueError("请提供参考图片 HTTPS 地址")
@@ -373,20 +401,27 @@ class ChatRuntime:
             # request.
             if session["project_id"]:
                 project = await asyncio.to_thread(self.service.project, session["project_id"])
-                if any(getattr(project.brief, key) != value for key, value in generation.items() if key != "delivery"):
+                if any(getattr(project.brief, key) != value for key, value in generation.items()
+                       if key not in {"delivery", "voice_id"}):
                     raise Conflict("项目创建后制作规格固定，请新建会话调整")
                 candidate = type(project.brief).model_validate(
                     {**project.brief.model_dump(), "model_overrides": overrides,
-                     "delivery": generation.get("delivery", project.brief.delivery.model_dump())})
+                     "delivery": generation.get("delivery", project.brief.delivery.model_dump()),
+                     "voice_id": generation.get("voice_id", project.brief.voice_id)})
                 self.settings.validate_brief(candidate)
                 service_busy = any(j["status"] in {"queued", "running"}
                                    for j in await asyncio.to_thread(self.service.jobs, project.id))
                 if project.brief != candidate:
                     if service_busy:
                         raise Conflict("制作任务执行中，完成后再切换模型")
-                    if project.brief.delivery != candidate.delivery:
+                    delivery_changed = project.brief.delivery != candidate.delivery
+                    if project.brief.voiceover:
+                        self.service.apply_narration_voice_configuration(project, candidate)
+                    elif project.brief.voice_id != candidate.voice_id:
+                        raise Conflict("原声项目不能通过后期配音设置替换对白")
+                    if delivery_changed:
                         for episode in project.episodes:
-                            episode.output = {}
+                            self.service.mark_export_pending(episode)
                     project.brief = candidate
                     await asyncio.to_thread(self.service.save, project)
             else:
@@ -468,7 +503,8 @@ class ChatRuntime:
                     main_tool = main or (namespace.startswith("tools:") and "|" not in namespace)
                     if main_tool and not tool_failed and event["name"] in {
                             "create_project", "submit_production", "cancel_production", "revise_script",
-                            "confirm_production", "update_narration", "recheck_native_dialogue",
+                            "confirm_production", "update_narration", "update_episode_narration",
+                            "configure_narration_voice", "switch_session_project", "recheck_native_dialogue",
                             "postprocess_media", "save_production_note"}:
                         await emit(BaseEvent, type="STATE_SNAPSHOT", external=await self.snapshot(session_id))
                 elif kind == "on_tool_error":

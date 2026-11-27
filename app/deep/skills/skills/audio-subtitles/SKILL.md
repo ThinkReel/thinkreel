@@ -13,6 +13,21 @@ mix_audio 必须提供已上传的 audio_file；字幕必须有 start、end、te
 
 ## 声音与字幕流程
 
+已有视频添加或修改整集旁白时，先 inspect_project 获取各镜头 ID 与时长。
+按镜头写入 update_episode_narration(episode_number, shots=[{shot_id, narration}, ...], subtitles="bilingual")。
+保存后提交 submit_production(stage="edit", episode_numbers=[目标集], reexport=true)，后台生成缺失配音并合成。
+保留当前项目、素材、镜头顺序和已生成片段；禁止为旁白字幕修改调用 create_project、revise_script 或 script/auto。
+strategy 笔记不是实际镜头旁白；只有写入 narration 才能配音与生成对应字幕。区分文本已保存、任务已提交、导出已完成。
+自然语言更换配音时，先 inspect_narration_voices，再 configure_narration_voice 配置音色、speed、pitch、vol。
+每次重新查询目录，不沿用历史对话中的音色数量。按 voice_names/voice_ids 选择符合要求的声线；
+不喜欢音色时优先换声线，不能只降低音调；可切换返回目录中已配置的语音模型。
+支持指令的模型可传 instructions，其他模型不得虚构此能力。低沉可尝试降调、放慢，不保证获得沙哑质感。
+用户明确重新配音时 regenerate=true；保留原旁白文字，随后 submit_production(stage="edit", reexport=true)。
+用户无需提供内部音色编号。即使前文建议“在新版本配音”，仅改声音仍不得新建项目。
+默认保留原镜头的音乐与环境声；修改配音不代表删除原音。用户明确去掉原音时才配置
+preserve_original_audio=False，恢复时设 True，再提交 edit reexport；仅改混音无需重生成配音。
+用户要切回历史项目时先 list_session_projects，再 switch_session_project，不要另建项目。
+
 先区分原生视频声音与后期旁白，避免重复人声；沿用用户选择的声线，不虚构声音克隆授权。
 按镜头时长控制旁白，每秒三汉字上限包含停顿，检查数字、专名、情绪和多角色归属。
 字幕按意群断行，Start/End 使用秒，避免时间倒置、重叠、跨镜或重要画面遮挡；

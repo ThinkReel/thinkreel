@@ -7,6 +7,7 @@ Independent text review and automatic optimization; editorial suggestions do not
 """
 import hashlib
 import json
+import re
 
 from app.prompt import production as prompts
 from app.domain.errors import TextSubmissionUnconfirmed
@@ -33,6 +34,24 @@ class CreativeQualityOperations(QualityDirectionOperations):
                 "speech_window": {"start": beat_window(shot)[0], "end": beat_window(shot)[1],
                                   "alignment": shot.narration_timing.get("cue", {}).get("alignment", "estimated")}}
 
+    @staticmethod
+    def quality_continuity_constraints(shots, allowed):
+        """Compile exact continuation boundaries, including immutable paid neighbors."""
+        constraints = []
+        for previous, shot in zip(shots, shots[1:]):
+            if shot.continuity != "continue":
+                continue
+            constraints.append({
+                "previous_shot_id": previous.id, "shot_id": shot.id,
+                "previous_editable": previous.id in allowed, "shot_editable": shot.id in allowed,
+                "previous_end_state": previous.end_state, "shot_start_state": shot.start_state,
+                "previous_asset_ids": previous.asset_ids, "shot_asset_ids": shot.asset_ids,
+                "rule": ("若保留 continue，两端状态逐字一致且素材集合一致；"
+                         "不可修改端的原值固定。需要改变动作起点或素材时，"
+                         "只在可修改的后镜采用有剧情依据的 cut，并同步修改画面和起止状态。"),
+            })
+        return constraints
+
     def merge_quality_patches(self, project, episode, result, allowed, directions=None, confirmed_failed_ids=()):
         """固定字段取原值；仅合并未提交镜头的可修改字段，然后校验完整候选。
 
@@ -57,8 +76,9 @@ class CreativeQualityOperations(QualityDirectionOperations):
         for before in episode.shots:
             patch = patches.get(before.id)
             update = {}
-            retryable = (before.id in confirmed_failed_ids and before.remote.get("status") == "failed"
-                         and before.remote.get("checked_at"))
+            retryable = (before.id in confirmed_failed_ids
+                         and (before.remote.get("status") == "failed" and before.remote.get("checked_at")
+                              or before.remote.get("status") == "submitting"))
             if patch and before.id in allowed and not before.clip and (not before.remote or retryable):
                 update = patch.model_dump(exclude_none=True, include=self.QUALITY_REPAIR_FIELDS)
                 if patch.speech_beats is not None:
@@ -76,6 +96,17 @@ class CreativeQualityOperations(QualityDirectionOperations):
             candidate.append(updated)
             if updated != before:
                 changes.append(before.id)
+        # Remove only a redundant equality annotation whose remaining state is
+        # already an exact match. Never infer semantic equivalence or change a
+        # frozen shot to accommodate a patch.
+        for previous, shot in zip(candidate, candidate[1:]):
+            if shot.id not in changes or shot.continuity != "continue":
+                continue
+            prefix = rf"与(?:镜头|镜)\s*{previous.order}\s*结束状态(?:逐字)?一致[：:]\s*"
+            state = re.sub("^" + prefix, "", shot.start_state, count=1)
+            if state == previous.end_state:
+                shot.start_state = state
+        changes = [after.id for before, after in zip(episode.shots, candidate, strict=True) if after != before]
         self.validate_plan(project, candidate)
         self.validate_storyboard_capabilities(project, candidate)
         self.validate_storyboard_speech(project, episode, candidate)
@@ -103,7 +134,9 @@ class CreativeQualityOperations(QualityDirectionOperations):
         targets = [s for s in episode.shots if not s.clip and s.request
                    and (not shot_ids or s.id in shot_ids)
                    and (not s.remote or s.id in confirmed_failed_ids and s.remote.get("status") == "failed"
-                        and s.remote.get("checked_at"))]
+                        and s.remote.get("checked_at")
+                        or s.id in confirmed_failed_ids and s.remote.get("status") == "submitting"
+                        and job.get("payload", {}).get("allow_unconfirmed_retry") is True)]
         if not targets:
             return
         previous = episode.storyboard_draft.get("quality_optimization", {})
@@ -126,9 +159,23 @@ class CreativeQualityOperations(QualityDirectionOperations):
         for shot in targets:
             ensure_speech_beats(shot)
         await run_io(self.save, project)
+        # Reuse the immediate structural preflight, including blocked results. A failed
+        # patch does not change inputs and needs another repair, not another review.
+        checked_fingerprints = None
+        if (any(s.preflight.get("technical_issues") for s in targets)
+                and all(s.preflight.get("status") in {"passed", "blocked"}
+                        and s.preflight.get("structural_review")
+                        and s.preflight.get("checked_fingerprint") == self.preflight_fingerprint(project, episode, s)
+                        and (s.preflight["status"] == "blocked"
+                             or s.preflight.get("fingerprint") == s.preflight["checked_fingerprint"])
+                        for s in targets)):
+            checked_fingerprints = [self.preflight_fingerprint(project, episode, s) for s in targets]
         while True:
             review_job = {**job, "_quality_structural_repair": True, "_quality_directions": directions}
-            await self.production_preflight(project, review_job, [(episode, targets)], strict=False)
+            current_fingerprints = [self.preflight_fingerprint(project, episode, s) for s in targets]
+            if current_fingerprints != checked_fingerprints:
+                await self.production_preflight(project, review_job, [(episode, targets)], strict=False)
+                checked_fingerprints = [self.preflight_fingerprint(project, episode, s) for s in targets]
             blocked = [s for s in targets if s.preflight.get("status") == "blocked"]
             if not blocked:
                 episode.storyboard_draft["quality_optimization"] = {
@@ -147,7 +194,11 @@ class CreativeQualityOperations(QualityDirectionOperations):
             if rounds >= round_limit:
                 break
             original = ShotPlan(shots=[s.model_copy(deep=True) for s in episode.shots])
+            previous_directions = {d["direction_id"]: d for d in directions}
             directions = self.build_quality_directions(episode, issues, {s.id for s in targets})
+            for direction in directions:
+                direction["applied_changes"] = previous_directions.get(
+                    direction["direction_id"], {}).get("applied_changes", {}).copy()
             allowed = {sid for d in directions for sid in d["editable_shot_ids"]}
             task = (
                 "修复生成前技术问题，直接修改分镜的画面、运镜、起始/结束状态、衔接方式、节拍和声效。"
@@ -165,10 +216,13 @@ class CreativeQualityOperations(QualityDirectionOperations):
                 + ("（来源已截断，以已确认剧本为准）" if len(project.brief.source) > 12000 else "")
                 + "\n模型约束：" + json.dumps(self.settings.storyboard_video_constraints(project.brief),
                                              ensure_ascii=False)
+                + "\n逐对衔接硬约束（不可修改端原值必须保留）："
+                + json.dumps(self.quality_continuity_constraints(original.shots, allowed), ensure_ascii=False)
             )
             strategy = (
-                "按每条优化方向逐镜落实，仅修改对应镜头及必要的相邻衔接。" if rounds < 2 else
-                "针对反复出现的问题重做连接依据；改变此前未解决问题的拍法，逐对核对相邻状态。" if rounds < 4 else
+                "一次落实全部优化方向：关联镜头共同修复，同镜的画面、运镜和起止状态同步统一；"
+                "仅修改对应镜头及必要的相邻衔接。" if rounds < 1 else
+                "针对剩余问题重做连接依据；改变此前未解决问题的拍法，逐对核对相邻状态。" if rounds < 2 else
                 "简化拍法：每镜最多一个主动作和一段反应，减少平行事件与镜内切换；"
                 "以现有日期、门口、视线等建立时间与空间桥接，保留核心事实、结果和已确认台词。")
             prompt = prompts.render("production/storyboard_visual_repair.md", context=task,
@@ -206,7 +260,12 @@ class CreativeQualityOperations(QualityDirectionOperations):
                 candidate, changes = self.merge_quality_patches(
                     project, episode, revised, allowed, directions, confirmed_failed_ids=confirmed_failed_ids)
             except ValueError as error:
-                feedback = "上一轮拍法未通过执行校验，原分镜保留。请直接解决：" + str(error)
+                feedback = (
+                    "上一轮拍法未通过执行校验，原分镜保留。请直接解决：" + str(error)
+                    + "\n被拒绝的补丁（未应用）："
+                    + revised.model_dump_json(exclude_none=True)
+                    + "\n修正这份补丁中的冲突，保留其中已解决各优化方向的修改；"
+                    "不要从原分镜重新猜测，不重复提交同一冲突。")
                 episode.storyboard_draft["quality_optimization"]["feedback"] = feedback
                 await run_io(self.save, project)
                 await run_io(self.checkpoint, job, feedback + "；系统将自动重新修订")
@@ -222,8 +281,10 @@ class CreativeQualityOperations(QualityDirectionOperations):
                                  if getattr(before, field) != getattr(after, field))
                 for before, after in zip(original.shots, candidate, strict=True) if after.id in changes}
             for direction in directions:
-                direction["applied_changes"] = {
-                    sid: fields for sid, fields in changed_fields.items() if sid in direction["editable_shot_ids"]}
+                for sid, fields in changed_fields.items():
+                    if sid in direction["editable_shot_ids"]:
+                        direction["applied_changes"][sid] = sorted(
+                            set(direction["applied_changes"].get(sid, [])) | set(fields))
             await run_io(self.save_note, project.id, "quality", {
                 "scope": f"第 {episode.script.number} 集自动分镜修复", "round": rounds,
                 "original": original.model_dump(), "changed_shot_ids": changes,
@@ -462,12 +523,14 @@ class CreativeQualityOperations(QualityDirectionOperations):
         for start in range(0, len(episode.shots), 20):
             batch = episode.shots[start:start + 20]
             editable = [s for s in batch if s.id in target_ids and not s.clip
-                        and (not s.remote or s.remote.get("status") == "failed")]
+                        and (not s.remote or s.remote.get("status") == "failed"
+                             or s.remote.get("status") == "submitting"
+                             and job.get("payload", {}).get("allow_unconfirmed_retry") is True)]
             if not editable:
                 continue
             assets = {aid for s in batch for aid in s.asset_ids}
             content = {
-                    "review_standard": ("technical-structural-repair-v5" if job.get("_quality_structural_repair")
+                    "review_standard": ("technical-structural-repair-v6" if job.get("_quality_structural_repair")
                                     else "audience-watchability-technical-v3"),
                 "source": project.brief.source[:12000],
                 "source_truncated": len(project.brief.source) > 12000,
@@ -484,11 +547,15 @@ class CreativeQualityOperations(QualityDirectionOperations):
             if job.get("_quality_structural_repair"):
                 batch_directions = [
                     d for d in job.get("_quality_directions", [])
-                    if set(d["editable_shot_ids"]) & {s.id for s in editable}]
+                    if set(d["editable_shot_ids"]) & {s.id for s in editable}
+                    and self.quality_issue_shot_ids(episode, d, {s.id for s in editable})]
                 if batch_directions:
                     content["repair_directions"] = batch_directions
                 content["technical_review_contract"] = (
                     "本次复查自动修复后的技术可执行性，必须根据当前实际内容判断尚存冲突。"
+                    "editable_shot_ids 是本次待提交范围；已生成镜头仅作衔接上下文，"
+                    "只涉及已生成镜头自身的修改建议保存在编辑意见，不阻断其他镜头。"
+                    "跨镜问题必须明确指出待生成镜头的实际冲突，不能因前镜不可改而要求修改无关镜头。"
                     "cut 允许时间/空间/比喻层切换，已有日期旁白、门口/视线/脚步等可构成衔接依据；"
                     "不要求蒙太奇每次切场都拍人物离场，不要求人物必须同时入场。"
                     "只在有明确自相矛盾、关键动作无法兑现或严重时长过载时标 major/blocker；"
@@ -499,6 +566,10 @@ class CreativeQualityOperations(QualityDirectionOperations):
                     "speech_beats 提供原文句段和画面同步时间计划；句间时间为估算，整体窗口来自配音实测。"
                     "speech_window 是已有音频的固定有声范围，不得建议把台词移动到窗外或延长音频。"
                     "有声窗口后保留静默反应、手势停顿或环境声不构成冲突；"
+                    "speech_plan.end 是预留声音时段上限，不是实测发声结束点；"
+                    "不得要求 speech_beats 延长到 speech_plan.end 来填满静默。"
+                    "固定机位、主体静止、水汽飘动或光影微变不等于视频定格，"
+                    "静默长度和是否出现新信息属于节奏建议，单凭这些不能判不可执行或 major。"
                     "不要求手势完整可读区间每秒都有旁白，也不能从估算节拍推断精确的逐词重读点。"
                     "需要同步时优先调整 visual 的切镜和动作时刻配合现有配音。"
                     "结合 speech_beats 与 visual 判断是否能同步，不因 speech_plan 未拆分而重复阻断。"
@@ -548,6 +619,7 @@ class CreativeQualityOperations(QualityDirectionOperations):
             if final_review.get("optimization") == "deferred":
                 issues.append({"location": scope, "evidence": "生成前审稿未完成，不能确认技术冲突是否解决",
                                "fix": "选择优化并继续复审，或修改对应分镜/提示词后重查"})
+            issues = [i for i in issues if self.quality_issue_shot_ids(episode, i, target_ids)]
             unresolved.extend(issues)
             by_id = {p.shot_id: p.prompt for p in result.prompts}
             for shot in editable:

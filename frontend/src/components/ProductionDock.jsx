@@ -6,7 +6,7 @@
 import { t } from "../i18n.js";
 
 import React, { useState } from "react";
-import { isActiveJob, latestStep, scriptWaitNotice, stageLabels, stageProgress } from "../productionProgress";
+import { completedJobResult, isActiveJob, latestStep, scriptWaitNotice, stageLabels, stageProgress } from "../productionProgress";
 import { productionShots } from "../productionShots";
 import ProductionShots from "./ProductionShots";
 import { failureSummary, historicalShots, openHistoricalShots } from "../productionJobs";
@@ -16,16 +16,17 @@ export default function ProductionDock({ snapshot, job, api, onError, onRecover,
   const progress = stageProgress(snapshot.project, job, snapshot.next);
   const items = productionShots(snapshot.project, job.episode_numbers);
   const active = isActiveJob(job);
+  const completed = job.status === "succeeded" ? completedJobResult(job, snapshot.project) : null;
   const notice = scriptWaitNotice(job, snapshot.next);
   const history = historicalShots(snapshot.project);
   return <div className={`production-dock${job.status === "failed" ? " failed" : ""}`}>
     <div className="production-dock-line">
       <div>{active && <i className="progress-dot" />}<b>{active ? t(stageLabels[progress.stage])
         : job.status === "failed" ? t("制作失败") : job.status === "cancelled" ? t("已取消")
-          : progress.stage === "storyboard" ? t("分镜已生成") : t("本轮已完成")}</b>
+          : completed?.label || t("本轮已完成")}</b>
         <span className="production-dock-step" title={job.status === "failed" ? failureSummary(job, snapshot.project) : ""}
-          >{t(active ? latestStep(job) : job.status === "failed" ? failureSummary(job, snapshot.project)
-            : latestStep(job))}</span></div>
+          >{t(job.status === "failed" ? failureSummary(job, snapshot.project)
+            : latestStep(job, snapshot.project))}</span></div>
       <div className="production-dock-actions">
         {onShowStoryboard && snapshot.project.episodes?.length > 0 && <button onClick={() => onShowStoryboard()}>{t("查看分镜 ↑")}</button>}
         {onRecover && history.length > 0 && <button onClick={() => openHistoricalShots(history, onRecover)}>{t("处理历史镜头")}</button>}

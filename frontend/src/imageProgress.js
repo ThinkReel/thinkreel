@@ -6,10 +6,12 @@
 import { t } from "./i18n.js";
 
 import { isActiveJob, jobStage } from "./productionProgress.js";
+import { userError } from "./publicErrors.js";
 
-export function imageProgress(record = {}, jobs = [], stage = "references", next) {
+export function imageProgress(record = {}, jobs = [], stage = "references", next, assetId) {
   if (record.status === "ready") return null;
-  const job = jobs.filter(value => isActiveJob(value) && jobStage(value, next) === stage).at(-1);
+  const job = jobs.filter(value => isActiveJob(value) && jobStage(value, next) === stage
+    && (!assetId || !value.payload?.asset_ids?.length || value.payload.asset_ids.includes(assetId))).at(-1);
   const running = job?.status === "running";
   // 一张图片失败后，其余并发请求仍可能在收尾；不能把已失败的原请求显示成生成中。
   // Other concurrent requests may still finish after one image fails; never show the failed original
@@ -41,4 +43,39 @@ export function imageProgress(record = {}, jobs = [], stage = "references", next
       : t("等待轮到这张图片，进度会自动更新。"),
     startedAt: job ? start?.at || job.created_at : null,
   };
+}
+
+export function referenceRevisionProgress(asset, jobs = [], next, pendingAction) {
+  if (pendingAction?.target === asset.id
+    && ((pendingAction.action === "asset" && !pendingAction.approved) || pendingAction.action === "asset_import")) {
+    return { state: "submitting", active: true, label: t("正在提交修改"),
+      message: pendingAction.action === "asset_import" ? t("正在导入参考图片…")
+        : t("正在保存修改并提交生成任务，请稍候。"), step: 0 };
+  }
+  const job = jobs.filter(value => value.stage === "references"
+    && value.payload?.asset_ids?.includes(asset.id)).at(-1);
+  if (!job) return null;
+  const record = asset.reference || {};
+  if (isActiveJob(job)) {
+    if (record.status === "ready") return { state: "ready", active: false, step: 3,
+      label: t("新版参考图片已生成"), message: t("请预览新版图片，满意后确认参考素材。") };
+    const progress = imageProgress(record, [job], "references", next, asset.id);
+    if (!progress) return null;
+    return { ...progress, label: progress.state === "waiting" ? t("修改已提交，等待生成") : progress.label,
+      step: ({ waiting: 0, generating: 1, adapting: 1, saving: 2, save_pending: 2 })[progress.state] ?? 0 };
+  }
+  if (record.status === "ready") return asset.approved ? null : {
+    state: "ready", active: false, step: 3, label: t("新版参考图片已生成"),
+    message: t("请预览新版图片，满意后确认参考素材。"),
+  };
+  if (job.status === "failed" || job.status === "cancelled") return {
+    state: job.status, active: false, startedAt: null,
+    label: job.status === "cancelled" ? t("参考图片生成已取消") : t("新版参考图片生成失败"),
+    message: record.status === "submitting"
+      ? t("图片原请求结果待核实。核实后可修改重试，或导入已有参考图片。")
+      : record.status === "generated" ? t("图片已生成但保存未完成，请点击「继续制作」恢复保存。")
+        : job.status === "failed" ? userError(job.error)
+          : t("可修改描述重新生成，或导入参考图片。"),
+  };
+  return null;
 }

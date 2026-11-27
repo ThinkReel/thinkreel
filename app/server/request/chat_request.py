@@ -39,3 +39,7 @@ class SessionUpdate(ApiRequest):
 
 class ChatAction(ApiRequest, chat_commands.ChatAction):
     pass
+
+
+class ProjectSwitch(ApiRequest):
+    project_id: str = Field(min_length=1, max_length=200)

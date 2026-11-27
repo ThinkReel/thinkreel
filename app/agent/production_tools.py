@@ -10,7 +10,8 @@ import asyncio
 from typing import Literal
 from langchain_core.tools import tool
 from pydantic import ValidationError
-from app.domain import Brief, Decision, DialogueReview, NarrationUpdate, PostProcess, ScriptRevision, Stage, Submit, uid
+from app.domain import Brief, Decision, DialogueReview, NarrationUpdate, EpisodeNarrationUpdate, NarrationVoiceUpdate, PostProcess, ScriptRevision, Stage, Submit, uid
+from app.agent.postproduction_intent import is_audio_edit
 from app.server.service.async_io import run_io
 
 
@@ -23,6 +24,29 @@ def production_tools(runtime, session_id):
         if not id:
             raise ValueError("请先创建制作项目")
         return id
+
+    @tool
+    async def list_session_projects():
+        """查看当前会话的所有制作项目，包含项目 ID、标题、费用和当前选择。"""
+        return await runtime.session_projects.list(session_id)
+
+    @tool
+    async def switch_session_project(project_id: str):
+        """切回当前会话已有项目继续修改制作。先列项目选择准确 ID；不新建，不重做素材。
+        切换只改变当前工作项目，后台已提交任务继续执行；修改工具作用于切换后的项目。
+        """
+        async with project_lock:
+            await runtime.session_projects.switch(session_id, project_id)
+        return await runtime.snapshot(session_id)
+
+    async def guard_audio_edit():
+        if is_audio_edit(await sessions.get_session_messages(session_id)):
+            return {"status": "postproduction_required", "project_id": await project_id(),
+                    "submitted": False, "switched": False,
+                    "notice": "当前要求是修改已有视频的旁白或字幕，请保留当前项目。"
+                              "修改声音用 inspect_narration_voices 和 configure_narration_voice；"
+                              "修改文本用 update_episode_narration，再提交 edit 重新合成；"
+                              "不能新建项目或重新生成剧本。"}
 
     @tool
     async def internet_search(query: str, max_results: int = 5,
@@ -45,7 +69,8 @@ def production_tools(runtime, session_id):
                              ratio: str = "9:16", voiceover: bool = True, switch_project: bool = False):
         """开始制作时创建当前会话项目。用户明确选定另一题材时 switch_project=True，
         自动取消旧项目未结束的任务，再切换新项目；保留旧结果与费用。
-        相同需求复用当前项目；选题讨论无需创建。
+        相同需求复用当前项目；选题讨论无需创建。budget_cny 仅兼容旧调用，
+        不设置费用上限，不向用户索要预算；制作预估由系统按制作要求计算。
 
         Create the current session project when production starts. Set switch_project=True only when the
         user explicitly chooses a new topic; cancel unfinished tasks in the old project before
@@ -76,6 +101,8 @@ def production_tools(runtime, session_id):
                                    for error in exc.errors(include_input=False, include_url=False)]}
             previous_id = session["project_id"]
             if previous_id:
+                if blocked := await guard_audio_edit():
+                    return blocked
                 previous = service.project(previous_id)
                 if previous.brief == brief:
                     return {"project_id": previous_id, "title": previous.brief.title, "status": "existing",
@@ -138,6 +165,9 @@ def production_tools(runtime, session_id):
                          reexport=True if reexport else None)
         async with project_lock:
             id = await project_id()
+            if request.stage in {Stage.SCRIPT, Stage.AUTO}:
+                if blocked := await guard_audio_edit():
+                    return blocked
             previous_id = None
             cancelled = []
             if request.stage in {Stage.SCRIPT, Stage.AUTO} and service.script_strategy_changed(id):
@@ -178,6 +208,8 @@ def production_tools(runtime, session_id):
         candidates and the previous version; end the turn after submission and wait for the user's
         review and selection.
         """
+        if blocked := await guard_audio_edit():
+            return blocked
         return service.revise_script(await project_id(), ScriptRevision(
             candidate_id=candidate_id, feedback=feedback, episode_numbers=episode_numbers or []), uid())
 
@@ -201,6 +233,8 @@ def production_tools(runtime, session_id):
             raise ValueError("请先取得用户明确确认；可使用对话里的确认按钮")
         if action == "script":
             if not approved:
+                if blocked := await guard_audio_edit():
+                    return blocked
                 return service.revise_script(id, ScriptRevision(candidate_id=target_id, feedback=feedback), uid())
             project = service.select_script(id, target_id)
         elif action == "asset":
@@ -219,16 +253,79 @@ def production_tools(runtime, session_id):
 
     @tool
     async def update_narration(episode_number: int, shot_id: str, narration: str):
-        """按用户要求修改一个镜头旁白，保留视频和其他镜头，仅清除对应配音及该集导出；随后提交 voice 重新配音。
+        """按用户要求修改一个镜头旁白，保留视频和修改前成片，仅清除对应配音；随后提交 edit 重新配音合成。
 
-        Edit one shot's narration as requested, retaining video and other shots. Clear only its
-        narration and the episode export, then submit voice to regenerate narration.
+        Edit one shot's narration, retaining video and the previous preview. Clear only its voice,
+        then submit edit to regenerate narration and replace the export.
         """
         body = NarrationUpdate(narration=narration)
-        project = service.update_narration(await project_id(), episode_number, shot_id, body.narration)
-        shot = next(s for e in project.episodes for s in e.shots if s.id == shot_id)
+        async with project_lock:
+            project = service.update_narration(await project_id(), episode_number, shot_id, body.narration)
+            await sessions.update_session(session_id, voiceover=project.brief.voiceover,
+                                          delivery=project.brief.delivery.model_dump())
+        shot = next(s for s in service.episode(project, episode_number).shots if s.id == shot_id)
         return {"project_id": project.id, "shot_id": shot.id, "narration": shot.narration,
                 "narration_timing": shot.narration_timing}
+
+    @tool
+    async def update_episode_narration(episode_number: int, shots: list[dict],
+                                       subtitles: Literal["zh", "en", "bilingual", "none"] | None = None):
+        """为已有视频逐镜增加或修改旁白。shots 每项包含 shot_id、narration。
+        inspect_project 获取实际镜头 ID；一次保存，保留素材、视频、镜头顺序和费用。
+        非原声项目自动开启后期配音；subtitles 是项目级字幕设置。
+        随后 submit_production(stage="edit", episode_numbers=[目标集], reexport=True)，
+        后台补齐配音并重新合成，不生成新视频。文本保存不代表配音或导出完成。
+        Edit narration on the current project, retaining footage; then submit edit to synthesize
+        missing narration and reexport. Each shots item contains shot_id and narration.
+        """
+        body = EpisodeNarrationUpdate(shots=shots, subtitles=subtitles)
+        async with project_lock:
+            project = service.update_episode_narration(await project_id(), episode_number, body)
+            await sessions.update_session(session_id, voiceover=project.brief.voiceover,
+                                          delivery=project.brief.delivery.model_dump())
+        episode = service.episode(project, episode_number)
+        ids = {item.shot_id for item in body.shots}
+        return {"project_id": project.id, "episode_number": episode_number,
+                "voiceover": project.brief.voiceover, "subtitles": project.brief.delivery.subtitles,
+                "shots": [{"shot_id": s.id, "narration": s.narration, "narration_timing": s.narration_timing}
+                          for s in episode.shots if s.id in ids],
+                "notice": "旁白文本已保存；请提交 edit 重新配音合成，已有视频片段保留。"}
+
+    @tool
+    async def inspect_narration_voices():
+        """查看原项目的配音配置、已配置音色与语速/音调/音量/风格指令能力。
+        自然语言改声音时先调用；只能选实际返回的音色编号，不能虚构音色或保证试听效果。
+        List configured narration voices and supported controls before changing the current voice.
+        """
+        return service.narration_voices(await project_id())
+
+    @tool
+    async def configure_narration_voice(voice_id: str | None = None, model_code: str | None = None,
+                                        speed: float | None = None, pitch: int | None = None,
+                                        vol: float | None = None, instructions: str | None = None,
+                                        regenerate: bool = False, preserve_original_audio: bool | None = None):
+        """在原项目修改旁白声音，保留台词、视频和修改前成片。先 inspect_narration_voices。
+        自然语言“低沉一些”可降低 pitch（半音），慢一点可降低 speed（0.5–2，1为正常）。
+        vol 是线性音量；instructions 仅用于返回支持风格指令的模型。
+        默认保留镜头音乐与环境声。只有用户明确要求去掉原音/背景音乐时，
+        preserve_original_audio=False；恢复原音设 True。仅改混音不重生成配音。
+        不保证降调能实现沙哑质感。用户明确要求重新配音时 regenerate=True；
+        已有配音会按需清除，结果待核实的提交不可覆盖。配置是全项目旁白设置。
+        保存后必须 submit_production(stage="edit", reexport=True, episode_numbers=[目标集])，
+        补齐配音并合成，不能 create_project 或重写剧本。配置保存不代表已导出。
+        Change narration voice settings within the current project, then submit edit to reexport.
+        """
+        values = {key: value for key, value in {
+            "voice_id": voice_id, "model_code": model_code, "speed": speed, "pitch": pitch,
+            "vol": vol, "instructions": instructions,
+            "preserve_original_audio": preserve_original_audio}.items() if value is not None}
+        body = NarrationVoiceUpdate(**values, regenerate=regenerate)
+        async with project_lock:
+            project = service.configure_narration_voice(await project_id(), body)
+            await sessions.update_session(session_id, voice_id=project.brief.voice_id,
+                model_overrides=project.brief.model_overrides)
+        return {**service.narration_voices(project.id),
+                "notice": "声音配置已保存，原视频与台词保留；请提交 edit 重新配音合成。"}
 
     @tool
     async def recheck_native_dialogue(episode_number: int, shot_id: str):
@@ -323,6 +420,6 @@ def production_tools(runtime, session_id):
         return render(f"production/{templates[kind]}.md", request=request,
                       context=json.dumps(context, ensure_ascii=False))
 
-    return [create_project, inspect_project, cancel_production, submit_production, confirm_production, revise_script,
-            update_narration, recheck_native_dialogue, postprocess_media, remember_preference, recall_memory, save_production_note, read_production_notes,
+    return [list_session_projects, switch_session_project, create_project, inspect_project, cancel_production, submit_production, confirm_production, revise_script,
+            update_narration, update_episode_narration, inspect_narration_voices, configure_narration_voice, recheck_native_dialogue, postprocess_media, remember_preference, recall_memory, save_production_note, read_production_notes,
             production_guidance, internet_search]

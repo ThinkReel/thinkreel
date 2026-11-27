@@ -7,9 +7,18 @@ from app.server.request.chat_request import ChatRequest, SessionCreate, SessionU
 from app.server.routes.parameters import ResourceId
 from app.persistence.local_store import Conflict
 from app.domain import chat_commands
+from app.server.request.chat_request import ProjectSwitch
 
 
 def register(router, service, chat):
+    @router.post("/api/sessions/{id}/projects", summary="查询会话内项目列表")
+    async def session_projects(id: ResourceId):
+        return await chat.session_projects.list(id)
+
+    @router.post("/api/sessions/{id}/projects/switch", summary="切回会话内已有项目")
+    async def switch_project(id: ResourceId, body: ProjectSwitch):
+        return await chat.switch_project(id, body.project_id)
+
     @router.post(
         "/api/models",
         summary="查询模型目录",
@@ -106,7 +115,7 @@ def register(router, service, chat):
     @router.post(
         "/api/sessions/{id}/actions",
         summary="执行制作确认",
-        description="确认剧本、素材、分镜或继续制作，返回 action_notice；操作单独存档，不追加聊天消息。",
+        description="确认剧本、素材、分镜或继续制作；assets_confirm 携带 AssetIds 一次确认指定素材。返回 action_notice；操作单独存档，不追加聊天消息。",
     )
     async def action(id: ResourceId, body: ChatAction):
         return await chat.action(id, chat_commands.ChatAction.model_validate(body.model_dump()))

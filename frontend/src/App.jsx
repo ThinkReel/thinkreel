@@ -17,6 +17,7 @@ import ShotRecovery from "./components/ShotRecovery";
 import ResizableWorkspace from "./components/ResizableWorkspace";
 import { currentJob } from "./productionJobs";
 import { scriptWaitNotice } from "./productionProgress";
+import SessionProjects from "./components/SessionProjects";
 
 export default function App() {
   const language = useSyncExternalStore(subscribeLanguage, getLanguage);
@@ -143,6 +144,8 @@ export default function App() {
       {hasProject && <section className="production-pane" aria-label={t("制作项目")}>
         <div className="pane-heading"><div><span className="pane-symbol">▦</span><b>{t("制作项目")}</b></div>
           <span>{t("查看素材 · 确认分镜 · 制作成片")}</span></div>
+        <SessionProjects projects={studio.snapshot.projects} current={studio.snapshot.project.id}
+          busy={studio.busy} onSwitch={studio.switchProject} />
         <div className="production-workspace" ref={production}><div className="inner">
           <ProductionResults key={studio.snapshot.project.id} snapshot={studio.snapshot}
             api={studio.api} action={studio.action} updateNarration={studio.updateNarration}

@@ -157,7 +157,7 @@ class NarrationOperations:
             raise Pending("自动优化正在继续，修复进度已保存，无需再次点击")
 
     def voice_fingerprint(self, project, shot):
-        model_id, spec = self.settings.choose("speech", project.brief)
+        model_id, spec = self.narration_spec(project.brief)
         content = {"narration": shot.narration, "model_id": model_id, "model": spec.model,
                    "voice_id": project.brief.voice_id or spec.voice_id,
                    "voice_setting": spec.voice_setting.model_dump(),

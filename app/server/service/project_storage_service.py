@@ -70,6 +70,10 @@ class ProjectStorageService:
             kind = row["kind"]
             if kind == "candidate":
                 project["candidates"].append(value)
+            elif kind == "narration_voice":
+                project["brief"]["narration_voice"] = value
+            elif kind == "audio_mix":
+                project["brief"]["preserve_original_audio"] = value["preserve_original_audio"]
             elif kind == "script_draft":
                 project["script_draft"] = value
             elif kind == "script_revisions":
@@ -145,8 +149,13 @@ class ProjectStorageService:
             envelope, blobs = self.contents.pack(source, force=len(canonical(source)) > 16 * 1024)
             records.extend(blobs)
         brief.pop("budget_cny")
+        narration_voice = brief.pop("narration_voice", {})
+        preserve_original_audio = brief.pop("preserve_original_audio", True)
         root = dict(id=pid, revision=body["revision"], mode=body["mode"],
-                    budget_micro_cny=micro_cny(body["brief"]["budget_cny"]),
+                    # Keep legacy SQL's budget >= reserved constraint compatible.
+                    # This column is no longer a spending limit.
+                    budget_micro_cny=max(micro_cny(body["brief"]["budget_cny"]),
+                                         micro_cny(body["reserved_cny"])),
                     reserved_micro_cny=micro_cny(body["reserved_cny"]),
                     selected_script=body["selected_script"], **brief,
                     source=envelope.get("inline"), source_blob_id=envelope.get("blob_id"),
@@ -170,6 +179,10 @@ class ProjectStorageService:
 
         for index, candidate in enumerate(body["candidates"]):
             component("candidate", candidate["id"], {**candidate, "_position": index})
+        if any(value is not None for value in narration_voice.values()):
+            component("narration_voice", "current", narration_voice)
+        if not preserve_original_audio:
+            component("audio_mix", "current", {"preserve_original_audio": False})
         if body.get("script_draft"):
             component("script_draft", "current", body["script_draft"])
         if body.get("script_revisions"):

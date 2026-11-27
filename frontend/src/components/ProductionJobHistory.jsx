@@ -6,7 +6,7 @@
 import { t } from "../i18n.js";
 
 import React from "react";
-import { isActiveJob, latestStep, stageLabels, jobStage } from "../productionProgress";
+import { completedJobResult, isActiveJob, latestStep, stageLabels, jobStage } from "../productionProgress";
 import { orderedJobs, failureSummary, historicalShots, openHistoricalShots } from "../productionJobs";
 import { MediaPreview } from "./MediaPreview";
 
@@ -15,14 +15,15 @@ const statuses = { succeeded: "本轮已完成", failed: "制作失败", cancell
 function JobResult({ job, project, api, onError, onRecover, latest = false }) {
   const at = job.updated_at || job.created_at;
   const shots = jobStage(job) === "video" ? historicalShots(project, job) : [];
+  const completed = latest && job.status === "succeeded" ? completedJobResult(job, project) : null;
   return <article className={`job${latest ? " latest-job" : ""} ${job.status}`} aria-label={latest ? t("最新任务结果") : t("历史任务结果")}>
     <div className="job-result-head">
-      <span>{stageLabels[job.stage] || t("制作任务")}<span className={`job-status ${job.status}`}>{t(statuses[job.status])}</span>
+      <span>{t(stageLabels[job.stage] || "制作任务")}<span className={`job-status ${job.status}`}>{completed?.label || t(statuses[job.status])}</span>
         {!!job.episode_numbers?.length && t(" · 第 {0} 集", [job.episode_numbers.join("、")])}</span>
       {at && <time dateTime={at}>{new Date(at).toLocaleString("zh-CN", { hour12: false })}</time>}
     </div>
     {latest && <span className="job-current-label">{t("最新结果")}</span>}
-    {job.status === "succeeded" && !!job.events?.length && <p className="job-step">{latestStep(job)}</p>}
+    {job.status === "succeeded" && <p className="job-step">{latestStep(job, latest ? project : undefined)}</p>}
     {job.status === "failed" && <p className="error">{failureSummary(job, project)}</p>}
     {job.error_id && <p className="muted">{t("问题编号：")}{job.error_id}</p>}
     {onRecover && shots.length > 0 && <div className="actions">
