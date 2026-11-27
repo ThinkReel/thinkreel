@@ -18,6 +18,14 @@ ThinkReel 是一个可自行部署的 AI 视频制作工作室。你决定故事
 
 ## 演示
 
+### 实际成片：三日凌空
+
+「三日凌空（含旁白版）」由 ThinkReel 实际制作：6 个镜头合成为 60 秒竖屏短片，包含中文旁白、原声与中英双语字幕。下方可直接播放完整成片；展示版本压缩至约 9 MB，保留完整内容。
+
+https://github.com/user-attachments/assets/b5f71a68-4e9b-4bc5-a37c-8a46c2b939fe
+
+### 制作流程动画
+
 [![ThinkReel 制作流程动画：分镜环节预览，点击查看完整演示](docs/assets/workflow-preview.gif)](docs/demo/workflow.mp4)
 
 **[下载 120 秒演示视频](docs/demo/workflow.mp4)** · **[交互播放器源码](docs/demo/index.html)** · **[中文字幕](docs/demo/workflow.zh.srt)**

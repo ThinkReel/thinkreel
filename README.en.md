@@ -18,6 +18,14 @@ The public version uses **[AGPL-3.0-only](LICENSE)**. A separate **[commercial l
 
 ## Demo
 
+### Actual film: Three Suns
+
+**“三日凌空（含旁白版）” (Three Suns, with narration)** was produced with ThinkReel: six shots composed into a 60-second portrait film with Chinese narration, original audio and Chinese–English subtitles. Play the complete film below. This version is compressed to approximately 9 MB with the full content preserved.
+
+https://github.com/user-attachments/assets/b5f71a68-4e9b-4bc5-a37c-8a46c2b939fe
+
+### Workflow animation
+
 [![ThinkReel English storyboard animation; click for the full workflow demo](docs/assets/workflow-preview-en.gif)](docs/demo/workflow.en.mp4)
 
 **[Download the 120-second English demo](docs/demo/workflow.en.mp4)** · **[English player source](docs/demo/index.en.html)** · **[English subtitles](docs/demo/workflow.en.srt)**
