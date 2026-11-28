@@ -235,6 +235,14 @@ If you are learning about AI agents, designing LLM applications, or turning an i
 
 **Knowledge Planet: learn through tutorials and discussion.** Join **AI短剧实验室** (AI Short Drama Lab) to access related tutorials and ask questions about tutorial exercises, agent development and AI video production. The community host answers questions and participates in discussions. Bring your use case, what you have tried and the specific issue you encountered; share your own experience as well.
 
+**Join AI短剧实验室 on Knowledge Planet to receive the complete “Short Video Agent in Practice: From an Idea to a Finished Film” course materials.** The Chinese-language package includes a course overview and contents, 12 separate PDFs with ThinkReel watermarks, and accompanying code exercises and production record templates. Topics progress from scripts, characters, storyboards and multimodal production to agent tool development, task recovery and studio delivery.
+
+The images below show the current course overview and complete contents. Click either image for the full-resolution version; use the Knowledge Planet QR code above to join.
+
+| Course overview (Chinese) | Complete twelve-chapter contents (Chinese) |
+| :---: | :---: |
+| <a href="docs/assets/course-overview.png"><img src="docs/assets/course-overview.png" alt="ThinkReel short video agent course overview: learning outcomes, audience and practice path" width="360" /></a> | <a href="docs/assets/course-contents.png"><img src="docs/assets/course-contents.png" alt="Complete twelve-chapter ThinkReel course contents with deliverables and page counts" width="360" /></a> |
+
 You can also contact the community host on Knowledge Planet to discuss commercial licensing, project partnerships and other commercial opportunities.
 
 Report project bugs and suggest features through [GitHub Issues](https://github.com/ThinkReel/thinkreel/issues). Code and documentation improvements are welcome through pull requests.

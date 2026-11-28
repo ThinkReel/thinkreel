@@ -1,0 +1,48 @@
+# Isolated offline demo: local persistence and artificial models; no paid calls.
+config_store:
+  source: yaml
+default_models:
+  text: deepseek
+  image: seedream-5-flash
+  video: minimax-h3
+  speech: minimax-speech
+persistence:
+  metadata: sqlite
+  content: sqlite
+  cache: local
+  media:
+    provider: local
+models:
+  deepseek:
+    kind: text
+    provider: openai
+    model: teaching-mock-text
+    base_url: https://example.test
+    key_env: COURSE_UNUSED_KEY
+    unit_price: 8
+  seedream-5-flash:
+    kind: image
+    provider: seedream
+    model: teaching-mock-image
+    base_url: https://example.test
+    key_env: COURSE_UNUSED_KEY
+    unit_price: 0.12
+    image_size: 2K
+  minimax-h3:
+    kind: video
+    provider: minimax-video
+    model: teaching-mock-video
+    base_url: https://example.test
+    key_env: COURSE_UNUSED_KEY
+    unit_price: 0.5
+    durations: [5, 10]
+    resolutions: [768P]
+    reference_mode: first_frame
+    native_audio: true
+  minimax-speech:
+    kind: speech
+    provider: minimax
+    model: teaching-mock-speech
+    base_url: https://example.test
+    key_env: COURSE_UNUSED_KEY
+    unit_price: 0.4

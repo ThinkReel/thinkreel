@@ -234,6 +234,14 @@ flowchart TD
 
 **知识星球：带着问题学习，在交流中推进项目。** 加入「AI短剧实验室」可领取相关教程，围绕教程实践、Agent 开发和 AI 视频制作提出问题；星主会解答并参与交流。欢迎带上你的使用场景、尝试过程和遇到的具体问题，一起讨论实现方案与架构取舍，也欢迎分享自己的实践经验。
 
+**加入知识星球「AI短剧实验室」，可领取《短视频 Agent 实战：从一句创意到完整成片》完整教程资料。** 包含课程概要与目录、12 章带 ThinkReel 水印的独立 PDF，以及配套代码实验与记录模板。课程从剧本、角色、分镜与多模态制作，延伸到 Agent 工具开发、任务恢复和工作室交付。
+
+下方为当前教材的概要与完整课程目录，点击图片可查看清晰原图；扫码加入入口见上方知识星球二维码。
+
+| 课程概要 | 十二章课程目录 |
+| :---: | :---: |
+| <a href="docs/assets/course-overview.png"><img src="docs/assets/course-overview.png" alt="ThinkReel 短视频 Agent 实战教程概要：学习目标、适合人群与实践路径" width="360" /></a> | <a href="docs/assets/course-contents.png"><img src="docs/assets/course-contents.png" alt="ThinkReel 短视频 Agent 实战教程十二章完整目录、交付物与篇幅" width="360" /></a> |
+
 商业授权、项目合作与其他商业化需求，也欢迎在知识星球中与星主沟通。
 
 项目缺陷与功能建议欢迎提交 [GitHub Issue](https://github.com/ThinkReel/thinkreel/issues)，代码与文档改进欢迎提交 PR。

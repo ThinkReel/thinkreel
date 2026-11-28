@@ -44,3 +44,17 @@ provided for the project README. `knowledge-planet-qr.png` crops the complete QR
 code and surrounding margin from the invitation card for equal-width display.
 The QR patterns and center logos are preserved; the full invitation card remains
 available in this directory.
+
+## Course preview / 教程资料预览
+
+`course-overview.png` and `course-contents.png` are full-page captures of pages 1
+and 2 of the current `docs/course/pdf/ThinkReel-00-overview-and-contents.pdf`,
+rendered at three times the PDF page dimensions. They preserve the real Chinese
+course text, twelve-chapter contents and ThinkReel watermarks. Both READMEs use
+the same images in the Knowledge Planet section, with links to the original
+resolution. The full course PDFs and local experiments remain in the local
+course directory; these two previews are formal README assets.
+
+两张图片分别来自当前教材的概要介绍与十二章目录，保留完整页面和 ThinkReel
+水印；点击 README 中的缩略图可查看清晰原图。教材更新后应从最新导读 PDF
+重新导出两张预览，不能继续展示过期文案或篇幅。

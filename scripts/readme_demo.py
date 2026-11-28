@@ -10,6 +10,7 @@ import argparse
 from contextlib import asynccontextmanager
 from pathlib import Path
 import tempfile
+from unittest.mock import patch
 
 import uvicorn
 
@@ -38,8 +39,9 @@ def main():
     root = Path(__file__).resolve().parents[1]
     temporary_root = root / "data/tmp"
     temporary_root.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="readme-demo-", dir=temporary_root) as directory:
-        settings = Settings(data_dir=directory, mode="mock", config=root / "config/studio.yaml")
+    with tempfile.TemporaryDirectory(prefix="readme-demo-", dir=temporary_root) as directory, \
+            patch.dict("os.environ", {"LOG_FILE": str(Path(directory) / "logs/app.log")}):
+        settings = Settings(data_dir=directory, mode="mock", config=root / "examples/mock-studio.yaml")
         settings.api_token = ""
         app = create_app(settings)
         original_lifespan = app.router.lifespan_context
