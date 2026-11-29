@@ -177,10 +177,15 @@ class ProductionPreflightOperations:
         Allow submission only after checking all target episodes; shots being queried bypass this
         workflow.
         """
+        # Check every selected episode before the first paid review or audio call.
+        for episode, targets in selections:
+            self.require_quality_text_results(project, episode, targets)
+            self.require_narration_text_results(project, episode, targets)
         errors = []
         for episode, targets in selections:
             if not targets:
                 continue
+            await self.prepare_narrations(project, episode, targets, job)
             await self.prepare_reference_capabilities(project, episode, targets, job)
             reusable = all(s.preflight.get("status") == "passed" and
                            s.preflight.get("fingerprint") == self.preflight_fingerprint(project, episode, s)
@@ -299,12 +304,13 @@ class ProductionPreflightOperations:
             optimization = episode.storyboard_draft.get("quality_optimization", {})
             if (optimization.get("status") == "paused"
                     and optimization.get("fingerprint") == self.quality_optimization_fingerprint(project, episode)):
+                message = self.quality_pause_message(optimization)
                 for shot in targets:
                     if shot.preflight["status"] == "blocked":
                         shot.preflight["optimization"] = {
-                            "status": "paused", "message": optimization["message"]}
+                            "status": "paused", "message": message}
                         shot.preflight["remedies"] = [
-                            {"action": "optimize", "label": "继续自动优化", "description": optimization["message"]}]
+                            {"action": "optimize", "label": "继续自动优化", "description": message}]
             await run_io(self.save, project)
         if errors:
             if strict:

@@ -11,7 +11,11 @@ import math
 import hashlib
 import json
 
-from app.domain.narration import AUDIO_TOLERANCE_SECONDS, TOKENS, estimate_narration, voice_window
+from app.domain.errors import Pending, TextSubmissionUnconfirmed
+from app.domain.narration import (
+    AUDIO_TOLERANCE_SECONDS, TOKENS, estimate_narration, narration_budget, needs_voice, revision_seconds,
+    voice_window,
+)
 from app.prompt import production as prompts
 from app.server.service.async_io import run_io
 from app.server.service.storyboard_capability_service import ReferenceCapabilityError
@@ -20,6 +24,268 @@ logger = logging.getLogger(__name__)
 
 
 class NarrationOperations:
+    NARRATION_REPAIR_VERSION = 4
+
+    def narration_repair_fingerprint(self, project, shot):
+        content = {"voice": self.voice_fingerprint(project, shot), "window": float(voice_window(shot)),
+                   "measured_seconds": shot.voice.get("seconds")}
+        return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
+
+    async def repair_narration_timing(self, project, episode, targets, job, confirmed_failed_ids=()):
+        """先修复实测超时；失败输入留断点，未知提交不重发，画面复查仍独立执行。"""
+        changed = set()
+        for shot in targets:
+            window = voice_window(shot)
+            failed_retry = (shot.id in confirmed_failed_ids and shot.remote.get("status") == "failed"
+                            and shot.remote.get("checked_at"))
+            if (not needs_voice(shot, project.brief) or shot.clip or (shot.remote and not failed_retry)
+                    or any(line.source == "native" for line in (shot.speech_plan or []))
+                    or shot.voice.get("status") in {"submitting", "failed"}):
+                continue
+            if (shot.voice.get("input_fingerprint")
+                    and shot.voice["input_fingerprint"] != self.voice_fingerprint(project, shot)):
+                continue
+            measured = shot.voice.get("seconds")
+            if measured is not None and math.isfinite(measured) and measured > 0:
+                needs_repair = measured > window + AUDIO_TOLERANCE_SECONDS
+            else:
+                needs_repair = (shot.voice.get("duration_status") == "over"
+                                or estimate_narration(shot.narration, window)["estimate_status"] == "over")
+            if not needs_repair:
+                continue
+            if shot.narration_timing.get("revision_status") == "submitting" and not shot.narration_timing.get(
+                    "automatic_repair"):
+                raise TextSubmissionUnconfirmed("原旁白修订结果待核实；核实前不会另起修订")
+            for key, cache in project.text_cache.items():
+                index = cache.get("billing", {}).get("entry_index")
+                if (cache.get("status") == "submitting" and isinstance(index, int)
+                        and 0 <= index < len(project.ledger)
+                        and project.ledger[index].get("purpose") == "text:NarrationRevision"):
+                    scope = cache.get("scope")
+                    if not scope:
+                        owners = [(e.script.number, s.id) for e in project.episodes for s in e.shots
+                                  if s.narration_timing.get("automatic_repair", {}).get("pending_input_key") == key]
+                        if len(owners) == 1:
+                            scope = {"episode_number": owners[0][0], "shot_id": owners[0][1]}
+                    if scope and (scope.get("episode_number"), scope.get("shot_id")) != (
+                            episode.script.number, shot.id):
+                        continue
+                    # Unscoped legacy requests cannot safely be attributed to a different shot.
+                    raise TextSubmissionUnconfirmed("已有旁白修订结果待核实；核实前不会另起付费修订")
+            initial_prompt = prompts.narration_revision_prompt(project, episode, shot)
+            initial_keys = {hashlib.sha256((p + prompts.NarrationRevision.__name__).encode()).hexdigest()
+                            for p in prompts.legacy_prompt_variants(initial_prompt, prompts.NarrationRevision)}
+            if any(key in initial_keys and cache.get("status") == "submitting"
+                   for key, cache in project.text_cache.items()):
+                raise TextSubmissionUnconfirmed("原旁白修订调用待核实；核实前不会重复付费提交")
+            fingerprint = self.narration_repair_fingerprint(project, shot)
+            state = shot.narration_timing.get("automatic_repair", {})
+            if (state.get("input_fingerprint") != fingerprint
+                    or state.get("version") != self.NARRATION_REPAIR_VERSION):
+                previous = dict(state)
+                state = {"version": self.NARRATION_REPAIR_VERSION,
+                         "input_fingerprint": fingerprint, "attempts": 0, "feedback": ""}
+                # A strategy upgrade may retry known rejected output, but must first consume
+                # a complete receipt left between receiving and applying the last revision.
+                if previous.get("input_fingerprint") == fingerprint:
+                    state["feedback"] = previous.get("feedback", "")
+                    state["pending_input_key"] = previous.get("pending_input_key")
+                    # Older validation rejected usable text solely because the original
+                    # paragraph had more pauses. Recover only the exact last rejected
+                    # response belonging to this shot and unchanged repair input.
+                    rejected = previous.get("feedback", "").partition("上一版：")[2]
+                    if rejected and not state["pending_input_key"]:
+                        for key, cache in reversed(list(project.text_cache.items())):
+                            if (cache.get("status") == "ready"
+                                    and cache.get("scope") == {"episode_number": episode.script.number,
+                                                              "shot_id": shot.id}
+                                    and cache.get("result", {}).get("narration", "").strip() == rejected):
+                                state["pending_input_key"] = key
+                                break
+                if previous:
+                    shot.narration_timing["previous_repair"] = previous
+                shot.narration_timing["automatic_repair"] = state
+            pending = state.get("pending_input_key")
+            if pending and project.text_cache.get(pending, {}).get("status") == "submitting":
+                raise TextSubmissionUnconfirmed("旁白修订结果待核实；核实前不会重复提交")
+            while state["attempts"] < 2:
+                original, old_voice = shot.narration, dict(shot.voice)
+                shot.narration_timing.setdefault("original_narration", original)
+                shot.narration_timing.setdefault("original_voice", old_voice)
+                target = window * 0.8
+                budget = narration_budget(original, target, old_voice.get("seconds"))
+                limit = budget["max_units"]
+                prompt = prompts.narration_revision_prompt(
+                    project, episode, shot, target, feedback=state["feedback"])
+                receipt = state.get("pending_input_key")
+                reusable = project.text_cache.get(receipt, {}).get("status") in {"received", "ready", "invalid"}
+                if not reusable:
+                    state["pending_input_key"] = hashlib.sha256(
+                        (prompt + prompts.NarrationRevision.__name__).encode()).hexdigest()
+                await run_io(self.save, project)
+                await run_io(self.checkpoint, job,
+                             f"第 {episode.script.number} 集镜头 {shot.order}：按实测语速压缩旁白并复测")
+                tokens = list(TOKENS.finditer(original))
+                mock = original[:tokens[min(limit, len(tokens)) - 1].end()] if tokens else original
+                try:
+                    result = (await self.cached_text_result(project, receipt, prompts.NarrationRevision)
+                              if reusable else await self.text(
+                                  project, prompt, prompts.NarrationRevision, {"narration": mock}))
+                except (Pending, TextSubmissionUnconfirmed):
+                    raise
+                except Exception as error:
+                    self.failure_message(project, error, shot_id=shot.id, stage="narration_revision")
+                    # Unknown provider outcomes remain pending; received failures are not blindly retried.
+                    state.update(attempts=2, feedback="旁白修订失败，原文与调用结果已保留")
+                    shot.narration_timing.update(revision_status="review", revision_note=state["feedback"])
+                    await run_io(self.save, project)
+                    break
+                state.update(attempts=state["attempts"] + (0 if reusable else 1), pending_input_key=None)
+                revised = result.narration.strip()
+                revised_estimate = estimate_narration(revised, window)
+                matching_audio = old_voice.get("input_fingerprint") == self.voice_fingerprint(project, shot)
+                predicted = revision_seconds(original, revised, old_voice.get("seconds") if matching_audio else None)
+                # The prompt's unit budget is a compression target, not evidence of
+                # overflow. Evaluate pauses in the returned text, then measure TTS.
+                # Keep headroom; measured audio remains the final acceptance gate.
+                if not revised or revised == original or predicted > window * 0.95:
+                    state["feedback"] = (
+                        f"上一版为 {revised_estimate['spoken_units']} 发音单位，"
+                        f"保守时长 {predicted:.2f} 秒；请压至 {limit} 单位、{target:.2f} 秒以内，"
+                        "保留关键事实，删除重复修饰，不返回原文。上一版：" + revised)
+                    shot.narration_timing.update(
+                        revision_status="review",
+                        revision_note=f"返回的旁白仍超长或未改变，尚未应用；系统正在按 {limit} 单位上限重新压缩。")
+                    await run_io(self.save, project)
+                    continue
+                shot.narration = revised
+                changed.add(shot.id)
+                self.sync_voice_plan(shot)
+                shot.narration_timing = {
+                    **revised_estimate,
+                    "original_narration": shot.narration_timing.get("original_narration", original),
+                    "original_voice": shot.narration_timing.get("original_voice", old_voice),
+                    "revision_status": "revised", "revision_round": state["attempts"],
+                    "automatic_repair": state}
+                shot.voice = {}
+                shot.preflight = {}
+                episode.preflight = {}
+                episode.output = {}
+                await run_io(self.save, project)
+                try:
+                    await self.prepare_voice_timing(project, shot)
+                except Exception as error:
+                    shot.narration_timing["audio_issue"] = {
+                        "fingerprint": self.voice_fingerprint(project, shot),
+                        "message": self.failure_message(project, error, shot_id=shot.id, stage="voice")}
+                    state["input_fingerprint"] = self.narration_repair_fingerprint(project, shot)
+                    state["feedback"] = f"新配音实测 {shot.voice.get('seconds', '未知')} 秒，可用 {window:.2f} 秒"
+                    await run_io(self.save, project)
+                    if shot.voice.get("duration_status") == "over" and shot.voice.get("status") == "ready":
+                        continue
+                    # A transport/media failure is not evidence that the revised text needs shortening.
+                    state["attempts"] = 2
+                    await run_io(self.save, project)
+                    break
+                shot.narration_timing.pop("audio_issue", None)
+                state["status"] = "repaired"
+                await run_io(self.save, project)
+                break
+            if state["attempts"] >= 2 and (
+                    shot.voice.get("duration_status") == "over"
+                    or shot.narration_timing.get("revision_status") == "review"):
+                shot.narration_timing.update(
+                    revision_status="review",
+                    revision_note="本轮旁白自动压缩未通过验收，原文与配音已保留。"
+                                  "请修改本镜旁白后继续；重复点击不会重复调用同一失败输入。")
+                state["status"] = "needs_edit"
+                await run_io(self.save, project)
+        return changed
+
+    def require_narration_repairs_ready(self, targets):
+        """Stop exhausted audio repairs before paying to revise unrelated visual fields."""
+        blocked = [s for s in targets
+                   if (s.voice.get("duration_status") == "over"
+                       or s.narration_timing.get("revision_status") == "review"
+                       and estimate_narration(s.narration, voice_window(s))["estimate_status"] == "over")
+                   and s.narration_timing.get("automatic_repair", {}).get("version") == self.NARRATION_REPAIR_VERSION
+                   and s.narration_timing["automatic_repair"].get("attempts", 0) >= 2]
+        if blocked:
+            raise ValueError("镜头 " + "、".join(str(s.order) for s in blocked)
+                             + " 的旁白自动压缩仍未通过验收；已保留修改进度，请修改对应旁白后继续")
+
+    def require_narration_text_results(self, project, episode, targets):
+        """Check every selected episode before spending on the first one's audio."""
+        eligible = [s for s in targets if needs_voice(s, project.brief) and not s.clip and not s.remote
+                    and not any(line.source == "native" for line in (s.speech_plan or []))]
+        if not eligible:
+            return []
+        # Catch narration requests before generating any other audio in this selection.
+        ids = {s.id for s in eligible}
+        for cache in project.text_cache.values():
+            index = cache.get("billing", {}).get("entry_index")
+            if (cache.get("status") == "submitting" and isinstance(index, int)
+                    and 0 <= index < len(project.ledger)
+                    and project.ledger[index].get("purpose") == "text:NarrationRevision"):
+                scope = cache.get("scope")
+                if not scope or (scope.get("episode_number") == episode.script.number
+                                 and scope.get("shot_id") in ids):
+                    raise TextSubmissionUnconfirmed("已有旁白修订结果待核实；核实前不会另起付费配音")
+        for shot in eligible:
+            if shot.voice.get("status") == "submitting":
+                raise TextSubmissionUnconfirmed("配音提交结果待核实；核实前不会另起付费配音")
+            if (shot.narration_timing.get("revision_status") == "submitting"
+                    or project.text_cache.get(shot.narration_timing.get(
+                        "automatic_repair", {}).get("pending_input_key"), {}).get("status") == "submitting"):
+                raise TextSubmissionUnconfirmed("原旁白修订结果待核实；核实前不会另起付费配音")
+        return eligible
+
+    async def prepare_narrations(self, project, episode, targets, job):
+        """Prepare narration before video checks; known overflow stays inside the repair loop."""
+        self.require_quality_text_results(project, episode, targets)
+        eligible = self.require_narration_text_results(project, episode, targets)
+        # A saved visual patch must be applied against its original narration first.
+        key = self.quality_text_key(project, episode)
+        if project.text_cache.get(key, {}).get("status") in {"received", "ready"}:
+            return
+        for shot in eligible:
+            shot.narration_timing["preparation_status"] = "preparing"
+            await run_io(self.save, project)
+            await run_io(self.checkpoint, job,
+                         f"第 {episode.script.number} 集镜头 {shot.order}：提前准备旁白与配音")
+            try:
+                # Compress obvious overflow before spending on its first recording.
+                await self.repair_narration_timing(project, episode, [shot], job)
+                self.require_narration_repairs_ready([shot])
+                try:
+                    await self.prepare_voice_timing(project, shot)
+                except ValueError:
+                    if shot.voice.get("status") != "ready" or shot.voice.get("duration_status") != "over":
+                        raise
+                    # Measured overflow can occur even when the text estimate fits.
+                    await self.repair_narration_timing(project, episode, [shot], job)
+                    self.require_narration_repairs_ready([shot])
+                    await self.prepare_voice_timing(project, shot)
+            except TextSubmissionUnconfirmed:
+                shot.narration_timing["preparation_status"] = "review"
+                await run_io(self.save, project)
+                raise
+            except ValueError:
+                shot.narration_timing["preparation_status"] = "review"
+                await run_io(self.save, project)
+                if shot.narration_timing.get("automatic_repair", {}).get("status") != "needs_edit":
+                    raise
+                await run_io(self.checkpoint, job,
+                             f"镜头 {shot.order} 旁白仍需调整，原稿已保留；继续准备其他镜头")
+                continue
+            except Exception:
+                shot.narration_timing["preparation_status"] = "review"
+                await run_io(self.save, project)
+                raise
+            shot.narration_timing["preparation_status"] = "ready"
+            shot.narration_timing.pop("audio_issue", None)
+            await run_io(self.save, project)
+
     async def optimize_quality(self, project, job, numbers):
         """显式优化入口；局部修复声音及未提交分镜，复查通过后继续。
 
@@ -27,6 +293,11 @@ class NarrationOperations:
         continue after rechecks pass.
         """
         job = {**job, "_quality_structural_repair": True}
+        for number in numbers:
+            episode = self.episode(project, number)
+            self.require_quality_text_results(
+                project, episode, [s for s in episode.shots if not s.clip and not s.remote])
+            self.require_narration_text_results(project, episode, episode.shots)
         for number in numbers:
             episode = self.episode(project, number)
             needs_preflight_repair = any(s.preflight.get("status") == "blocked"
@@ -47,73 +318,6 @@ class NarrationOperations:
                     await self.audit_native_dialogue(project, shot)
                     if previous != shot.dialogue_check:
                         episode.output = {}
-                needs = shot.voice.get("duration_status") == "over" or (
-                    shot.preflight.get("status") == "blocked" and shot.narration
-                    and estimate_narration(shot.narration, shot.duration)["estimate_status"] == "over")
-                if not needs:
-                    continue
-                if shot.speech_plan and any(line.source == "native" for line in shot.speech_plan):
-                    await run_io(self.checkpoint, job, f"镜头 {shot.order}：原生对白原文固定，请调整剧本或台词时间窗后重新审阅")
-                    continue
-                if not project.brief.voiceover and (shot.clip or shot.remote):
-                    await run_io(self.checkpoint, job, f"镜头 {shot.order}：原生对白已进入生成，调整对白须制作新版本")
-                    continue
-                if shot.voice.get("status") in {"submitting", "failed"}:
-                    await run_io(self.checkpoint, job, f"镜头 {shot.order}：配音状态待核实，已保留修复建议")
-                    continue
-                for attempt in range(2):
-                    original, old_voice = shot.narration, dict(shot.voice)
-                    measured = old_voice.get("seconds", shot.duration)
-                    target = min(shot.duration * 0.75, shot.duration * shot.duration / max(measured, 0.1) * 0.75)
-                    await run_io(self.checkpoint, job, f"第 {number} 集镜头 {shot.order}：压缩台词并重新实测配音")
-                    try:
-                        tokens = list(TOKENS.finditer(original))
-                        limit = max(1, math.floor(target * 3))
-                        mock = original[:tokens[min(limit, len(tokens)) - 1].end()] if tokens else original
-                        revised = await self.text(project,
-                            prompts.narration_revision_prompt(project, episode, shot, target),
-                            prompts.NarrationRevision, {"narration": mock})
-                        if revised.narration == original or estimate_narration(
-                                revised.narration, shot.duration)["estimate_status"] == "over":
-                            raise ValueError("自动压缩未得到可用台词，请手动修改本镜旁白")
-                    except Exception as error:
-                        self.failure_message(project, error, shot_id=shot.id, stage="narration_revision")
-                        shot.narration_timing["revision_note"] = "自动压缩未完成，可手动修改旁白后继续"
-                        await run_io(self.save, project)
-                        break
-                    shot.narration = revised.narration
-                    self.sync_voice_plan(shot)
-                    if not project.brief.voiceover:
-                        marker = "\n本镜唯一对白："
-                        base = shot.video_prompt.replace(original, shot.narration).split(marker)[0]
-                        shot.video_prompt = base + marker + shot.narration + "；仅说本段，保留必要停顿。"
-                    shot.narration_timing = {
-                        **estimate_narration(shot.narration, shot.duration),
-                        "original_narration": shot.narration_timing.get("original_narration", original),
-                        "original_voice": shot.narration_timing.get("original_voice", old_voice),
-                        "revision_status": "revised", "revision_round": attempt + 1}
-                    shot.voice = {}
-                    episode.output = {}
-                    for item in episode.shots:
-                        item.preflight = {}
-                    episode.preflight = {}
-                    await run_io(self.save, project)
-                    if not project.brief.voiceover:
-                        break
-                    # voice() 先持久化提交状态；不自动重提未知供应商结果。
-                    # voice() persists submission state first; never automatically resubmit unknown provider outcomes.
-                    try:
-                        await self.prepare_voice_timing(project, shot)
-                        shot.narration_timing.pop("audio_issue", None)
-                    except Exception as error:
-                        shot.narration_timing["audio_issue"] = {
-                            "fingerprint": self.voice_fingerprint(project, shot),
-                            "message": self.failure_message(project, error, shot_id=shot.id, stage="voice")}
-                        await run_io(self.save, project)
-                        if shot.voice.get("status") == "submitting":
-                            break
-                    if shot.voice.get("duration_status") != "over":
-                        break
             for shot in episode.shots:
                 if not shot.clip and not shot.remote and shot.request:
                     model_id, _ = self.choose_shot_video_model(project, shot)
@@ -122,6 +326,8 @@ class NarrationOperations:
             if needs_preflight_repair:
                 await self.optimize_episode_preflight(project, episode, job)
             else:
+                await self.repair_narration_timing(project, episode, targets, job)
+                self.require_narration_repairs_ready(targets)
                 for shot in episode.shots:
                     if shot.preflight.get("status") == "blocked":
                         shot.preflight = {}
@@ -167,44 +373,7 @@ class NarrationOperations:
         return hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
     async def revise_narrations(self, project, episode, job):
-        for shot in episode.shots:
-            if shot.speech_plan and any(line.source == "native" for line in shot.speech_plan):
-                continue
-            timing = shot.narration_timing
-            if timing.get("estimate_status") != "over" or timing.get("revision_status"):
-                continue
-            original = shot.narration
-            timing.update(original_narration=original, revision_status="submitting")
-            await run_io(self.save, project)
-            await run_io(self.checkpoint, job, f"第 {episode.script.number} 集镜头 {shot.order}：局部缩短旁白")
-            # 仅 mock 的确定性示例；真实修订由文本模型保留信息与语义。
-            # Deterministic mock example only; real revisions use text models to preserve information and
-            # meaning.
-            limit = max(1, math.floor(shot.duration * 0.85 * 3))
-            tokens = list(TOKENS.finditer(original))
-            mock = original[:tokens[min(limit, len(tokens)) - 1].end()] if tokens else ""
-            try:
-                result = await self.text(project, prompts.narration_revision_prompt(project, episode, shot),
-                                         prompts.NarrationRevision, {"narration": mock})
-                revised = result.narration.strip()
-                estimate = estimate_narration(revised, shot.duration)
-                if not revised or estimate["estimate_status"] == "over":
-                    raise ValueError("修订后的旁白仍存在超时风险")
-            except Exception as error:
-                # 文本失败/无效结果仍保留整批分镜供人工审阅；不自动付费重试。
-                # Text failures or invalid results retain all storyboards for manual review without automatic paid
-                # retries.
-                self.failure_message(project, error, shot_id=shot.id, stage="narration_revision")
-                timing.update(revision_status="review",
-                              revision_note="旁白修订未完成，请手动调整")
-            else:
-                shot.narration = revised
-                self.sync_voice_plan(shot)
-                timing.update(estimate, revision_status="revised")
-            await run_io(self.save, project)
-            if timing.get("estimate_status") == "over":
-                await run_io(self.checkpoint, job,
-                             f"镜头 {shot.order} 旁白估算 {timing['estimated_seconds']} 秒，已保留分镜供审阅")
+        await self.prepare_narrations(project, episode, episode.shots, job)
 
     async def measure_voice(self, project, shot):
         path = await self.media.path_async(shot.voice["file"])

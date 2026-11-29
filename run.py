@@ -7,7 +7,9 @@ Preserve the original python run.py startup command.
 """
 import asyncio
 import os
+from pathlib import Path
 import uvicorn
+from dotenv import load_dotenv
 
 
 async def serve(config):
@@ -22,6 +24,7 @@ async def serve(config):
 
 
 def main():
+    load_dotenv(Path(__file__).resolve().parent / ".env")
     config = uvicorn.Config("app.server.bootstrap:create_app", host=os.getenv("HOST", "127.0.0.1"),
         port=int(os.getenv("PORT", os.getenv("AGENT_SERVER_PORT", "8000"))),
         workers=1, factory=True, loop="asyncio")

@@ -13,6 +13,18 @@ import re
 
 class QualityDirectionOperations:
     @staticmethod
+    def quality_direction_instruction(direction):
+        contract = (
+            "保留完整 narration 和唯一 narrator speech_plan，不拆声音计划或改 delivery。"
+            "在 speech_beats 中按原文和标点编排句段时间，配合 visual 的对应动作节拍，"
+            "不得扩大已有配音有声时间窗；优先调整 visual 切镜和动作时刻匹配现有配音，"
+            "允许旁白结束后保留静默反应或环境声，不能要求新增台词。"
+            "句间时间仅为估算，不声称逐词实测。以下具体建议服从上述硬约束，"
+            "旧建议若要求拆 speech_plan 或延长声音窗口，改用等效画面节拍落实。\n"
+            if direction.get("speech_sync") else "")
+        return contract + "具体修改要求：" + "；".join(direction["requested_fixes"])
+
+    @staticmethod
     def quality_issue_shot_ids(episode, issue, eligible_ids=None):
         eligible_ids = set(eligible_ids) if eligible_ids is not None else {s.id for s in episode.shots}
         location = issue.get("location", "")
@@ -35,7 +47,9 @@ class QualityDirectionOperations:
         seen = {}
         for issue in issues:
             targets = self.quality_issue_shot_ids(episode, issue)
-            instruction = issue.get("fix", "修复当前明确的技术冲突")
+            fixes = issue.get("requested_fixes") or [issue.get("fix", "修复当前明确的技术冲突")]
+            evidences = issue.get("evidences") or [issue.get("evidence", "")]
+            instruction = "；".join(fixes)
             speech_sync = issue.get("category") == "timing" and re.search(
                 r"speech_plan|delivery|旁白|逐句|逐段|台词", instruction + issue.get("evidence", ""))
             speech_sync = speech_sync and not any(
@@ -44,17 +58,15 @@ class QualityDirectionOperations:
             goal = re.sub(r"\s+", "", instruction)
             if speech_sync:
                 goal = "voiceover_visual_sync"
-                instruction = (
-                    "保留完整 narration 和唯一 narrator speech_plan，不拆声音计划或改 delivery。"
-                    "在 speech_beats 中按原文和标点编排句段时间，配合 visual 的对应动作节拍，"
-                    "不得扩大已有配音有声时间窗；优先调整 visual 切镜和动作时刻匹配现有配音，"
-                    "允许旁白结束后保留静默反应或环境声，不能要求新增台词。"
-                    "解决当前旁白与画面同步冲突；句间时间仅为估算，不声称逐词实测。"
-                    "原始问题依据：" + issue.get("evidence", ""))
             identity = {"category": issue.get("category", ""), "shots": sorted(targets), "goal": goal}
             key = "direction_" + hashlib.sha256(
                 json.dumps(identity, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:20]
             if key in seen:
+                existing = seen[key]
+                existing["requested_fixes"] = list(dict.fromkeys(existing["requested_fixes"] + fixes))
+                existing["evidences"] = list(dict.fromkeys(existing["evidences"] + evidences))
+                existing["evidence"] = "；".join(filter(None, existing["evidences"]))
+                existing["instruction"] = self.quality_direction_instruction(existing)
                 feedback = issue.get("direction_feedback", "")
                 if feedback and feedback not in seen[key]["feedback"]:
                     seen[key]["feedback"] = "；".join(filter(None, [seen[key]["feedback"], feedback]))
@@ -70,7 +82,7 @@ class QualityDirectionOperations:
             # the review labels the original issue as timing or execution.
             while True:
                 previous_editable = editable.copy()
-                for previous, shot in zip(episode.shots, episode.shots[1:]):
+                for previous, shot in zip(episode.shots, episode.shots[1:], strict=False):
                     if shot.continuity == "continue" and {previous.id, shot.id} & editable:
                         neighbors.update((previous.id, shot.id))
                         editable.update({previous.id, shot.id} & eligible_ids)
@@ -80,12 +92,15 @@ class QualityDirectionOperations:
                 "direction_id": key, "category": issue.get("category", "execution"),
                 "location": issue.get("location", ""), "evidence": issue.get("evidence", ""),
                 "instruction": instruction,
+                "requested_fixes": list(dict.fromkeys(fixes)), "evidences": list(dict.fromkeys(evidences)),
+                "speech_sync": bool(speech_sync),
                 "target_shot_ids": [s.id for s in episode.shots if s.id in targets],
                 "context_shot_ids": [s.id for s in episode.shots if s.id in neighbors],
                 "editable_shot_ids": [s.id for s in episode.shots if s.id in editable],
                 "feedback": issue.get("direction_feedback", ""), "applied_changes": {},
             })
             seen[key] = directions[-1]
+            directions[-1]["instruction"] = self.quality_direction_instruction(directions[-1])
         return directions
 
     def normalize_quality_directions(self, episode, directions, eligible_ids):
@@ -128,6 +143,8 @@ class QualityDirectionOperations:
                     "direction_id": direction["direction_id"], "severity": "major",
                     "category": direction["category"], "location": direction["location"],
                     "evidence": direction["evidence"], "fix": direction["instruction"],
+                    "requested_fixes": direction.get("requested_fixes", [direction["instruction"]]),
+                    "evidences": direction.get("evidences", [direction["evidence"]]),
                     "direction_feedback": reason + ("；复查建议：" + check.fix if check and check.fix else ""),
                 })
         return results, unresolved

@@ -6,6 +6,7 @@
 import { t } from "./i18n.js";
 
 const safeMessages = new Set([
+  "上次分镜优化的文本请求未收到完整结果，本次已停止，未重复调用审稿或生成视频。请核实原请求；确认可能再次计费后才能重试。",
   "视频服务无法读取参考图片。请恢复图片访问后再重试，已生成的内容会保留。",
   "镜头内容更新后需要重新检查，系统会重新校验后继续制作。",
   "生成前问题尚未解决，原任务已保留，本次未重新生成；请查看镜头的优化建议。",
@@ -49,6 +50,8 @@ export function userError(text) {
   const measured = typeof text === "string" && duration.test(text)
     ? text.match(/[\d.]+/g) : null;
   if (measured) return t("配音实测 {0} 秒，超过镜头可用的 {1} 秒。请缩短旁白或调整镜头时长。", measured);
+  const narration = typeof text === "string" && text.match(/^镜头 (\d{1,5}(?:、\d{1,5})*) 的旁白仍超时，自动压缩未通过验收。请修改这些镜头的旁白后继续；已完成内容会保留。$/);
+  if (narration) return t("镜头 {0} 的旁白仍超时，自动压缩未通过验收。请修改这些镜头的旁白后继续；已完成内容会保留。", [narration[1]]);
   // Classify legacy failures into fixed messages without exposing provider text.
   if (typeof text === "string" && !safeMessages.has(text)) {
     if (/余额不足|insufficient[ _-]?(?:balance|credit|quota)|not enough (?:balance|credit)|Arrearage/i.test(text))

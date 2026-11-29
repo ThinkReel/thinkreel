@@ -12,6 +12,7 @@ import ProductionActivity from "./ProductionActivity";
 import ProductionShots from "./ProductionShots";
 import ProductionJobHistory from "./ProductionJobHistory";
 import RevisionDialog from "./RevisionDialog";
+import NarrationDialog from "./NarrationDialog";
 import StoryboardBoard from "./StoryboardBoard";
 import QualityRecovery from "./QualityRecovery";
 import ReferenceProgress from "./ReferenceProgress";
@@ -29,7 +30,9 @@ export default function ProductionResults({ snapshot, api, action, updateNarrati
   actionFeedback, busy, onError, onRecover, boardRef, storyboardTarget, onQualityEdit }) {
   const [excluded, setExcluded] = useState([]);
   const [revision, setRevision] = useState(null);
+  const [narrationEditor, setNarrationEditor] = useState(null);
   const [revisionDrafts, setRevisionDrafts] = useState({});
+  const [textRetryConsent, setTextRetryConsent] = useState({});
   const project = snapshot?.project;
   if (!project) return null;
   const { assets = [], episodes = [] } = project;
@@ -39,6 +42,9 @@ export default function ProductionResults({ snapshot, api, action, updateNarrati
   const scripts = scriptPreview(project, jobs);
   const activeJobs = jobs.filter(isActiveJob);
   const active = !!activeJobs.length;
+  const textRecoveries = snapshot.text_recoveries || [];
+  const selectedTextBlocked = textRecoveries.some(value =>
+    value.requires_paid_retry && !excluded.includes(value.episode_number));
   const productionStarted = episodes.some(episode => (episode.shots || []).some(shot =>
     [shot.remote, shot.clip, shot.voice].some(artifact => artifact && Object.keys(artifact).length > 0)));
   const readyAssets = assets.filter(asset => !asset.approved && asset.reference?.status === "ready");
@@ -69,6 +75,10 @@ export default function ProductionResults({ snapshot, api, action, updateNarrati
     }}>{ready ? t("提出修改") : t("修改或导入参考素材")}</button>
   </div>;
   return <section className="resultbox">
+    {narrationEditor && <NarrationDialog key={narrationEditor.shot.id} {...narrationEditor}
+      api={api} disabled={busy || active} onClose={() => setNarrationEditor(null)}
+      onSave={value => updateNarration(project.id, narrationEditor.episode.script.number,
+        narrationEditor.shot.id, value)} />}
     {revision && <RevisionDialog key={revision.key} item={revision} api={api}
       value={revisionDrafts[revision.key] || ""} disabled={busy || active}
       onChange={value => setRevisionDrafts(values => ({ ...values, [revision.key]: value }))}
@@ -124,8 +134,7 @@ export default function ProductionResults({ snapshot, api, action, updateNarrati
     <QualityRecovery project={project} action={action} busy={busy} active={active} jobs={activeJobs} pendingAction={pendingAction}
       onEdit={(episode, shot) => {
         if (project.brief.voiceover && updateNarration) {
-          const narration = window.prompt(t("修改本镜旁白，保存后可优化并继续"), shot.narration);
-          if (narration !== null) updateNarration(project.id, episode.script.number, shot.id, narration);
+          setNarrationEditor({ episode, shot });
         } else onQualityEdit?.(episode, shot);
       }} />
     {!project.selected_script && scripts.candidates.length > 0 && <div className="cards">
@@ -284,8 +293,7 @@ export default function ProductionResults({ snapshot, api, action, updateNarrati
             </details>}
             {project.brief.voiceover && updateNarration && <button disabled={busy || active}
               onClick={() => {
-                const narration = window.prompt(t("修改本镜旁白（最多 200 字），保存后重新配音"), shot.narration);
-                if (narration !== null) updateNarration(project.id, episode.script.number, shot.id, narration);
+                setNarrationEditor({ episode, shot });
               }}>{pendingAction?.action === "narration" && pendingAction.target === shot.id
                 ? t("正在保存旁白…") : t("修改本镜旁白")}</button>}
             {shot.video_prompt && <pre>{shot.video_prompt}</pre>}
@@ -299,6 +307,26 @@ export default function ProductionResults({ snapshot, api, action, updateNarrati
     </section>}
     <ProductionActivity activity={snapshot.activity} project={project} />
     <ProductionJobHistory jobs={jobs} project={project} api={api} onError={onError} onRecover={onRecover} />
+    {!active && textRecoveries.map(value => <div className="review-bar" key={value.input_key}>
+      <div>
+        <b>{t("第 {0} 集 · 文本制作恢复", [value.episode_number])}</b>
+        <p>{value.content_changed
+          ? t("原分镜已改变，已保存的旧补丁不能直接应用。重新修订可能再次计费，原结果仍会保留。")
+          : value.requires_paid_retry
+          ? t("原优化请求未完成，原稿和已完成产物已保留。重试仅处理本集文本，原请求可能已经计费。")
+          : t("完整文本响应已保存，可直接复用并继续制作，无需重新请求该文本。")}</p>
+        {value.requires_paid_retry && <label>
+          <input type="checkbox" checked={!!textRetryConsent[value.input_key]}
+            onChange={event => setTextRetryConsent(values => ({ ...values, [value.input_key]: event.target.checked }))} />
+          {t("我确认重试可能再次计费")}
+        </label>}
+      </div>
+      <button className="continue" disabled={busy || (value.requires_paid_retry && !textRetryConsent[value.input_key])}
+        onClick={() => action("text_recovery", value.input_key, true, "", [value.episode_number],
+          { AllowPaidRetry: !!textRetryConsent[value.input_key] })}>
+        {t(value.requires_paid_retry ? "重试本集文本并继续制作" : "复用文本并继续制作")}
+      </button>
+    </div>)}
     {!active && snapshot.next && <p className="muted">{blocked
       ? t("下一步：先处理失败或待核实的镜头，再继续制作；已完成片段保留。")
       : t("下一步：{0}", [t(snapshot.next[1])])}</p>}
@@ -307,7 +335,7 @@ export default function ProductionResults({ snapshot, api, action, updateNarrati
         <input type="checkbox" checked={!excluded.includes(episode.script.number)} onChange={event =>
           setExcluded(values => event.target.checked ? values.filter(n => n !== episode.script.number)
             : [...values, episode.script.number])} />{t("第")}{episode.script.number}{t("集")}</label>)}</div>
-      <button className="continue" disabled={busy} onClick={() => {
+      <button className="continue" disabled={busy || selectedTextBlocked} onClick={() => {
         if (blocked) { onRecover(problems[0]); return; }
         const numbers = episodes.map(e => e.script.number).filter(n => !excluded.includes(n));
         if (episodes.length && !numbers.length) onError(t("请至少选择一集"));

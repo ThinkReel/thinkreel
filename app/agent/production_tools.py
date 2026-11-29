@@ -199,6 +199,17 @@ def production_tools(runtime, session_id):
                                        "cancel_requested": j["cancel_requested"]} for j in cancelled]}
 
     @tool
+    async def recover_production_text(episode_number: int, input_key: str, allow_paid_retry: bool = False):
+        """恢复 inspect_project 返回的 text_recoveries 中指定请求。完整响应本地复用。
+        仅在用户明确接受原请求可能已经计费、重试可能再次计费时设置 allow_paid_retry=true。
+        保留其他文本、图片、配音、视频和账本；提交后汇报后台状态并结束本轮。
+        """
+        async with project_lock:
+            id = await project_id()
+            return await run_io(service.recover_quality_text, id, episode_number, input_key,
+                                allow_paid_retry, uid())
+
+    @tool
     async def revise_script(candidate_id: str, feedback: str, episode_numbers: list[int] | None = None):
         """按用户明确提出的修改要求修订指定候选剧本；先 inspect_project 获取候选 ID。
         默认调整全部集数，也可指定集数。保留其他方案及上一版；提交后结束本轮，等待用户阅读并选择。
@@ -420,6 +431,6 @@ def production_tools(runtime, session_id):
         return render(f"production/{templates[kind]}.md", request=request,
                       context=json.dumps(context, ensure_ascii=False))
 
-    return [list_session_projects, switch_session_project, create_project, inspect_project, cancel_production, submit_production, confirm_production, revise_script,
+    return [list_session_projects, switch_session_project, create_project, inspect_project, cancel_production, submit_production, recover_production_text, confirm_production, revise_script,
             update_narration, update_episode_narration, inspect_narration_voices, configure_narration_voice, recheck_native_dialogue, postprocess_media, remember_preference, recall_memory, save_production_note, read_production_notes,
             production_guidance, internet_search]

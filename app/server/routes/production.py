@@ -210,7 +210,7 @@ def register(router, service, runtime):
         description="不确定计费的请求需明确 AllowPaidRetry。",
     )
     def retry(id: ResourceId, body: Retry):
-        return service.retry(id, body.allow_paid_retry)
+        return service.retry(id, body.allow_paid_retry, body.text_input_keys)
 
     @router.post(
         "/api/projects/{id}/recover-video",

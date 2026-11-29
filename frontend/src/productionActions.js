@@ -6,6 +6,7 @@
 import { t } from "./i18n.js";
 
 export function actionText(action, target, approved, project, pending = false) {
+  if (action === "text_recovery") return pending ? t("正在恢复文本制作…") : t("已恢复本集文本制作，保留其他请求和已完成产物");
   if (action === "assets_confirm") return pending ? t("正在批量确认…") : t("参考素材已批量确认");
   if (action === "storyboard_repair") return pending ? t("正在提交第 {0} 集分镜声音调整…", [target])
     : t("已提交第 {0} 集分镜声音调整，完成后请重新审阅并确认", [target]);

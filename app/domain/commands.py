@@ -100,6 +100,7 @@ class DialogueReview(Schema):
 class Retry(Schema):
     allow_paid_retry: bool = False
     allow_unconfirmed_retry: bool = False
+    text_input_keys: list[str] = Field(default_factory=list, max_length=100)
 
 
 class ImportReference(Schema):

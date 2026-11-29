@@ -13,6 +13,8 @@ from app.utils.diagnostics import exception_details
 
 DEFAULT_MESSAGE = "操作未完成，请稍后重试；已完成的内容会保留。"
 RULES = (
+    (r"自动优化文本结果待核实",
+     "上次分镜优化的文本请求未收到完整结果，本次已停止，未重复调用审稿或生成视频。请核实原请求；确认可能再次计费后才能重试。"),
     (r"分镜结构经两轮自动纠正|连续动作镜头|首镜不能延续",
      "分镜衔接未通过检查，请继续制作以重新修正；已完成的素材会保留。"),
     (r"media not accessible|image_url.*403|参考图片访问链接已失效|参考图片文件校验失败",
@@ -101,6 +103,12 @@ def public_error(value):
     duration = re.match(r"配音实测 (\d{1,5}(?:\.\d{1,3})?) 秒，超过镜头可用的 (\d{1,5}(?:\.\d{1,3})?) 秒", text)
     if duration:
         return f"配音实测 {duration[1]} 秒，超过镜头可用的 {duration[2]} 秒。请缩短旁白或调整镜头时长。"
+    if re.fullmatch(r"镜头 \d{1,5}(?:、\d{1,5})* 的旁白仍超时，自动压缩未通过验收。请修改这些镜头的旁白后继续；已完成内容会保留。", text):
+        return text
+    narration = re.fullmatch(
+        r"镜头 (\d{1,5}(?:、\d{1,5})*) 的旁白自动压缩仍未通过验收；已保留修改进度，请修改对应旁白后继续", text)
+    if narration:
+        return f"镜头 {narration[1]} 的旁白仍超时，自动压缩未通过验收。请修改这些镜头的旁白后继续；已完成内容会保留。"
     for pattern, message in RULES:
         if re.search(pattern, text, re.I):
             return message

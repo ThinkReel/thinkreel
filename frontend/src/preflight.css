@@ -24,3 +24,27 @@
 .quality-recovery-heading span { font-size: 12px; color: #b5a78f; }
 .quality-recovery-item { margin: 14px 0; padding-top: 12px; border-top: 1px solid #453d31; }
 .quality-recovery-item p { overflow-wrap: anywhere; font-size: 13px; line-height: 1.6; margin: 8px 0; }
+.quality-workspace { padding: 24px; border: 1px solid var(--line); background: var(--surface);
+  color: var(--text); border-radius: 14px; }
+.quality-workspace.processing { border-color: var(--accent-border); }
+.quality-workspace .quality-eyebrow { color: var(--accent); font-size: 11px; }
+.quality-workspace h3 { margin: 7px 0 0; font-size: 19px; font-weight: 500; }
+.quality-workspace .quality-preserved { color: var(--muted); white-space: nowrap; padding-top: 5px; }
+.quality-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr)); gap: 12px; margin: 20px 0; }
+.quality-workspace .quality-recovery-item { margin: 0; padding: 18px; border: 1px solid var(--line);
+  background: var(--canvas); border-radius: 10px; min-width: 0; }
+.quality-item-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; justify-content: space-between; font-size: 13px; }
+.quality-item-heading > span { font-size: 10px; color: #d9bd96; }
+.quality-duration { display: flex; flex-wrap: wrap; gap: 24px; padding: 18px 0 8px; color: var(--muted); font-size: 11px; }
+.quality-duration b { display: block; margin-top: 5px; font-size: 23px; font-weight: 450; color: var(--text); font-variant-numeric: tabular-nums; }
+.quality-duration > span:first-child b { color: #e7b189; }
+.quality-workspace details { margin: 14px 0; font-size: 11px; color: var(--muted); }
+.quality-workspace details p { max-height: 180px; overflow-y: auto; }
+.quality-workspace .quality-recovery-item > button { width: 100%; display: flex; justify-content: space-between; font-size: 12px; }
+.quality-workspace-footer { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.quality-workspace-footer p { font-size: 11px; margin: 0; }
+@media (max-width: 600px) {
+  .quality-workspace { padding: 18px; }
+  .quality-recovery-heading { flex-wrap: wrap; }
+  .quality-workspace-footer > button { width: 100%; }
+}

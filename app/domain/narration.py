@@ -59,3 +59,28 @@ def estimate_narration(text, duration):
             "estimated_seconds": round(seconds, 2), "target_units_per_second": SPEECH_UNITS_PER_SECOND,
             "estimate_status": "over" if seconds > duration else (
                 "tight" if seconds > duration * 0.85 else "fits")}
+
+
+def narration_budget(text, target_seconds, measured_seconds=None):
+    """共享提示词与验收预算；实测语速保守取值，仍为停顿留余量。"""
+    estimate = estimate_narration(text, target_seconds)
+    measured = measured_seconds is not None and math.isfinite(measured_seconds) and measured_seconds > 0
+    rate = min(SPEECH_UNITS_PER_SECOND, estimate["spoken_units"] / measured_seconds) if measured else (
+        SPEECH_UNITS_PER_SECOND)
+    return {"max_units": max(1, math.floor(max(0, target_seconds - estimate["pause_seconds"]) * rate)),
+            "units_per_second": rate}
+
+
+def revision_seconds(original, revised, measured_seconds=None):
+    """Predict with a matching recording when available; TTS still decides acceptance.
+
+    The measured rate already includes the original pauses. Adding the revised
+    pauses again leaves headroom without imposing a slower hypothetical voice.
+    """
+    before = estimate_narration(original, 1)
+    after = estimate_narration(revised, 1)
+    if (measured_seconds is not None and math.isfinite(measured_seconds)
+            and measured_seconds > 0 and before["spoken_units"] > 0):
+        return (after["spoken_units"] * measured_seconds / before["spoken_units"]
+                + after["pause_seconds"])
+    return after["estimated_seconds"]

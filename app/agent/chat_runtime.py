@@ -133,6 +133,7 @@ class ChatRuntime:
         project = self.service.project(session["project_id"]) if session["project_id"] else None
         return public_payload({"session": session, "projects": projects, "project": project.model_dump() if project else None,
                 "production_estimate": production_estimate(project, self.service.settings) if project else None,
+                "text_recoveries": self.service.text_recoveries(project) if project else [],
                 "storyboard_checks": {str(e.script.number): self.service.storyboard_readiness(project, e)
                                       for e in project.episodes if e.shots and not e.storyboard_approved}
                                      if project else {},
@@ -216,7 +217,15 @@ class ChatRuntime:
                 project = self.service.project(id)
                 event = {"type": "PRODUCTION_ACTION", "action": body.action, "target_id": body.target_id,
                          "approved": body.approved, "feedback": body.feedback, "project_id": id, "at": now()}
-                if body.action in {"continue", "optimize"}:
+                if body.action == "text_recovery":
+                    if len(body.episode_numbers) != 1:
+                        raise ValueError("文本恢复需要指定一集")
+                    result = self.service.recover_quality_text(
+                        id, body.episode_numbers[0], body.target_id, body.allow_paid_retry,
+                        f"chat:{body.request_id}")
+                    event["job_id"] = result["id"]
+                    text = "已恢复本集文本制作，保留其他请求和已完成产物"
+                elif body.action in {"continue", "optimize"}:
                     result = self.service.submit(id, Submit(stage="optimize" if body.action == "optimize" else "auto", episode_numbers=body.episode_numbers),
                                                  f"chat:{body.request_id}")
                     text = "已提交优化任务，修复后继续制作" if body.action == "optimize" else "已提交制作任务，后台继续处理"

@@ -301,9 +301,9 @@ class StageOperations:
                     episode.shots.extend(result.shots)
                     episode.storyboard_draft = {}
                     await run_io(self.save, project)
-                    await self.revise_narrations(project, episode, job)
                 self.validate_plan(project, episode.shots)
                 self.validate_storyboard_capabilities(project, episode.shots)
+                await self.revise_narrations(project, episode, job)
             elif stage == Stage.PROMPTS:
                 try:
                     self.validate_storyboard_capabilities(project, episode.shots)

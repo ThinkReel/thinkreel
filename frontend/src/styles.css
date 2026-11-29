@@ -593,6 +593,15 @@ button.revision-close:hover { color: var(--text); background: #ffffff0c; }
 .revision-save span { margin-left: 14px; }
 .revision-footer button.revision-save:hover:not(:disabled) { background: #cdef80; }
 @keyframes revision-appear { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+.narration-window { margin: 14px 0 4px; color: var(--accent); font-size: 42px;
+  font-weight: 450; letter-spacing: -2px; font-variant-numeric: tabular-nums; }
+.narration-window small { margin-left: 8px; font-size: 13px; letter-spacing: 0; color: var(--muted); }
+.narration-measured { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between;
+  margin: 22px 0 12px; padding-top: 16px; border-top: 1px solid var(--line); font-size: 12px; }
+.narration-measured.over b { color: #e7b189; }
+.narration-context .media-preview audio { width: 100%; }
+.narration-dialog .revision-editor textarea { min-height: 230px; font-size: 15px; line-height: 2; }
+@media (prefers-reduced-motion: reduce) { .revision-dialog[open] { animation: none; } }
 @media (max-width: 600px) {
   dialog.revision-dialog { width: calc(100vw - 24px); max-height: calc(100dvh - 24px); border-radius: 12px; }
   .revision-dialog > form { max-height: calc(100dvh - 26px); }

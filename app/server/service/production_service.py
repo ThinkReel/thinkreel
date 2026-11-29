@@ -167,19 +167,26 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
         return project
 
     def project(self, id):
-        return Project.model_validate(self.storage.get("projects", id))
+        project = Project.model_validate(self.storage.get("projects", id))
+        for episode in project.episodes:
+            optimization = episode.storyboard_draft.get("quality_optimization", {})
+            if optimization.get("status") == "paused":
+                optimization["message"] = self.quality_pause_message(optimization)
+            self.quality_text_key(project, episode)
+        return project
 
     def save(self, project, extra_writes=()):
         expected = project.revision
-        project.revision += 1
+        next_revision = expected + 1
         body = project.model_dump()
+        body["revision"] = next_revision
         if hasattr(self.storage, "commit"):
             # 制作修订与中间产物清单同事务保存；供应商请求和账本也在快照内。
             # Save production revisions and intermediate artifact manifests in one transaction; snapshots also
             # include provider requests and ledgers.
             previous = self.storage.get("projects", project.id)
-            snapshot = {"id": f"{project.id}:{project.revision}", "revision": 0,
-                        "project_id": project.id, "project_revision": project.revision,
+            snapshot = {"id": f"{project.id}:{next_revision}", "revision": 0,
+                        "project_id": project.id, "project_revision": next_revision,
                         "base_revision": expected, "created_at": now(),
                         "content": artifact_changes(previous, body)}
             writes = [("projects", body, expected), ("artifacts", snapshot, None), *extra_writes]
@@ -198,6 +205,7 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
             if extra_writes:
                 raise ValueError("恢复任务需要事务存储")
             self.storage.save("projects", body, expected)
+        project.revision = next_revision
 
     def artifacts(self, id):
         """按项目返回不可变增量修订，初始快照加变更路径可追溯中间产物。
@@ -559,6 +567,10 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
             raise ValueError("分集编号不能重复")
         if request.stage in {Stage.SCRIPT, Stage.DISCOVER, Stage.REFERENCES, Stage.VARIANTS} and request.episode_numbers:
             raise ValueError("此阶段属于全剧制作，不支持限定分集")
+        if request.stage in {Stage.AUTO, Stage.OPTIMIZE, Stage.VIDEO, Stage.VOICE, Stage.EDIT}:
+            for number in numbers:
+                episode = self.episode(project, number)
+                self.require_quality_text_results(project, episode, [s for s in episode.shots if not s.clip])
         self.validate_stage(project, request.stage, numbers)
         for asset_id in request.asset_ids or []:
             self.asset(project, asset_id)
@@ -637,6 +649,10 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
             self.sync_voice_plan(draft)
             draft.narration_timing = estimate_narration(draft.narration, voice_window(draft))
             if shot.narration != draft.narration or shot.audio_source != draft.audio_source:
+                draft.narration_timing.update(
+                    original_narration=shot.narration_timing.get("original_narration", shot.narration),
+                    original_voice=shot.narration_timing.get("original_voice", dict(shot.voice)),
+                    revision_status="edited")
                 draft.voice = {}
                 changes.append((shot, draft))
         settings_changed = not project.brief.voiceover or (
@@ -703,36 +719,114 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
                             raise
         return cancelled
 
-    def retry(self, id, allow_paid_retry=False):
+    def retry(self, id, allow_paid_retry=False, text_input_keys=()):
         job = self.storage.get("jobs", id)
         if job["status"] not in {"failed", "cancelled"}:
             raise ValueError("只有失败或取消的任务可重试")
         project = self.project(job["project_id"])
         self.editable(project)
+        selected = set(text_input_keys)
+        if selected and not allow_paid_retry:
+            raise ValueError("请明确确认重试可能再次计费")
         if allow_paid_retry:
-            # 显式授权再次付费才清除未收到结果的 POST 标记。
-            # Clear unresolved POST markers only with explicit authorization for another paid request.
-            project.text_cache = {k: v for k, v in project.text_cache.items()
-                                  if v.get("status") not in {"submitting", "invalid"}}
-            for asset in project.assets:
-                if asset.reference.get("status") == "submitting":
-                    asset.reference = {}
-                for index, variant in enumerate(asset.variants):
-                    if variant.get("status") == "submitting":
-                        asset.variants[index] = {}
-            for episode in project.episodes:
-                for shot in episode.shots:
-                    if shot.remote.get("status") in {"submitting", "failed"}:
-                        shot.remote = {}
-                    if shot.voice.get("status") == "submitting":
-                        shot.voice = {}
-                        shot.narration_timing.pop("audio_issue", None)
-                        episode.preflight.pop("export_issue", None)
-            self.save(project)
+            # Generic task retries cannot authorize unrelated provider requests.
+            if not selected:
+                raise ValueError("请指定需重试的文本请求；参考素材或镜头请使用各自恢复入口")
+            for key in selected:
+                if project.text_cache.get(key, {}).get("status") not in {"submitting", "invalid"}:
+                    raise ValueError("所选文本请求不是待恢复状态")
+                if any(e.storyboard_draft.get("quality_optimization", {}).get("pending_input_key") == key
+                       for e in project.episodes):
+                    raise ValueError("分镜优化文本请使用本集文本恢复入口")
+            for key in selected:
+                cache = project.text_cache.pop(key)
+                project.text_cache[f"retry:{key}:{uid()}"] = {
+                    **cache, "status": "superseded", "previous_status": cache["status"],
+                    "original_key": key, "retry_authorized_at": now(), "retry_job_id": job["id"]}
         if job["stage"] != Stage.POSTPROCESS:
             self.validate_stage(project, Stage(job["stage"]), job["episode_numbers"])
         job["status"], job["cancel_requested"], job["error"] = "queued", False, ""
-        self.save_job(job)
+        if selected:
+            revision = job["revision"]
+            job["revision"] += 1
+            job["updated_at"] = now()
+            self.save(project, [("jobs", job, revision)])
+        else:
+            self.save_job(job)
+        return job
+
+    def text_recoveries(self, project):
+        """Expose request identity and scope, without exposing raw model responses."""
+        values = []
+        for episode in project.episodes:
+            state = episode.storyboard_draft.get("quality_optimization", {})
+            key = self.quality_text_key(project, episode)
+            cache = project.text_cache.get(key, {})
+            if key and cache.get("status") in {"submitting", "invalid", "received", "ready"}:
+                changed = (cache["status"] in {"received", "ready"} and
+                           state.get("fingerprint") != self.quality_optimization_fingerprint(project, episode))
+                values.append({"input_key": key, "episode_number": episode.script.number,
+                               "status": cache["status"], "model": cache.get("model"),
+                               "submitted_at": cache.get("submitted_at"),
+                               "content_changed": changed,
+                               "requires_paid_retry": changed or cache["status"] in {"submitting", "invalid"}})
+        return values
+
+    def recover_quality_text(self, id, number, input_key, allow_paid_retry, idempotency_key):
+        """Archive only the authorized request and queue its episode in the same transaction."""
+        from app.domain import Submit
+        recovery_identity = {"input_key": input_key, "allow_paid_retry": allow_paid_retry}
+        if not idempotency_key or len(idempotency_key) > 150:
+            raise ValueError("请提供 1–150 字符的 Idempotency-Key")
+        for existing in self.jobs(id):
+            if existing["key"] == idempotency_key:
+                if (existing["payload"].get("text_recovery") != recovery_identity
+                        or existing["episode_numbers"] != [number]):
+                    raise Conflict("同一幂等键不能提交不同任务")
+                return existing
+        project = self.project(id)
+        self.editable(project)
+        episode = self.episode(project, number)
+        state = episode.storyboard_draft.get("quality_optimization", {})
+        if self.quality_text_key(project, episode) != input_key:
+            raise Conflict("原文本请求已改变，请刷新后查看恢复状态")
+        cache = project.text_cache.get(input_key, {})
+        status = cache.get("status")
+        if status not in {"submitting", "invalid", "received", "ready"}:
+            raise ValueError("没有可恢复的文本请求")
+        changed = (status in {"received", "ready"} and
+                   state.get("fingerprint") != self.quality_optimization_fingerprint(project, episode))
+        if (changed or status in {"submitting", "invalid"}) and not allow_paid_retry:
+            from app.domain.errors import TextSubmissionUnconfirmed
+            raise TextSubmissionUnconfirmed("原文本结果待核实；需明确确认可能再次计费后重试该请求")
+        request = Submit(stage=Stage.AUTO, episode_numbers=[number])
+        payload = request.model_dump(mode="json", exclude_none=True)
+        try:
+            origin = self.storage.get("jobs", state.get("job_id", ""))
+        except KeyError:
+            origin = {}
+        origin_payload = origin.get("payload", {})
+        if origin_payload.get("video_operation") == "retry":
+            if (origin.get("project_id") != id or origin.get("episode_numbers") != [number]
+                    or len(origin_payload.get("shot_ids", [])) != 1
+                    or not origin_payload.get("allow_paid_retry")):
+                raise Conflict("原镜头重试范围或授权缺失，原文本请求保留")
+            request = Submit(stage=Stage.VIDEO, episode_numbers=[number])
+            payload = {k: v for k, v in origin_payload.items() if k not in {"retry_started", "text_recovery"}}
+        payload["text_recovery"] = recovery_identity
+        self.validate_stage(project, request.stage, [number])
+        job = self.new_job(project, request, idempotency_key, [number])
+        job["payload"] = payload
+        if changed or status in {"submitting", "invalid"}:
+            archive = {**cache, "status": "superseded", "previous_status": status,
+                       "original_key": input_key, "retry_authorized_at": now(), "retry_job_id": job["id"]}
+            project.text_cache[f"retry:{input_key}:{job['id']}"] = archive
+            del project.text_cache[input_key]
+            state.pop("pending_input_key", None)
+            state.pop("pending_shot_ids", None)
+            state["status"] = "paused"
+            state["message"] = "文本恢复已授权，系统将继续修订并复查；已完成内容保留。"
+        self.save(project, [("jobs", job, None)])
         return job
 
     def recover_video(self, id, recovery):

@@ -1,7 +1,7 @@
 修复待生成分镜，只返回 {{"patches":[{{"shot_id":"原镜头id","direction_ids":["对应优化方向id"],"visual":"修改后的完整画面描述","start_state":"修改后的起始状态","end_state":"修改后的结束状态"}}]}}。
 已确认需求、剧本与素材：{context}
 本轮策略：{strategy}
-完整当前分镜（仅供衔接上下文）：{content}
+问题镜头与必要邻镜的完整分镜（其他镜头以全集剧情节拍提供上下文）：{content}
 仅允许修改的镜头 id：{editable}
 逐镜优化方向：{issues}
 上一轮修复反馈：{feedback}

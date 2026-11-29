@@ -368,7 +368,7 @@ export default function useStudio(token, onError, onUnauthorized) {
     finally { busyRef.current = false; setBusy(false); setPendingAction(null); }
   }, [api, apply, listSessions, onError, snapshot?.project]);
   const updateNarration = useCallback(async (projectId, number, shotId, narration) => {
-    if (busyRef.current || !currentRef.current) return;
+    if (busyRef.current || !currentRef.current) return { ok: false, error: t("请等待当前操作完成") };
     busyRef.current = true;
     ++epoch.current;
     setBusy(true);
@@ -379,7 +379,11 @@ export default function useStudio(token, onError, onUnauthorized) {
       await api.json(`/api/projects/${projectId}/episodes/${number}/shots/${shotId}/narration`,
         { Narration: narration });
       apply(await api.json(`/api/sessions/${id}`));
-    } catch (error) { onError(error.message); }
+      return { ok: true };
+    } catch (error) {
+      onError(error.message);
+      return { ok: false, error: error.message };
+    }
     finally { busyRef.current = false; setBusy(false); setPendingAction(null); }
   }, [api, apply, onError]);
   const recoverShot = useCallback(async (projectId, number, shotId, operation, body, key) => {

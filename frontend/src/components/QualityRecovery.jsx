@@ -20,31 +20,55 @@ export default function QualityRecovery({ project, action, busy, active, jobs = 
   if (!project) return null;
   const items = project.episodes.flatMap(episode => episode.shots.filter(shot =>
     shot.preflight?.status === "blocked" || shot.voice?.duration_status === "over" ||
+    shot.narration_timing?.preparation_status === "review" ||
     shot.dialogue_check?.status === "review" || shot.narration_timing?.audio_issue ||
     [...(episode.output?.quality_issues || []), ...(episode.preflight?.export_issue?.issues || [])]
       .some(issue => issue.shot_id === shot.id))
     .map(shot => ({ episode, shot })));
   if (!items.length) return null;
   const numbers = [...new Set(items.map(item => item.episode.script.number))];
+  const needsNarrationEdit = items.some(({ shot }) =>
+    shot.voice?.duration_status === "over" &&
+    shot.narration_timing?.automatic_repair?.status === "needs_edit");
   const resuming = items.some(({ shot }) => ["needs_edit", "paused"].includes(shot.preflight?.optimization?.status));
   const optimizing = jobs.some(job => job.stage === "optimize" ||
     project.episodes.some(episode => episode.storyboard_draft?.quality_optimization?.job_id === job.id));
-  return <div className="quality-recovery" role="status" aria-label={t("质检优化")}>
-    <div className="quality-recovery-heading"><b>{optimizing ? t("正在自动优化") : t("有 {0} 个镜头需处理", [items.length])}</b><span>{t("已完成素材保留")}</span></div>
-    {optimizing && <p>{t("系统正在修改并复查这些镜头，通过后会继续制作，无需重复点击。")}</p>}
-    {items.map(({ episode, shot }) => <div key={shot.id} className="quality-recovery-item">
-      <b>{t("第")}{episode.script.number}{t("集 · 镜头")}{shot.order}</b>
-      <p>{qualityMessage(episode, shot)}</p>
-      {shot.preflight?.optimization?.status === "needs_edit"
-        ? <p>{t("上一版自动修复未完成，可使用新的自动优化流程继续。")}</p>
-        : !optimizing && shot.preflight?.optimization?.message && <p>{t(shot.preflight.optimization.message)}</p>}
-      {shot.narration_timing?.revision_note && <p>{shot.narration_timing.revision_note}</p>}
-      {onEdit && <button disabled={busy || active} onClick={() => onEdit(episode, shot)}>{t("修改这个镜头")}</button>}
-    </div>)}
-    <p className="muted">{t("系统会按每个镜头的优化建议自动修改，并逐条复查；跨镜头问题会同步处理相邻衔接，通过后继续制作。原台词、时间窗和已生成片段保留。")}</p>
-    <button className="primary" disabled={busy || active || !numbers.length}
+  const preparing = active && items.some(({ shot }) => shot.narration_timing?.preparation_status === "preparing");
+  return <section className={`quality-recovery quality-workspace${optimizing || preparing ? " processing" : ""}`} aria-label={t("质检优化")}>
+    <div className="quality-recovery-heading">
+      <div><span className="quality-eyebrow">{t("制作准备")}</span>
+        <h3 aria-live="polite">{optimizing || preparing ? t("正在自动处理镜头") : t("有 {0} 个镜头需处理", [items.length])}</h3></div>
+      <span className="quality-preserved">✓ {t("已完成素材保留")}</span>
+    </div>
+    <p className="muted">{optimizing || preparing
+      ? t("系统正在修改并复查这些镜头，通过后会继续制作，无需重复点击。")
+      : t("旁白会先检查时长并自动修订；这里保留尚未通过的镜头，便于继续处理。")}</p>
+    <div className="quality-cards">{items.map(({ episode, shot }) => {
+      const overflow = shot.voice?.duration_status === "over";
+      const manual = shot.narration_timing?.automatic_repair?.status === "needs_edit";
+      return <article key={shot.id} className="quality-recovery-item">
+        <div className="quality-item-heading"><b>{t("第 {0} 集 · 镜头 {1}", [episode.script.number, shot.order])}</b>
+          <span>{optimizing || preparing ? t("自动处理中") : manual ? t("需要调整旁白") : t("待优化")}</span></div>
+        {overflow ? <>
+          <div className="quality-duration"><span>{t("当前配音")} <b>{Number(shot.voice.seconds).toFixed(2)}s</b></span>
+            <span>{t("可用时间")} <b>{(shot.duration - (shot.narration_start || 0)).toFixed(2)}s</b></span></div>
+          <p>{manual ? t("自动修订仍未通过时长验收，可在编辑器中调整关键句后继续。")
+            : t("系统将缩短旁白并复测配音，通过后再生成视频。")}</p>
+        </> : <p>{t("检查发现画面、声音或字幕需要调整。")}</p>}
+        <details><summary>{t("查看检查依据")}</summary>
+          <p>{qualityMessage(episode, shot)}</p>
+          {shot.narration_timing?.revision_note && <p>{t(shot.narration_timing.revision_note)}</p>}
+        </details>
+        {onEdit && <button disabled={busy || active} onClick={() => onEdit(episode, shot)}>
+          {project.brief.voiceover ? t("调整旁白") : t("修改这个镜头")} <span aria-hidden="true">↗</span></button>}
+      </article>;
+    })}</div>
+    <div className="quality-workspace-footer"><p className="muted">{t("通过检查后继续制作，原稿与已生成片段保留。")}</p>
+    <button className="primary" disabled={busy || active || needsNarrationEdit || !numbers.length}
       onClick={() => action("optimize", "", true, "", numbers)}>
       {pendingAction?.action === "optimize" ? t("正在提交优化…") : optimizing ? t("正在自动优化并继续…")
-        : active ? t("制作进行中…") : resuming ? t("✦ 继续自动优化") : t("✦ 优化并继续")}</button>
-  </div>;
+        : active ? t("制作进行中…") : needsNarrationEdit ? t("请先修改超长旁白")
+          : resuming ? t("✦ 继续自动优化") : t("✦ 优化并继续")}</button>
+    </div>
+  </section>;
 }

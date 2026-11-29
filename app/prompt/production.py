@@ -6,10 +6,12 @@
 Production prompts describe conversion logic only; provider layers own model API details.
 """
 import json
+import re
 from typing import Literal
 
 from app.domain import Schema
 from app.domain.entities import SpeechBeat
+from app.domain.narration import narration_budget, voice_window
 from pydantic import AliasChoices, ConfigDict, Field, field_validator, model_validator
 from app.prompt.loader import render as render_template
 
@@ -57,6 +59,10 @@ def legacy_prompt_variants(prompt, schema):
     request identities.
     """
     variants = [prompt, prompt.replace(genre_guidance(), "")]
+    if schema is NarrationRevision and "上一版具体反馈：无。" in prompt:
+        legacy = re.sub(r"^当前配音实测：.*\n上一版具体反馈：.*\n", "", prompt, flags=re.MULTILINE)
+        legacy = re.sub(r"(可用时长：\d+)\.0( 秒)", r"\1\2", legacy)
+        variants.append(legacy)
     if schema is CreativeReview:
         variants.extend(value.replace(REVIEW_CONCISE_GUIDANCE, "") for value in variants[:])
         variants.extend(legacy_creative_review_prompt(value) for value in variants[:])
@@ -273,13 +279,19 @@ class NarrationRevision(Schema):
     narration: str = Field(min_length=1, max_length=200)
 
 
-def narration_revision_prompt(project, episode, shot, target_seconds=None):
-    neighbors = [s.model_dump(include={"order", "visual", "beat", "narration"})
-                 for s in episode.shots if abs(s.order - shot.order) <= 1]
+def narration_revision_prompt(project, episode, shot, target_seconds=None, *, feedback=""):
+    neighbors = [s.model_dump(include={"order", "beat", "narration"})
+                 for s in episode.shots if abs(s.order - shot.order) == 1]
+    target = target_seconds or voice_window(shot) * 0.85
+    measured = shot.voice.get("seconds")
+    budget = narration_budget(shot.narration, target, measured)
     return render("production/narration_revision.md", request=context(project),
                   context=json.dumps({"shot_id": shot.id, "order": shot.order,
-                                      "narration": shot.narration, "neighbors": neighbors}, ensure_ascii=False),
-                  duration=shot.duration, target_seconds=round(target_seconds or shot.duration * 0.85, 2))
+                                      "当前待压缩旁白": shot.narration,
+                                      "由画面保留、不必重复朗读": shot.visual,
+                                      "相邻镜头仅用于核对上下文、不得改写": neighbors}, ensure_ascii=False),
+                  duration=round(voice_window(shot), 2), target_seconds=round(target, 2),
+                  max_units=budget["max_units"], measured_seconds=measured or "尚未实测", feedback=feedback or "无")
 
 
 def execution_prompt(project, episode, context_episode=None):

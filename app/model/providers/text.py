@@ -2,11 +2,16 @@
 # Copyright (c) 2026 ThinkReel
 
 import json
+from contextvars import ContextVar
 
 from app.model.providers.base import BaseProvider
 from app.model.call_logging import logged_model_call
 from app.prompt.loader import load
-from app.model.providers.text_output import validate_text_output
+from app.model.providers.text_output import TextOutputError, validate_text_output
+
+
+# Production supplies an async receipt writer; provider-only calls remain independent of storage.
+response_sink = ContextVar("text_response_sink", default=None)
 
 
 class TextProvider(BaseProvider):
@@ -26,7 +31,16 @@ class TextProvider(BaseProvider):
         if self.spec.thinking:
             body["thinking"] = {"type": self.spec.thinking}
         result = await self.request("POST", "/chat/completions", body)
-        choice = result["choices"][0]
-        output = choice["message"].get("content") or ""
         usage = result.get("usage", {})
+        usage = usage if isinstance(usage, dict) else {}
+        choices = result.get("choices")
+        choice = choices[0] if isinstance(choices, list) and choices else None
+        message = choice.get("message") if isinstance(choice, dict) else None
+        output = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(output, str):
+            raise TextOutputError("文本服务已返回，但缺少可解析的正文；完整响应已保留",
+                                  json.dumps(result, ensure_ascii=False), usage)
+        sink = response_sink.get()
+        if sink is not None:
+            await sink(output, usage, choice.get("finish_reason"))
         return validate_text_output(output, schema, usage, choice.get("finish_reason")), usage

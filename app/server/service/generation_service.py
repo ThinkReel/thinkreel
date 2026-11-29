@@ -17,8 +17,9 @@ from app.model.providers.factory import create_provider as Provider
 from app.domain.errors import Pending, TextSubmissionUnconfirmed
 from app.utils.time import now
 from app.model.call_logging import diagnostic_context, log_call
-from app.utils.diagnostics import DiagnosticError, failure_reason, safe_reason
+from app.utils.diagnostics import DiagnosticError, exception_details, failure_reason, safe_reason
 from app.model.providers.text_output import TextOutputError, validate_text_output
+from app.model.providers.text import response_sink
 from app.model.providers.video_error import video_error, video_error_text, confirmed_video_rejection
 from app.model.providers.image_error import image_error_kind
 from app.model.text_tasks import current_text_task, text_task_spec
@@ -30,6 +31,23 @@ logger = logging.getLogger(__name__)
 
 
 class GenerationOperations:
+    async def cached_text_result(self, project, key, schema):
+        """恢复已收完整响应，只做本地解析与结算，不发请求。"""
+        cache = project.text_cache[key]
+        if cache["status"] == "submitting":
+            raise TextSubmissionUnconfirmed("文本调用结果待核实，避免重复付费；核实后显式允许付费重试")
+        if cache["status"] in {"invalid", "received"}:
+            saved = cache["result"]
+            result = validate_text_output(saved["output"], schema, cache.get("usage"), saved.get("finish_reason"))
+            settle(project, cache.get("billing"), cache.get("usage"))
+            cache.update(status="ready", result=result.model_dump())
+            await run_io(self.save, project)
+        else:
+            result = schema.model_validate(cache["result"])
+        logger.info("模型缓存命中 project_id=%s kind=text model_id=%s schema=%s",
+                    project.id, cache["model"], schema.__name__)
+        return result
+
     @staticmethod
     def unresolved_text(project, prompt, schema):
         """Find previous paid requests before switching a response contract."""
@@ -95,7 +113,7 @@ class GenerationOperations:
             # recover formats by local parsing.
             uncertain = next(((k, c) for k, c in project.text_cache.items()
                               if (k in input_keys or c.get("input_key") in input_keys)
-                              and c["status"] in {"submitting", "invalid"}), None)
+                              and c["status"] in {"submitting", "invalid", "received"}), None)
             if uncertain:
                 key, cache = uncertain
             elif schema.__name__ == "ShotPlan":
@@ -118,19 +136,7 @@ class GenerationOperations:
                     key, cache = alias_key, project.text_cache[alias_key]
                     break
         if cache:
-            if cache["status"] == "submitting":
-                raise TextSubmissionUnconfirmed("文本调用结果待核实，避免重复付费；核实后显式允许付费重试")
-            if cache["status"] == "invalid":
-                saved = cache["result"]
-                result = validate_text_output(saved["output"], schema, cache.get("usage"),
-                                              saved.get("finish_reason"))
-                cache.update(status="ready", result=result.model_dump())
-                await run_io(self.save, project)
-            else:
-                result = schema.model_validate(cache["result"])
-            logger.info("模型缓存命中 project_id=%s kind=text model_id=%s schema=%s",
-                        project.id, cache["model"], schema.__name__)
-            return result
+            return await self.cached_text_result(project, key, schema)
         if spec is None:
             model_id, spec = self.settings.choose("text", project.brief)
         # UTF-8 bytes provide a conservative input-token allowance, including the actual
@@ -141,6 +147,18 @@ class GenerationOperations:
                                "text:" + schema.__name__)
         metadata = {"input_key": input_key, "profile": profile} if profile is not None else {}
         metadata["billing"] = billing
+        metadata.update(schema=schema.__name__, submitted_at=now())
+        if schema.__name__ == "NarrationRevision":
+            owners = [(e.script.number, s.id) for e in project.episodes for s in e.shots
+                      if s.narration_timing.get("automatic_repair", {}).get("pending_input_key") == input_key]
+            if len(owners) == 1:
+                metadata["scope"] = {"episode_number": owners[0][0], "shot_id": owners[0][1]}
+        elif schema.__name__ == "StoryboardVisualRepair":
+            owners = [e for e in project.episodes if
+                      e.storyboard_draft.get("quality_optimization", {}).get("pending_input_key") == input_key]
+            if len(owners) == 1:
+                metadata["scope"] = {"episode_number": owners[0].script.number,
+                                    "shot_ids": owners[0].storyboard_draft["quality_optimization"].get("pending_shot_ids", [])}
         project.text_cache[key] = {"status": "submitting", "model": model_id, **metadata}
         await run_io(self.save, project)
         log_call("任务模式", spec, mode=self.settings.mode, project_id=project.id, model_id=model_id,
@@ -151,6 +169,13 @@ class GenerationOperations:
             log_call("模拟返回", spec, mode="mock", project_id=project.id, model_id=model_id,
                      schema=schema.__name__, output_chars=len(result.model_dump_json()))
         else:
+            async def receive(output, usage, finish_reason):
+                settle(project, billing, usage)
+                project.text_cache[key] = {
+                    "status": "received", "model": model_id, "usage": usage, **metadata,
+                    "received_at": now(), "result": {"output": output, "finish_reason": finish_reason}}
+                await run_io(self.save, project)
+            token = response_sink.set(receive)
             try:
                 instruction = ("Write all creative text, dialogue, narration and review feedback in English. "
                                "Preserve schema keys, IDs and enumerated values.\n\n"
@@ -168,6 +193,18 @@ class GenerationOperations:
                 raise TextOutputError(
                     str(error) + "；模型返回已保存，修复格式后可复用，不自动重复请求",
                     error.output, error.usage, error.finish_reason) from error
+            except Exception as error:
+                # Preserve known receipts even if parsing/persistence fails after HTTP success.
+                # Without a receipt, keep the unknown POST marker and archive bounded diagnostics.
+                cache = project.text_cache[key]
+                cache["failure"] = {"at": now(), **exception_details(error)}
+                try:
+                    await run_io(self.save, project)
+                except Exception:
+                    logger.exception("文本响应存档失败 project_id=%s input_key=%s", project.id, key)
+                raise
+            finally:
+                response_sink.reset(token)
         settle(project, billing, usage)
         project.text_cache[key] = {"status": "ready", "model": model_id,
                                    "result": result.model_dump(), "usage": usage, **metadata}
