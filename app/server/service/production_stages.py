@@ -10,7 +10,7 @@ from app.server.service.async_io import run_io
 import asyncio
 from app.domain.narration import estimate_narration, needs_voice, voice_window
 from app.prompt import production as prompts
-from app.domain import Asset, AssetSpec, Discovery, EpisodeScript, ScriptCandidate, PostProcess, ScriptResult, Shot, ShotPlan, Stage, uid
+from app.domain import Asset, AssetSpec, Discovery, EpisodeScript, ScriptCandidate, PostProcess, ScriptResult, Shot, Stage, uid
 from app.domain.errors import Pending
 from app.model.call_logging import diagnostic_context
 
@@ -242,23 +242,22 @@ class StageOperations:
                 constraints = self.settings.storyboard_video_constraints(project.brief)
                 while len(episode.shots) < count:
                     start = len(episode.shots) + 1
-                    batch_size = min(20, count - start + 1)
-                    await run_io(self.checkpoint, job, f"第 {number} 集分镜 {start}–{start + batch_size - 1}")
                     characters = [a for a in project.assets if a.kind == "character"]
                     mock_assets = characters[:constraints["max_characters_per_shot"]] + [
                         a for a in project.assets if a.kind != "character"]
-                    mock = {"shots": [Shot(order=i, duration=project.brief.shot_seconds,
-                        beat=localized("开篇钩子", "Opening hook") if i == 1 else localized("推进与尾钩", "Development and closing hook"),
-                        visual=episode.script.synopsis[:120], camera=localized("中景，缓慢推进", "Medium shot, slow push-in"),
-                        narration=localized("故事从这里开始", "Our story begins.") if project.brief.voiceover else "",
-                        speech_plan=[{"text": localized("故事从这里开始", "Our story begins."), "speaker": "narrator", "start": 0,
-                                      "end": project.brief.shot_seconds, "source": "voiceover", "delivery": "narration"}]
-                                    if project.brief.voiceover else [],
-                        sound=localized("自然环境声", "Natural ambience"), asset_ids=[a.id for a in mock_assets]).model_dump()
-                        for i in range(start, start + batch_size)]}
-                    prompt = prompts.storyboard_prompt(project, episode, start, batch_size, notes=notes,
-                                                       video_constraints=constraints)
-                    result = await self.text(project, prompt, ShotPlan, mock)
+                    def mock_factory(batch_size, episode=episode, mock_assets=mock_assets, start=start):
+                        return {"shots": [Shot(order=i, duration=project.brief.shot_seconds,
+                            beat=localized("开篇钩子", "Opening hook") if i == 1 else localized("推进与尾钩", "Development and closing hook"),
+                            visual=episode.script.synopsis[:120], camera=localized("中景，缓慢推进", "Medium shot, slow push-in"),
+                            narration=localized("故事从这里开始", "Our story begins.") if project.brief.voiceover else "",
+                            speech_plan=[{"text": localized("故事从这里开始", "Our story begins."), "speaker": "narrator", "start": 0,
+                                          "end": project.brief.shot_seconds, "source": "voiceover", "delivery": "narration"}]
+                                        if project.brief.voiceover else [],
+                            sound=localized("自然环境声", "Natural ambience"), asset_ids=[a.id for a in mock_assets]).model_dump()
+                            for i in range(start, start + batch_size)]}
+                    result, prompt, batch_size = await self.storyboard_text(
+                        project, episode, job, start, count - start + 1, notes, constraints, mock_factory)
+                    await run_io(self.checkpoint, job, f"第 {number} 集分镜 {start}–{start + batch_size - 1}")
                     result = await self.ensure_storyboard_plan(
                         project, episode, job, result, prompt, start, batch_size)
                     if {s.id for s in result.shots} & {s.id for s in episode.shots}:

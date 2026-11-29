@@ -3,13 +3,57 @@
 
 """Validate generated storyboard structure and correct it before publishing."""
 import json
+import hashlib
 
 from app.domain import ShotPlan
 from app.prompt import production as prompts
 from app.server.service.async_io import run_io
+from app.model.providers.partial import storyboard_prefix
+from app.model.providers.text_output import TextOutputError
+from app.model.text_tasks import storyboard_batch_size
 
 
 class StoryboardPlanOperations:
+    async def storyboard_text(self, project, episode, job, start, remaining, notes, constraints, mock_factory):
+        """Reuse the old batch before changing its range; retain only complete prefix objects."""
+        _, spec = self.settings.choose("text", project.brief)
+        size = min(storyboard_batch_size(spec), remaining)
+        # Match persisted requests from the previous twenty-shot batching policy, too.
+        for candidate in dict.fromkeys([min(20, remaining), size]):
+            prompt = prompts.storyboard_prompt(
+                project, episode, start, candidate, notes=notes, video_constraints=constraints)
+            keys = {hashlib.sha256((value + ShotPlan.__name__).encode()).hexdigest()
+                    for value in prompts.legacy_prompt_variants(prompt, ShotPlan)}
+            if any(key in keys or cache.get("input_key") in keys
+                   for key, cache in project.text_cache.items()):
+                size = candidate
+                break
+        while True:
+            prompt = prompts.storyboard_prompt(
+                project, episode, start, size, notes=notes, video_constraints=constraints)
+            try:
+                result = await self.text(project, prompt, ShotPlan, mock_factory(size))
+                return result, prompt, size
+            except TextOutputError as error:
+                if error.finish_reason != "length":
+                    raise
+                prefix = storyboard_prefix(error.output, start, size, project.brief.shot_seconds)
+                if prefix is not None:
+                    await run_io(self.checkpoint, job, f"第 {episode.script.number} 集："
+                                 f"已复用截断响应中的 {len(prefix.shots)} 个完整镜头，"
+                                 "未完成镜头将分批设计")
+                    # Keep the raw invalid cache and its original billing. The prefix must still pass
+                    # the usual structure, capability, speech and creative checks before publication.
+                    prompt = prompts.storyboard_prompt(
+                        project, episode, start, len(prefix.shots), notes=notes,
+                        video_constraints=constraints)
+                    return prefix, prompt, len(prefix.shots)
+                if size == 1:
+                    raise
+                size = max(1, size // 2)
+                await run_io(self.checkpoint, job, f"第 {episode.script.number} 集："
+                             f"分镜响应截断，改为每批 {size} 个镜头；原响应与用量已保存")
+
     async def ensure_storyboard_plan(self, project, episode, job, result, task, start=None, count=None):
         original = result.model_copy(deep=True)
         start = start if start is not None else original.shots[0].order if original.shots else 1

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-ThinkReel-Commercial
+# Copyright (c) 2026 ThinkReel
+
+set -euo pipefail
+ROOT="$(git rev-parse --show-toplevel)"
+if ! bash "$ROOT/bin/security.sh" staged; then
+  printf '%s\n' '提交已阻断：请处理敏感信息或修复扫描错误后重试。' >&2
+  exit 1
+fi

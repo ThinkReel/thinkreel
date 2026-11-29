@@ -127,9 +127,16 @@ class SpeechPlanOperations:
         """
         from app.domain import ShotPlan
         from app.prompt import production as prompts
+        from app.server.service.speech_beat_service import ensure_speech_beats
 
+        # Estimated beat segmentation can be rebuilt from the exact confirmed narration locally.
+        # Work on a candidate copy; native dialogue and invalid audio windows retain their guards.
+        result = result.model_copy(deep=True)
         reason = ""
         try:
+            for shot in result.shots:
+                if not shot.remote and not shot.clip:
+                    ensure_speech_beats(shot)
             self.validate_storyboard_speech(project, episode, result.shots)
         except ValueError as error:
             reason = str(error)

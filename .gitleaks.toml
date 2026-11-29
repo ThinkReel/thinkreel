@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-ThinkReel-Commercial
+# Copyright (c) 2026 ThinkReel
+
+title = "ThinkReel secret protection"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "thinkreel-credential-assignment"
+description = "Credential assigned a literal value"
+regex = '''(?i)\b(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|secret[_-]?(?:access[_-]?)?key|session[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd|ak|sk)["']?\s*[:=]\s*["']([^"'\r\n]{8,})["']'''
+secretGroup = 1
+
+[[rules.allowlists]]
+regexTarget = "secret"
+regexes = [
+  '''^\$\{[^}]+\}$''',
+  '''^\{[^}]+\}$''',
+  '''^<[^\r\n]+>$''',
+  '''^[A-Z][A-Z0-9_]*$''',
+  '''(?i)^(?:example|placeholder|your[_-]|replace[_-]|test[_-]|dummy[_-]|fake[_-]|changeme|redacted)''',
+  '''^临时凭证(?:AK|SK|Token)$''',
+]
+
+[[rules]]
+id = "thinkreel-bare-credential"
+description = "Credential in environment or YAML configuration"
+path = '''(?i)(?:\.env(?:\.[^/]*)?|\.(?:yaml|yml|toml|ini|properties|md))$'''
+regex = '''(?im)^[ \t]*(?:[A-Z0-9]+_)*(?:API_KEY|ACCESS_KEY_ID|ACCESS_KEY|SECRET_KEY|SESSION_TOKEN|AUTH_TOKEN|CLIENT_SECRET|PASSWORD|PASSWD|AK|SK)[ \t]*[:=][ \t]*([^\s"'#][^\s#]{7,})[ \t]*(?:#.*)?$'''
+secretGroup = 1
+
+[[rules.allowlists]]
+regexTarget = "secret"
+regexes = [
+  '''^\$\{[^}]+\}$''',
+  '''^\{[^}]+\}$''',
+  '''^<[^>]+>$''',
+  '''^[A-Z][A-Z0-9_]*$''',
+  '''(?i)^(?:example|placeholder|your[_-]|replace[_-]|test[_-]|dummy[_-]|fake[_-]|changeme|redacted)''',
+]
+
+[[rules]]
+id = "thinkreel-private-key"
+description = "Private key header"
+regex = '''-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----'''

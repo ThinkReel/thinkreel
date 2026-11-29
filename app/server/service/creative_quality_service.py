@@ -18,6 +18,10 @@ from app.server.service.quality_direction_service import QualityDirectionOperati
 from app.server.service.speech_beat_service import ensure_speech_beats, canonical_video_prompt, beat_window
 
 
+class ScriptRevisionError(ValueError):
+    """A patch cannot safely be applied to the original script."""
+
+
 class CreativeQualityOperations(QualityDirectionOperations):
     QUALITY_VISUAL_FIELDS = {"visual", "camera", "start_state", "end_state", "continuity", "beat", "sound", "speech_beats"}
     QUALITY_PLAN_FIELDS = QUALITY_VISUAL_FIELDS | {
@@ -38,7 +42,7 @@ class CreativeQualityOperations(QualityDirectionOperations):
     def quality_continuity_constraints(shots, allowed):
         """Compile exact continuation boundaries, including immutable paid neighbors."""
         constraints = []
-        for previous, shot in zip(shots, shots[1:]):
+        for previous, shot in zip(shots, shots[1:], strict=False):
             if shot.continuity != "continue":
                 continue
             constraints.append({
@@ -99,7 +103,7 @@ class CreativeQualityOperations(QualityDirectionOperations):
         # Remove only a redundant equality annotation whose remaining state is
         # already an exact match. Never infer semantic equivalence or change a
         # frozen shot to accommodate a patch.
-        for previous, shot in zip(candidate, candidate[1:]):
+        for previous, shot in zip(candidate, candidate[1:], strict=False):
             if shot.id not in changes or shot.continuity != "continue":
                 continue
             prefix = rf"与(?:镜头|镜)\s*{previous.order}\s*结束状态(?:逐字)?一致[：:]\s*"
@@ -442,11 +446,33 @@ class CreativeQualityOperations(QualityDirectionOperations):
                                     task=task + f"\n本次为第 {round_number} 轮自动优化，直接落实尚未解决的意见。",
                                     content=result.model_dump_json(), issues=review.model_dump_json())
             try:
-                revised = await self.text(project, prompt, type(result), result.model_dump())
+                if hasattr(result, "candidates"):
+                    # Preserve paid full-revision caches and uncertain POST identities on upgrades.
+                    revised = self.completed_script(project, prompt, type(result), legacy_unprofiled=True)
+                    if revised is None:
+                        if self.unresolved_text(project, prompt, type(result)):
+                            revised = await self.text(project, prompt, type(result), result.model_dump())
+                        else:
+                            patch_prompt = prompts.render(
+                                "production/script_patch.md",
+                                task=task + f"\n本次为第 {round_number} 轮自动优化，直接落实尚未解决的意见。",
+                                content=result.model_dump_json(), issues=review.model_dump_json())
+                            with text_task("script"):
+                                patches = await self.text(
+                                    project, patch_prompt, prompts.ScriptRevision, {"patches": []})
+                            revised = self.merge_script_revision(
+                                result, patches, allow_rationale=(
+                                    all(c.episodes[0].number == 1 for c in result.candidates)
+                                    and prepare_revision is None))
+                else:
+                    revised = await self.text(project, prompt, type(result), result.model_dump())
             except (TextOutputError, TextSubmissionUnconfirmed) as error:
                 reason = ("原请求结果待确认，不重复提交" if isinstance(error, TextSubmissionUnconfirmed)
                           else "输出截断" if error.finish_reason == "length" else "格式无效")
                 rejected = f"修订{reason}，已保留上一版可用内容"
+                break
+            except ScriptRevisionError:
+                rejected = "审稿优化引用了未知、重复或不可修改的字段，已保留上一版有效修改"
                 break
             if prepare_revision:
                 try:
@@ -475,6 +501,9 @@ class CreativeQualityOperations(QualityDirectionOperations):
                 except ValueError:
                     rejected = "修订的素材或镜头结构不匹配，已保留上一版可用内容"
                     break
+            if revised == result:
+                rejected = "本轮未产生实际内容改动，已保留审稿意见，停止重复优化与复审"
+                break
             if on_draft:
                 await on_draft(revised, round_number)
             result = revised
@@ -508,6 +537,34 @@ class CreativeQualityOperations(QualityDirectionOperations):
             message += "，剩余编辑建议已保存：" + self.quality_reasons(review, 1)
         await run_io(self.checkpoint, job, message)
         return result
+
+    @staticmethod
+    def merge_script_revision(result, revision, *, allow_rationale=False):
+        """Merge by stable identity, then validate the complete result without altering the source."""
+        data = result.model_dump()
+        candidates = {c["id"]: c for c in data["candidates"]}
+        if len(candidates) != len(data["candidates"]):
+            raise ScriptRevisionError("原候选标识不唯一")
+        seen = set()
+        for patch in revision.patches:
+            if patch.candidate_id not in candidates or patch.candidate_id in seen:
+                raise ScriptRevisionError("未知或重复候选")
+            seen.add(patch.candidate_id)
+            candidate = candidates[patch.candidate_id]
+            if patch.rationale is not None:
+                if not allow_rationale and patch.rationale != candidate["rationale"]:
+                    raise ScriptRevisionError("创作方向不可修改")
+                candidate["rationale"] = patch.rationale
+            episodes = {e["number"]: e for e in candidate["episodes"]}
+            if len(episodes) != len(candidate["episodes"]):
+                raise ScriptRevisionError("原分集编号不唯一")
+            seen_episodes = set()
+            for episode in patch.episodes:
+                if episode.number not in episodes or episode.number in seen_episodes:
+                    raise ScriptRevisionError("未知或重复分集")
+                seen_episodes.add(episode.number)
+                episodes[episode.number].update(episode.model_dump(exclude={"number"}, exclude_none=True))
+        return type(result).model_validate(data)
 
     async def video_preflight(self, project, episode, job, targets):
         """自动优化待生成镜头的提示词，保留已确认剧情和已提交任务。

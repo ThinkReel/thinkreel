@@ -83,6 +83,7 @@ class ModelSpec(Schema):
     thinking: Literal["enabled", "disabled"] | None = None
     script_thinking: Literal["enabled", "disabled"] | None = None
     script_max_tokens: int | None = Field(default=None, ge=1024, le=393216)
+    storyboard_max_tokens: int | None = Field(default=None, ge=1024, le=393216)
 
     @model_validator(mode="after")
     def check(self):
@@ -125,6 +126,8 @@ class ModelSpec(Schema):
                 raise ValueError("CosyVoice 指令超过 100 计费字符")
         if self.kind != "text" and (self.script_thinking is not None or self.script_max_tokens is not None):
             raise ValueError("剧本推理配置仅适用于文本模型")
+        if self.kind != "text" and self.storyboard_max_tokens is not None:
+            raise ValueError("分镜输出配置仅适用于文本模型")
         if self.provider == "glm" and not self.image_size and not self.sizes_by_ratio:
             raise ValueError("GLM 图片模型需配置 image_size 或 sizes_by_ratio")
         if self.provider == "seedream" and not self.image_size:

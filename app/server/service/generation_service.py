@@ -31,15 +31,24 @@ logger = logging.getLogger(__name__)
 
 class GenerationOperations:
     @staticmethod
+    def unresolved_text(project, prompt, schema):
+        """Find previous paid requests before switching a response contract."""
+        input_keys = {hashlib.sha256((value + schema.__name__).encode()).hexdigest()
+                      for value in prompts.legacy_prompt_variants(prompt, schema)}
+        return any((key in input_keys or cache.get("input_key") in input_keys)
+                   and cache["status"] in {"submitting", "invalid"}
+                   for key, cache in project.text_cache.items())
+
+    @staticmethod
     def failure_message(project, error, **context):
         log_failure(logger, error, project_id=project.id, **context)
         return public_error(error)
 
-    def completed_script(self, project, prompt, schema):
+    def completed_script(self, project, prompt, schema, *, legacy_unprofiled=False):
         """阶段续跑可复用完整首稿；仅额度变化无需重新创作已完成内容。
 
         Stage continuation reuses complete first drafts; limit-only changes need not recreate finished
-        content.
+        content. Contract upgrades may explicitly reuse legacy unprofiled full revisions.
         """
         input_keys = {hashlib.sha256((value + schema.__name__).encode()).hexdigest()
                       for value in prompts.legacy_prompt_variants(prompt, schema)}
@@ -53,8 +62,9 @@ class GenerationOperations:
             return None
         for cache in reversed(matches):
             if (cache["status"] == "ready" and cache["model"] == model_id
-                    and cache.get("profile") is not None
-                    and comparable(cache["profile"]) == comparable(profile)):
+                    and ((cache.get("profile") is not None
+                          and comparable(cache["profile"]) == comparable(profile))
+                         or (legacy_unprofiled and cache.get("profile") is None))):
                 logger.info("续跑复用完整剧本 project_id=%s model_id=%s", project.id, model_id)
                 return schema.model_validate(cache["result"])
         return None
@@ -71,7 +81,7 @@ class GenerationOperations:
     async def text(self, project, prompt, schema, mock_value):
         input_key = hashlib.sha256((prompt + schema.__name__).encode()).hexdigest()
         spec, profile = None, None
-        if schema.__name__ == "ScriptResult" or current_text_task.get() == "script":
+        if schema.__name__ in {"ScriptResult", "ShotPlan"} or current_text_task.get() == "script":
             model_id, original_spec = self.settings.choose("text", project.brief)
             spec, profile = text_task_spec(original_spec, schema)
         key = (hashlib.sha256((input_key + json.dumps(profile, sort_keys=True)).encode()).hexdigest()
@@ -88,6 +98,18 @@ class GenerationOperations:
                               and c["status"] in {"submitting", "invalid"}), None)
             if uncertain:
                 key, cache = uncertain
+            elif schema.__name__ == "ShotPlan":
+                # Output limits do not invalidate complete storyboards; older profiles remain reusable.
+                def same_storyboard_profile(previous):
+                    return (previous is None or
+                            {k: v for k, v in previous.items() if k != "max_tokens"} ==
+                            {k: v for k, v in profile.items() if k != "max_tokens"})
+                legacy = next(((k, c) for k, c in project.text_cache.items()
+                               if (k in input_keys or c.get("input_key") in input_keys)
+                               and c["status"] == "ready" and same_storyboard_profile(c.get("profile"))
+                               and c["model"] == model_id), None)
+                if legacy:
+                    key, cache = legacy
         if cache is None:
             for alias in input_keys[1:]:
                 alias_key = (hashlib.sha256((alias + json.dumps(profile, sort_keys=True)).encode()).hexdigest()

@@ -222,6 +222,9 @@ models:
     # 推理与正文共用额度；DeepSeek 最大输出 384K
     # Reasoning and body share the allowance; DeepSeek maximum output is 384K.
     script_max_tokens: 393216
+    # 分镜创作及结构修复独立额度，批次仍按额度限制镜头数量。
+    # Separate storyboard allowance; batches remain bounded by the output allowance.
+    storyboard_max_tokens: 32768
   deepseek-direct:
     base_url: https://api.deepseek.com
     key_env: DEEPSEEK_API_KEY
@@ -236,6 +239,7 @@ models:
     max_tokens: 8192
     script_thinking: enabled
     script_max_tokens: 393216
+    storyboard_max_tokens: 32768
   glm:
     base_url: https://open.bigmodel.cn/api/paas/v4
     key_env: ZHIPU_API_KEY

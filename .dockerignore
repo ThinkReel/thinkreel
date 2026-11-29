@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-ThinkReel-Commercial
+# Copyright (c) 2026 ThinkReel
+
+.git
+.venv
+venv
+node_modules
+frontend/node_modules
+frontend/dist
+data
+dist
+build
+demos
+tests
+__pycache__
+**/__pycache__
+*.egg-info
+*.pyc
+*.log
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials.json
+service-account*.json
+
+# Paid course materials are not part of the application image.
+docs/course

@@ -17,7 +17,19 @@ from app.prompt.loader import render as render_template
 GENRE_TEMPLATES = {
     "production/discover.md", "production/creative_review.md",
     "production/creative_revision.md", "production/storyboard_visual_repair.md",
+    "production/script_patch.md",
 }
+
+REVIEW_CONCISE_GUIDANCE = (
+    "\n\n审查标准不变，最终反馈精简：每段 evidence/fix 尽量控制在120字以内，"
+    "直接引用冲突与可执行改法，不复述整段剧本。"
+    "同一问题不要在 issues 与 assessments 重复展开；不同问题、技术冲突及方向检查不得省略。")
+
+CAPABILITY_REPAIR_GUIDANCE = (
+    "如果画面明确只出现已绑定人物，其他人物参考确属冗余，可以仅清理未出镜人物的绑定，\n"
+    "无需为了通过校验改写原本正确的画面。多人、匿名人物或归属不明的描述必须先明确拍法。\n"
+    "反馈中的 fields/expected/actual 指出被拒绝的修改；当前分镜保留上一版有效内容，\n"
+    "按反馈一次修正全部冲突，不重复已被拒绝的修改。\n")
 
 
 def genre_guidance():
@@ -32,7 +44,10 @@ def render(name, **values):
     """
     result = render_template(name, **values)
     guidance = genre_guidance() if name in GENRE_TEMPLATES else ""
-    return result + guidance if guidance and guidance not in result else result
+    result = result + guidance if guidance and guidance not in result else result
+    if name == "production/creative_review.md":
+        result += REVIEW_CONCISE_GUIDANCE
+    return result
 
 
 def legacy_prompt_variants(prompt, schema):
@@ -41,10 +56,15 @@ def legacy_prompt_variants(prompt, schema):
     Remove only complete known supplemental guides to reuse pre-upgrade artifacts and unknown
     request identities.
     """
-    without_genres = prompt.replace(genre_guidance(), "")
-    variants = [prompt, without_genres]
+    variants = [prompt, prompt.replace(genre_guidance(), "")]
     if schema is CreativeReview:
+        variants.extend(value.replace(REVIEW_CONCISE_GUIDANCE, "") for value in variants[:])
         variants.extend(legacy_creative_review_prompt(value) for value in variants[:])
+    if schema.__name__ == "ShotPlan" and prompt.startswith("按实际视频参考容量调整分镜拍法，"):
+        variants.extend(value.replace(CAPABILITY_REPAIR_GUIDANCE, "").replace(
+            "保持每镜原生台词原文、说话人物、顺序及声音方案，不跨镜头移动已确认台词，",
+            "保持原生台词原文、说话人物、顺序及声音方案；必要时跨相邻镜头分配台词，")
+            for value in variants[:])
     return list(dict.fromkeys(variants))
 
 
@@ -65,7 +85,31 @@ class CreativeIssue(Schema):
     @field_validator("category", mode="before")
     @classmethod
     def normalize_category(cls, value):
-        return value.strip().lower() if isinstance(value, str) else value
+        if not isinstance(value, str):
+            return value
+        value = value.strip().lower()
+        # These are the three editorial assessment dimensions, never technical aliases.
+        return "editorial" if value in {"audience_appeal", "watchability", "craft"} else value
+
+
+class EpisodeRevision(Schema):
+    number: int = Field(ge=1)
+    title: str | None = Field(default=None, min_length=1)
+    synopsis: str | None = Field(default=None, min_length=1)
+    script: str | None = Field(default=None, min_length=1)
+    hook: str | None = Field(default=None, min_length=1)
+    cliffhanger: str | None = None
+
+
+class CandidateRevision(Schema):
+    candidate_id: str = Field(min_length=1)
+    rationale: str | None = Field(default=None, min_length=1)
+    episodes: list[EpisodeRevision] = Field(default_factory=list, max_length=100)
+
+
+class ScriptRevision(Schema):
+    """Only changed script fields; omitted fields are retained from the complete draft."""
+    patches: list[CandidateRevision] = Field(max_length=3)
 
 
 class CreativeAssessment(Schema):

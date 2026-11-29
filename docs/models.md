@@ -250,6 +250,7 @@ default_models:
 | `thinking` | 可选 enabled/disabled；文本请求传入 thinking.type，不配置时保留供应商默认 |
 | `script_thinking` | 可选 enabled/disabled，仅后台剧本生成、剧本审稿/复审及剧本修订覆盖 thinking |
 | `script_max_tokens` | 可选 1024–393216，剧本专用输出额度；未配置沿用 max_tokens，默认 DeepSeek 为 393216 |
+| `storyboard_max_tokens` | 可选 1024–393216，分镜创作及结构修复输出额度；未配置沿用 max_tokens，默认 DeepSeek 为 32768；批次按额度限制且至多 8 镜 |
 
 制作预算采用“先预留、收到用量后结算”。界面显示“已核算”与“待核算预估”，
 分别代表按返回用量计算的金额和仍保留的估值；两者之和为当前预计占用。

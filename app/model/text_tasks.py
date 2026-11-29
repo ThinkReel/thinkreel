@@ -23,6 +23,12 @@ def text_task(task):
 
 
 def text_task_spec(spec, schema):
+    if schema.__name__ == "ShotPlan":
+        effective = spec.model_copy(update={
+            "max_tokens": spec.storyboard_max_tokens or spec.max_tokens})
+        return effective, {"task": "storyboard", "thinking": effective.thinking,
+                           "max_tokens": effective.max_tokens, "model": effective.model,
+                           "base_url": effective.base_url, "temperature": effective.temperature}
     task = "script" if schema.__name__ == "ScriptResult" else current_text_task.get()
     if task != "script":
         return spec, None
@@ -35,3 +41,9 @@ def text_task_spec(spec, schema):
     profile = {"task": task, "thinking": effective.thinking, "max_tokens": effective.max_tokens,
                "model": effective.model, "base_url": effective.base_url, "temperature": effective.temperature}
     return effective, profile
+
+
+def storyboard_batch_size(spec):
+    """Leave space for verbose speech/state fields; never assume twenty shots fit."""
+    effective_tokens = getattr(spec, "storyboard_max_tokens", None) or spec.max_tokens
+    return max(1, min(8, (effective_tokens - 1024) // 2048))

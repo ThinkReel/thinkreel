@@ -12,6 +12,8 @@ from app.domain import ShotPlan
 from app.domain.narration import estimate_narration, voice_window
 from app.prompt import production as prompts
 from app.server.service.async_io import run_io
+from app.model.text_tasks import text_task_spec
+from pydantic import ValidationError
 
 
 class ReferenceCapabilityError(ValueError):
@@ -30,20 +32,117 @@ def character_names(name):
 
 
 def visible_character_text(shot, assets):
-    """视线括注只指示空间方向；其他字段中的人物描写仍须绑定。
+    """视线括注及明确画外声音不表示出镜；其他人物描写仍须绑定。
 
-    Gaze annotations indicate spatial direction only; character descriptions in other fields still
-    require binding.
+    Gaze annotations and explicit off-screen voices do not imply a visible character.
     """
     visible = "\n".join((shot.visual, shot.camera, shot.start_state, shot.end_state))
     for asset in assets:
         if asset.kind == "character":
             for name in character_names(asset.name):
                 visible = re.sub(r"[（(]\s*" + re.escape(name) + r"方向\s*[）)]", "", visible)
+                visible = re.sub(
+                    r"画外(?:传来|响起)\s*" + re.escape(name) + r"(?:的)?(?:声音|说话声|喊声|笑声)",
+                    "", visible)
     return visible
 
 
+def redundant_character_references(project, before, after):
+    """Only accept unchanged visuals when named subjects establish redundant character bindings."""
+    removed = set(before.asset_ids) - set(after.asset_ids)
+    assets = {asset.id: asset for asset in project.assets}
+    if not removed or any(aid not in assets or assets[aid].kind != "character" for aid in removed):
+        return False
+    visible = visible_character_text(after, project.assets)
+    if any(name in visible for aid in removed for name in character_names(assets[aid].name)):
+        return False
+    # Anonymous group descriptions cannot establish which character was absent.
+    anonymous = visible
+    for asset in project.assets:
+        if asset.kind == "character":
+            for name in sorted(character_names(asset.name), key=len, reverse=True):
+                anonymous = anonymous.replace(name, "")
+    if re.search(r"众人|多人|两人|二人|三人|四人|双方|彼此|另一[个人名男女]|其他人|"
+                 r"人群|他|她|大家|有人|一人|一个人|男人|女人|男子|女子|人物|角色|人影|身影|"
+                 r"\b(?:people|crowd|everyone|both|another|others|they|he|she|man|woman|person)\b",
+                 anonymous, re.I):
+        return False
+    return any(assets[aid].kind == "character"
+               and any(name in visible for name in character_names(assets[aid].name))
+               for aid in after.asset_ids if aid in assets)
+
+
 class StoryboardCapabilityOperations:
+    def cached_capability_repair(self, project, episode, original, shot_ids):
+        """Reuse a completed repair of this exact shot batch after validating all current guards."""
+        model_id, spec = self.settings.choose("text", project.brief)
+        _, profile = text_task_spec(spec, ShotPlan)
+        allowed = {"beat", "visual", "camera", "sound", "start_state", "end_state", "continuity",
+                   "asset_ids", "asset_variants", "speech_beats", "dialogue_check"}
+        for cache in reversed(list(project.text_cache.values())):
+            if cache.get("status") != "ready" or cache.get("model") != model_id:
+                continue
+            previous_profile = cache.get("profile")
+            if previous_profile is not None and (
+                    {k: v for k, v in previous_profile.items() if k != "max_tokens"} !=
+                    {k: v for k, v in profile.items() if k != "max_tokens"}):
+                continue
+            value = cache.get("result")
+            if not isinstance(value, dict) or "shots" not in value:
+                continue
+            try:
+                revised = ShotPlan.model_validate(value)
+                if self.capability_repair_issues(project, original, revised, shot_ids):
+                    continue
+                if any(before.model_dump(exclude=allowed) != after.model_dump(exclude=allowed)
+                       for before, after in zip(original.shots, revised.shots, strict=True)):
+                    continue
+                if all(before.asset_ids == after.asset_ids for before, after in
+                       zip(original.shots, revised.shots, strict=True)):
+                    continue
+                start = original.shots[0].order
+                preceding = next((s for s in episode.shots if s.order == start - 1), None)
+                self.validate_plan(project, revised.shots, start, len(original.shots), previous=preceding)
+                self.validate_storyboard_capabilities(project, revised.shots)
+                return revised
+            except (ValidationError, ValueError):
+                continue
+        return None
+
+    @staticmethod
+    def capability_repair_issues(project, original, revised, shot_ids):
+        issues = []
+        expected = [(s.id, s.order, s.duration) for s in original.shots]
+        actual = [(s.id, s.order, s.duration) for s in revised.shots]
+        if actual != expected:
+            return [{"fields": ["id", "order", "duration"], "expected": expected, "actual": actual,
+                     "reason": "能力调整不能改变镜头标识、顺序或时长"}]
+        for before, after in zip(original.shots, revised.shots, strict=True):
+            if (before.remote or before.clip or (shot_ids is not None and before.id not in shot_ids)) \
+                    and before != after:
+                fields = [name for name in type(before).model_fields
+                          if getattr(before, name) != getattr(after, name)]
+                issues.append({"order": before.order, "fields": fields,
+                               "reason": "已制作或本次范围外的镜头须逐字段保留"})
+            if project.brief.native_audio:
+                def lines(shot):
+                    return [(line.text, line.speaker, line.delivery) for line in
+                            (shot.speech_plan or []) if line.source == "native"]
+                if lines(before) != lines(after):
+                    issues.append({"order": before.order, "fields": ["speech_plan"],
+                                   "expected": lines(before), "actual": lines(after),
+                                   "reason": "不能删改或移动已确认原生台词及说话人物"})
+            if set(before.asset_ids) - set(after.asset_ids) and (
+                    before.visual, before.camera, before.start_state, before.end_state) == (
+                    after.visual, after.camera, after.start_state, after.end_state) \
+                    and not redundant_character_references(project, before, after):
+                issues.append({"order": before.order,
+                               "fields": ["asset_ids", "visual", "camera", "start_state", "end_state"],
+                               "expected": before.asset_ids, "actual": after.asset_ids,
+                               "reason": "不能仅删除仍出镜或归属不明的参考；须同步调整画面，"
+                                         "只有画面明确出现已绑定人物且被删人物未出镜时可清理冗余人物参考"})
+        return issues
+
     def choose_shot_video_model(self, project, shot, preferred=None):
         preferred = preferred or shot.request.get("_model_id")
         models = self.settings.video_adaptations(project.brief, preferred)
@@ -86,9 +185,10 @@ class StoryboardCapabilityOperations:
         Automatically adapt before saving or confirming drafts, at most twice; retain originals until a
         valid replacement exists.
         """
-        original = result
+        original = result.model_copy(deep=True)
+        feedback = []
         for round_number in range(3):
-            issues = []
+            issues = list(feedback)
             for shot in result.shots:
                 if shot_ids is not None and shot.id not in shot_ids:
                     continue
@@ -100,6 +200,12 @@ class StoryboardCapabilityOperations:
                 return result
             if round_number == 2:
                 raise ValueError("分镜模型能力自动调整未通过，原分镜已保留：" + issues[0]["reason"])
+            if round_number == 0:
+                cached = self.cached_capability_repair(project, episode, original, shot_ids)
+                if cached is not None:
+                    await run_io(self.checkpoint, job, f"第 {episode.script.number} 集："
+                                 "已复用通过当前校验的参考容量调整结果，未重复请求模型")
+                    return cached
             await run_io(self.checkpoint, job, f"第 {episode.script.number} 集："
                          f"正在按模型参考容量调整分镜，第 {round_number + 1} 轮")
             prompt = prompts.render(
@@ -107,24 +213,17 @@ class StoryboardCapabilityOperations:
                 constraints=json.dumps(self.settings.storyboard_video_constraints(project.brief), ensure_ascii=False),
                 content=result.model_dump_json(), issues=json.dumps(issues, ensure_ascii=False))
             revised = await self.text(project, prompt, ShotPlan, result.model_dump())
-            if [(s.id, s.order, s.duration) for s in revised.shots] != [
-                    (s.id, s.order, s.duration) for s in original.shots]:
-                raise ValueError("能力调整改变了镜头标识、顺序或时长，原分镜已保留")
-            if project.brief.native_audio:
-                def lines(shots):
-                    return [(line.text, line.speaker, line.delivery) for shot in shots
-                            for line in (shot.speech_plan or []) if line.source == "native"]
-                if lines(revised.shots) != lines(original.shots):
-                    raise ValueError("能力调整不能删改原生台词或说话人物，原分镜已保留")
-            revised = await self.ensure_storyboard_plan(project, episode, job, revised, task)
-            for before, after in zip(original.shots, revised.shots, strict=True):
-                if (before.remote or before.clip or (shot_ids is not None and before.id not in shot_ids)) \
-                        and before != after:
-                    raise ValueError("能力调整不能修改已制作或本次范围外的镜头，原分镜已保留")
-                if set(before.asset_ids) - set(after.asset_ids) and (
-                        before.visual, before.camera, before.start_state, before.end_state) == (
-                        after.visual, after.camera, after.start_state, after.end_state):
-                    raise ValueError("能力调整只删除了参考素材而没有调整画面，原分镜已保留")
+            feedback = self.capability_repair_issues(project, original, revised, shot_ids)
+            if feedback:
+                continue
+            try:
+                revised = await self.ensure_storyboard_plan(project, episode, job, revised, task)
+            except ValueError as error:
+                feedback = [{"reason": str(error), "fields": ["start_state", "end_state", "continuity"]}]
+                continue
+            feedback = self.capability_repair_issues(project, original, revised, shot_ids)
+            if feedback:
+                continue
             result = revised
         return result
 

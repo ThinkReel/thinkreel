@@ -6,6 +6,7 @@ import math
 
 from app.domain.narration import needs_voice
 from app.server.service.budget_service import budget_totals
+from app.model.text_tasks import storyboard_batch_size
 
 
 def production_estimate(project, catalog):
@@ -15,6 +16,11 @@ def production_estimate(project, catalog):
     remaining = {"image": 0.0, "video": 0.0, "speech": 0.0, "text": 0.0}
     unknown = set()
     assumptions = set()
+    try:
+        _, text_spec = catalog.choose("text", brief)
+        storyboard_size = storyboard_batch_size(text_spec)
+    except ValueError:
+        storyboard_size = 1
 
     def priced(kind, units, model_id=None):
         if units <= 0:
@@ -64,12 +70,12 @@ def production_estimate(project, catalog):
                 priced("video", shot.duration, shot.request.get("_model_id"))
             if needs_voice(shot, brief) and not shot.voice:
                 priced("speech", len(shot.narration) / 1000)
-        storyboard_calls += 2 * math.ceil(missing / 20)  # Draft and first review.
+        storyboard_calls += math.ceil(missing / storyboard_size)
         prompt_calls += math.ceil((missing + sum(not shot.request for shot in shots)) / 20)
         review_calls += math.ceil((missing + sum(not shot.remote and not shot.clip for shot in shots)) / 20)
 
     script_calls = 0 if project.selected_script or project.candidates else 2 * brief.episodes
-    other_calls = storyboard_calls + prompt_calls + review_calls + (not project.assets)
+    other_calls = storyboard_calls + prompt_calls + review_calls + (not project.assets)  # Includes draft reviews.
     if script_calls or other_calls:
         try:
             _, spec = catalog.choose("text", brief)
@@ -85,6 +91,8 @@ def production_estimate(project, catalog):
                                      for asset in project.assets)
                 input_allowance = context_bytes + 4096
                 tokens = (script_calls * (input_allowance + (spec.script_max_tokens or spec.max_tokens))
+                          + storyboard_calls * (input_allowance + (
+                              getattr(spec, "storyboard_max_tokens", None) or spec.max_tokens))
                           + other_calls * (input_allowance + spec.max_tokens))
                 remaining["text"] = tokens * spec.unit_price / 1_000_000
                 assumptions.add("text")
