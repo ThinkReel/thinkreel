@@ -6,7 +6,15 @@
 Validate text responses locally; retain malformed responses for archiving without another
 provider request.
 """
+import json
+import logging
+
 from pydantic import ValidationError
+
+from app.model.providers.recovery import recover
+
+
+logger = logging.getLogger(__name__)
 
 
 class TextOutputError(ValueError):
@@ -26,10 +34,19 @@ def validate_text_output(output, schema, usage=None, finish_reason=None):
     try:
         return schema.model_validate_json(content)
     except ValidationError as error:
+        recovered = recover(content, schema)
+        if recovered is not None:
+            logger.info("模型响应已本地恢复 schema=%s；未重新请求供应商", schema.__name__)
+            return recovered
         errors = error.errors(include_url=False)
         locations = []
         for item in errors[:3]:
             location = ".".join(map(str, item["loc"])) or "JSON"
+            if item["type"] == "json_invalid":
+                try:
+                    json.loads(content)
+                except json.JSONDecodeError as syntax:
+                    location += f"（第 {syntax.lineno} 行，第 {syntax.colno} 列）"
             value = item.get("input")
             # 只补充短枚举值；正文、超长内容及其它校验输入不进入诊断日志。
             # Include only short enum values; exclude body text, long content and other validation inputs from
