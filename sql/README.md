@@ -1,6 +1,6 @@
 # SQL 目录与初始化
 
-表、字段、索引说明统一来自 `app/persistence/database/schema.py`，
+表、字段、索引说明统一来自 `app/storage/database/schema.py`，
 由 `scripts/generate_schema.py` 生成两种方言；不要直接修改生成结果。
 存储分工、正文分流与检索链见 [存储组织关系](../docs/storage-architecture.md)，
 全部实际字段见 [字段字典](../docs/database-fields.md)。

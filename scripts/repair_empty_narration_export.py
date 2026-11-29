@@ -8,8 +8,8 @@ import json
 
 from app.config.settings import Settings
 from app.domain.narration import audio_source
-from app.persistence.production_store import ProductionStore
-from app.persistence.repository import create_repository
+from app.storage.production_store import ProductionStore
+from app.storage.repository import create_repository
 from app.server.service.production_service import ProductionService
 from app.utils.time import now
 

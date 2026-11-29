@@ -17,7 +17,7 @@ from app.domain.narration import audio_source, narration_cue, needs_voice, voice
 from app.media.subtitle_layout import document as subtitle_document
 
 
-class Media:
+class MediaProcessor:
     def __init__(self, root, registry=None):
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)

@@ -1,6 +1,6 @@
 # SQL 实际字段字典
 
-由 `scripts/generate_schema.py` 根据 `app/persistence/database/schema.py` 生成；运行 `--check` 同时检查 SQL 与本字典。
+由 `scripts/generate_schema.py` 根据 `app/storage/database/schema.py` 生成；运行 `--check` 同时检查 SQL 与本字典。
 
 所有业务表使用数据库自增 `id` 与唯一字符串业务标识；API 的 `id` 映射到业务标识。除不可变原件表外均使用 `revision` 做 CAS。未知集合或字段直接拒绝。
 

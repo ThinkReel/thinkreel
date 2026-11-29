@@ -1,7 +1,7 @@
 # SQL 字段类型检查
 
 按当前领域模型、请求限制、实际写入值和查询方式检查全部业务表。
-字段明细见 [实际字段字典](database-fields.md)，定义来自 `app/persistence/database/schema.py`。
+字段明细见 [实际字段字典](database-fields.md)，定义来自 `app/storage/database/schema.py`。
 
 ## 已修正
 

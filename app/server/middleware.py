@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
 
 from app.config.logging_config_loader import request_id_var
-from app.persistence.local_store import Conflict
+from app.storage.local_store import Conflict
 from app.domain.errors import FileError
 from app.utils.public_errors import log_failure, public_error
 

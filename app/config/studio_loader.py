@@ -18,7 +18,7 @@ def load_studio(path):
         return document
     if source != "database":
         raise ValueError("config_store.source 必须是 yaml 或 database")
-    from app.persistence.database.database_client import DatabaseClient
+    from app.storage.database.database_client import DatabaseClient
     database = DatabaseClient.from_config(database_config(document, config_store=True), create_schema=False)
     try:
         row = database.get("model_configs", store.get("document_id", "active"))

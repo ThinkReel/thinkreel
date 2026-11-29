@@ -12,8 +12,8 @@ import hashlib
 from sqlalchemy import select
 
 from app.server.service.content_service import canonical, row_envelope
-from app.persistence.database.schema import components, ledger, operations
-from app.persistence.errors import Conflict
+from app.storage.database.schema import components, ledger, operations
+from app.storage.errors import Conflict
 from app.utils.time import now
 
 BRIEF_FIELDS = ("title", "requirements", "style", "episodes", "episode_seconds", "shot_seconds",

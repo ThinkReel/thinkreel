@@ -1,5 +1,18 @@
 # 制作链路与职责
 
+## 目录职责
+
+| 目录 | 职责 |
+| --- | --- |
+| `app/agent/` | 产品侧对话运行时与制作工具编排 |
+| `app/engine/` | 可复用的 Agent 执行框架，装配模型、工具、中间件、技能与检查点 |
+| `app/protocol/` | 对外 SSE 事件的数据结构与序列化协议 |
+| `app/context/` | 会话、消息历史、长期记忆及模型上下文管理 |
+| `app/storage/` | SQL、缓存、搜索和对象存储适配，以及 Repository 事务组合 |
+
+业务校验与制作规则位于 `app/server/service/`；`context` 通过存储接口读写数据，
+`protocol` 定义传输事件，事件生产与订阅由运行时和服务层负责。
+
 公开错误由 `app/utils/public_errors.py` 统一映射为用户文案；HTTP 异常处理器、
 Worker 和聊天运行时负责记录诊断及问题编号。`PublicRoute` 在 JSON 编码后的响应边界
 投影项目、任务及历史产物，不缓冲文件或 SSE；SSE 则在事件发送和重放边界执行投影。
@@ -147,7 +160,7 @@ Service 负责取数，通用存储层只执行查询。笔记和模板变化参
 import asyncio
 from app.config.settings import Settings
 from app.domain import Brief, Stage, Submit
-from app.persistence.local_store import Storage
+from app.storage.local_store import Storage
 from app.server.service.production_service import ProductionService
 
 async def main():
@@ -187,15 +200,15 @@ mock 剧本仍为流程样例，创作品质须通过真实模型输出与人工
 | `app/server/service/production_service.py`、`production_stages.py`、`generation_service.py` | 制作入口、阶段编排和可恢复模型调用，负责门禁、事务、断点和费用 |
 | `app/server/service/file_service.py`、`media_service.py` | 文件登记、归档/恢复编排、签名与业务访问 |
 | `app/server/service/content_service.py`、`project_storage_service.py` | 正文存取策略、项目组件拆装和账本业务规则，由 Repository/ProductionStore 组合调用 |
-| `app/persistence/local_store.py` | 通用 SQLite JSON 文档、事务和版本校验，不含制作业务 |
+| `app/storage/local_store.py` | 通用 SQLite JSON 文档、事务和版本校验，不含制作业务 |
 | `app/server/worker.py` | 单进程队列、重启恢复、远程查询与媒体待同步归档 |
 | `app/media/processor.py` | FFmpeg、字幕及音视频处理，依赖注入媒体访问能力 |
-| `app/persistence/object_storage.py` | OSS/COS/TOS SDK、对象上传/下载/签名适配 |
+| `app/storage/object_storage.py` | OSS/COS/TOS SDK、对象上传/下载/签名适配 |
 | `app/server/service/conversation_service.py`、`stream_processor.py` | 会话恢复视图、持久事件生产与独立订阅 |
 | `app/server/bootstrap.py` | 应用装配及生命周期 |
 | `app/server/request/`、`routes/`、`controllers.py`、`middleware.py` | DTO、分资源路由、装配、认证、错误映射和日志 |
 | `app/agent/production_tools.py` | 当前会话制作工具；图与 SSE 编排在 ChatRuntime |
-| `app/persistence/repository.py`、`production_store.py` | 可配置 SQL/RDS、OpenSearch、Redis 组合；SQL 真源、制作 outbox 和故障恢复 |
+| `app/storage/repository.py`、`production_store.py` | 可配置 SQL/RDS、OpenSearch、Redis 组合；SQL 真源、制作 outbox 和故障恢复 |
 | `app/agent/chat_runtime.py` | 会话流事件、模型切换与检查点，用户可见身份始终为 ThinkReel |
 | `frontend/src/`、`app/static/` | React JS 组件与 API/SSE 状态管理；Vite 构建产物随 wheel 发布 |
 | `app/cli/` | POST API 命令行客户端 |
@@ -291,7 +304,7 @@ flowchart LR
     API --> Chat[ChatRuntime]
     Chat --> SM[SessionManager / Conversation / SessionUtils]
     Chat --> MM[MemoryManager / 长期偏好]
-    Chat --> DM[UserDeepAgentManager / DeepAgent]
+    Chat --> DM[AgentCache / DeepAgent]
     DM --> AF[原 AgentFactory]
     AF --> LC[LangChain 文本模型]
     AF --> SK[原技能加载机制 / SKILL.md]
@@ -306,15 +319,15 @@ flowchart LR
 
 | 原工程模块 | 当前实际复用方式 |
 | --- | --- |
-| `app/deep/core/config.py`、`factory.py` | 保留配置、技能装配、工具、中间件、沙箱、子代理与租户扩展；注入文本模型及异步检查点 |
-| `app/deep/deep_agent.py`、`user_deep_agent_manager.py` | 运行包装和会话/模型缓存；替换旧 wheel、Redis 与 OAuth 耦合 |
-| `app/deep/skills/loader.py`、`skills/skills/` | 保留技能加载机制，八项短视频技能覆盖策划到发布复盘；工厂将技能暂存到会话工作区 |
-| `app/deep/subagents/definitions.py` | 保留动态注册与发现；默认专家改为编剧、视觉导演、后期 |
-| `app/deep/middleware/`、`sandbox/`、`checkpoint/` | 默认受限文件系统；Daytona/E2B/Volc 使用独立扩展；检查点支持 memory/sqlite/custom，旧 LanceDB 明确不支持当前协议 |
-| `app/memory/session_memory_state.py` | 沿用消息结构、原始工具轮次、精简/转换助手函数；当前运行调用其记忆检索接口 |
-| `app/memory/session_manager.py`、`memory_manager.py` | 异步接口、消息 ID 与记忆语义；SQL 实体/正文引用与批量分页 |
-| `app/persistence/database/schema.py`、`repository.py` | SQLite/MySQL 统一实体契约与事务、索引 outbox；本版本使用新库基线 |
-| `app/event/` | 沿用 RUN、TEXT_MESSAGE、TOOL_CALL、STATE_SNAPSHOT SSE 协议；修正文本事件角色校验 |
+| `app/engine/core/config.py`、`factory.py` | 保留配置、技能装配、工具、中间件、沙箱、子代理与租户扩展；注入文本模型及异步检查点 |
+| `app/engine/deep_agent.py`、`cache.py` | 运行包装和会话/模型缓存；替换旧 wheel、Redis 与 OAuth 耦合 |
+| `app/engine/skills/loader.py`、`skills/library/` | 保留技能加载机制，九项短视频技能覆盖策划到发布复盘；工厂将技能暂存到会话工作区 |
+| `app/engine/subagents/definitions.py` | 保留动态注册与发现；默认专家改为编剧、视觉导演、后期 |
+| `app/engine/middleware/`、`sandbox/`、`checkpoint/` | 默认受限文件系统；Daytona/E2B/Volc 使用独立扩展；检查点支持 memory/sqlite/custom，旧 LanceDB 明确不支持当前协议 |
+| `app/context/session_memory_state.py` | 沿用消息结构、原始工具轮次、精简/转换助手函数；当前运行调用其记忆检索接口 |
+| `app/context/session_manager.py`、`memory_manager.py` | 异步接口、消息 ID 与记忆语义；SQL 实体/正文引用与批量分页 |
+| `app/storage/database/schema.py`、`repository.py` | SQLite/MySQL 统一实体契约与事务、索引 outbox；本版本使用新库基线 |
+| `app/protocol/` | 沿用 RUN、TEXT_MESSAGE、TOOL_CALL、STATE_SNAPSHOT SSE 协议；修正文本事件角色校验 |
 | `app/config/`、`app/utils/` | 复用 YAML、请求 ID 日志、轮转、日期、文本、序列化、重试等基础工具 |
 | `run.py`、`app/server/api.py`、`bin/` | 保留入口与脚本用途，改为本地项目配置及安全的安装/打包流程 |
 

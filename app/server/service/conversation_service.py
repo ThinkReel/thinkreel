@@ -8,7 +8,7 @@ producers.
 """
 from app.server.service.conversation_activity import fold_legacy_actions
 from app.utils.chat_messages import current_chat_text
-from app.persistence.errors import Conflict
+from app.storage.errors import Conflict
 from app.server.service.async_io import run_io
 from app.server.service.content_service import search_references
 from app.utils.time import now

@@ -5,7 +5,7 @@
 
 Compatible project script entry point; installed users can call thinkreel-sql directly.
 """
-from app.persistence.database.migrate import main
+from app.storage.database.migrate import main
 
 if __name__ == "__main__":
     main()

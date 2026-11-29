@@ -9,7 +9,7 @@ replacement separately.
 import json
 
 from app.domain import ScriptCandidate, ScriptResult, Stage, uid
-from app.persistence.errors import Conflict
+from app.storage.errors import Conflict
 from app.prompt import production as prompts
 from app.server.service.async_io import run_io
 from app.utils.time import now

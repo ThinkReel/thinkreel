@@ -14,10 +14,10 @@ from pathlib import Path
 from sqlalchemy import or_, select
 
 from app.server.service.content_service import object_config
-from app.persistence.object_storage import ObjectStore
+from app.storage.object_storage import ObjectStore
 from app.utils.time import now
-from app.persistence.database.schema import media_files
-from app.persistence.index_outbox import later
+from app.storage.database.schema import media_files
+from app.storage.index_outbox import later
 
 logger = logging.getLogger(__name__)
 

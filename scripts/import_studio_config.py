@@ -9,7 +9,7 @@ import argparse
 from pathlib import Path
 
 from app.config.yaml_config_loader import YamlConfigLoader
-from app.persistence.database.database_client import DatabaseClient
+from app.storage.database.database_client import DatabaseClient
 from app.config.connections import database_config, persistence_connections
 
 

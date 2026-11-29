@@ -83,7 +83,7 @@ Redis ACL 用户、端口、db、TLS 均按实例填写，默认 db=0；只需�
 
 ## 实体、正文与事务
 
-SQLite 与 MySQL 使用同一字段模型 `app/persistence/database/schema.py`：
+SQLite 与 MySQL 使用同一字段模型 `app/storage/database/schema.py`：
 
 所有业务表使用两类标识：数据库 `id` 为自增主键（MySQL `BIGINT AUTO_INCREMENT`，
 SQLite `INTEGER PRIMARY KEY AUTOINCREMENT`）；业务标识为非空字符串并建立唯一约束。

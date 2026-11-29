@@ -15,8 +15,8 @@ from app.server.controllers import register_routes
 from app.server.middleware import configure_http
 from app.server.service.production_service import ProductionService
 from app.config.settings import Settings
-from app.persistence.repository import create_repository
-from app.persistence.production_store import ProductionStore
+from app.storage.repository import create_repository
+from app.storage.production_store import ProductionStore
 from app.server.worker import Worker
 
 

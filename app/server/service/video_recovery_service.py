@@ -8,7 +8,7 @@ after confirmed termination.
 """
 from app.domain import Stage, uid
 from app.domain.errors import Pending
-from app.persistence.local_store import Conflict
+from app.storage.local_store import Conflict
 from app.server.service.async_io import run_io
 from app.utils.time import now
 from app.utils.diagnostics import DiagnosticError

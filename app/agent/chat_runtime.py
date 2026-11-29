@@ -20,29 +20,29 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
-from app.deep.core.config import AgentConfig, SkillsConfig, SubAgentConfig
-from app.deep.deep_agent import DeepAgent
-from app.deep.mock_model import ProductionMockModel
-from app.deep.model_usage_callback import ModelUsageCallback
-from app.deep.subagents.definitions import subagent_registry
-from app.deep.user_deep_agent_manager import UserDeepAgentManager
+from app.engine.core.config import AgentConfig, SkillsConfig, SubAgentConfig
+from app.engine.deep_agent import DeepAgent
+from app.engine.mock_model import ProductionMockModel
+from app.engine.model_usage_callback import ModelUsageCallback
+from app.engine.subagents.definitions import subagent_registry
+from app.engine.cache import AgentCache
 from app.domain import Decision, Submit, Stage, ScriptRevision
 from app.server.service.production_estimate_service import production_estimate
-from app.event.base_event import BaseEvent
-from app.event.lifecycle_event import RunStartedEvent, RunFinishedEvent, RunErrorEvent
-from app.event.text_message_event import TextMessageContentEvent
-from app.event.tool_call_event import ToolCallStartEvent, ToolCallResultEvent
-from app.memory.memory_manager import MemoryManager
-from app.memory.session_manager import SessionManager
-from app.memory.session_memory_state import SessionUtils
-from app.persistence.local_store import Conflict
-from app.attachment.attachment_manager import AttachmentManager
-from app.deep.middleware.attachment_middleware import AttachmentMiddleware
-from app.deep.middleware.chat_step_budget_middleware import ChatStepBudgetMiddleware
-from app.deep.middleware.public_tool_error_middleware import PublicToolErrorMiddleware
+from app.protocol.base_event import BaseEvent
+from app.protocol.lifecycle_event import RunStartedEvent, RunFinishedEvent, RunErrorEvent
+from app.protocol.text_message_event import TextMessageContentEvent
+from app.protocol.tool_call_event import ToolCallStartEvent, ToolCallResultEvent
+from app.context.memory_manager import MemoryManager
+from app.context.session_manager import SessionManager
+from app.context.session_memory_state import SessionUtils
+from app.storage.local_store import Conflict
+from app.artifact.artifact_store import ArtifactStore
+from app.engine.middleware.artifact_middleware import ArtifactMiddleware
+from app.engine.middleware.chat_step_budget_middleware import ChatStepBudgetMiddleware
+from app.engine.middleware.public_tool_error_middleware import PublicToolErrorMiddleware
 from app.domain.chat_commands import ChatRequest, SessionCreate, ChatAction
 from app.prompt.loader import load
-from app.persistence.repository import create_repository
+from app.storage.repository import create_repository
 from app.agent.production_tools import production_tools
 from app.agent.presentation import public_text, error_message
 from app.utils.public_errors import log_failure, public_error, public_event, public_payload
@@ -56,7 +56,7 @@ from app.utils.chat_messages import current_chat_event
 __all__ = ["ChatRuntime", "ChatRequest", "SessionCreate", "ChatAction"]
 
 logger = logging.getLogger(__name__)
-SKILLS = Path(__file__).resolve().parents[1] / "deep/skills/skills"
+SKILLS = Path(__file__).resolve().parents[1] / "engine/skills/library"
 PROMPT = load("agentic/video_agent.md")
 
 
@@ -70,7 +70,7 @@ class ChatRuntime:
         self.conversations = ConversationService(self.sessions)
         self.session_projects = SessionProjectService(self.sessions, service)
         self.memories = MemoryManager(self.repository)
-        self.agents = UserDeepAgentManager()
+        self.agents = AgentCache()
         self.resources = AsyncExitStack()
         self.locks = {}
         self.prepare_locks = {}
@@ -299,7 +299,7 @@ class ChatRuntime:
             extra_body={"thinking": {"type": spec.thinking}} if spec.thinking else None)
         tools = self.tools(session_id)
         config = AgentConfig(system_prompt=PROMPT, tools=tools,
-            middlewares=[AttachmentMiddleware(AttachmentManager(self.service.media)), ChatStepBudgetMiddleware(),
+            middlewares=[ArtifactMiddleware(ArtifactStore(self.service.media)), ChatStepBudgetMiddleware(),
                          PublicToolErrorMiddleware()],
             skills=SkillsConfig(directories=[str(SKILLS)]),
             subagents=[SubAgentConfig(**s.model_dump(exclude={"model"})) for s in subagent_registry.list_all()],

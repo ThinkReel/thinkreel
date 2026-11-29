@@ -7,9 +7,9 @@ from pathlib import Path
 from app.config.settings import Settings
 from app.domain import EpisodeNarrationUpdate
 from app.domain.narration import estimate_narration, voice_window
-from app.memory.session_manager import SessionManager
-from app.persistence.production_store import ProductionStore
-from app.persistence.repository import create_repository
+from app.context.session_manager import SessionManager
+from app.storage.production_store import ProductionStore
+from app.storage.repository import create_repository
 from app.server.service.production_service import ProductionService
 
 

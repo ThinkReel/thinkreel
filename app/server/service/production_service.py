@@ -27,10 +27,10 @@ from datetime import datetime, timezone
 import json
 
 from app.domain import Brief, Episode, Project, Stage, EpisodeNarrationUpdate, uid
-from app.media.processor import Media
-from app.persistence.local_store import Conflict
+from app.media.processor import MediaProcessor
+from app.storage.local_store import Conflict
 from app.server.service.media_service import MediaRegistry
-from app.persistence.production_store import production_store
+from app.storage.production_store import production_store
 
 
 def now():
@@ -81,7 +81,7 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
         self.storage = production_store(storage, settings)
         self.settings = settings
         root = (settings.persistence.media_path or settings.data_dir / "media")
-        self.media = Media(root)
+        self.media = MediaProcessor(root)
         self.media.registry = MediaRegistry(self.media.root, self.storage, settings.persistence.media)
         self.transcriber = NativeTranscriber(settings.data_dir / "models/whisper")
 

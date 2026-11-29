@@ -13,8 +13,8 @@ from pathlib import Path
 from sqlalchemy import URL, select
 
 from app.config.settings import Settings
-from app.persistence.database.database_client import DatabaseClient
-from app.persistence.database.schema import blobs, metadata
+from app.storage.database.database_client import DatabaseClient
+from app.storage.database.schema import blobs, metadata
 
 
 def audit(client, root):

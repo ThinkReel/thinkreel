@@ -5,6 +5,6 @@
 
 Legacy import compatibility; the persistence layer owns object storage adapters.
 """
-from app.persistence.object_storage import ObjectStore
+from app.storage.object_storage import ObjectStore
 
 __all__ = ["ObjectStore"]

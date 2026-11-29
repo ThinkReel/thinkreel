@@ -5,7 +5,7 @@ from fastapi import Header
 from fastapi.responses import StreamingResponse
 from app.server.request.chat_request import ChatRequest, SessionCreate, SessionUpdate, ChatAction, StreamResume
 from app.server.routes.parameters import ResourceId
-from app.persistence.local_store import Conflict
+from app.storage.local_store import Conflict
 from app.domain import chat_commands
 from app.server.request.chat_request import ProjectSwitch
 

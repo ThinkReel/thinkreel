@@ -2,7 +2,7 @@
 import asyncio
 import json
 
-from app.persistence.errors import Conflict
+from app.storage.errors import Conflict
 from app.server.service.async_io import run_io
 
 
