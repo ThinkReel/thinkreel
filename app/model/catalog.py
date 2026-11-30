@@ -59,19 +59,24 @@ class ModelCatalog:
     def reference_capacity(spec):
         return min(1, spec.max_reference_images) if spec.reference_mode == "first_frame" else spec.max_reference_images
 
-    def video_adaptations(self, brief, preferred=None):
+    def video_adaptations(self, brief, preferred=None, *, duration=None):
         """同供应商、同连接、单价不增加的能力适配；项目模型偏好不变。
 
         Adapt capabilities within the same provider and connection without increasing unit price; retain
         project model preferences.
         """
+        if preferred and (preferred not in self.models or self.models[preferred].kind != "video"):
+            raise ValueError("原视频模型不存在或类型不匹配，请检查模型配置")
         primary_id, primary = (preferred, self.models[preferred]) if preferred else self.choose("video", brief)
+        if self.mode == "real" and (not self.configured(primary) or primary.unit_price <= 0):
+            raise ValueError("视频模型未配置密钥或正数价格，请检查模型配置")
+        duration = brief.shot_seconds if duration is None else duration
         price = primary.price_for_resolution(brief.resolution, brief.native_audio)
         alternatives = []
         for key, spec in self.models.items():
             if (key == primary_id or spec.kind != "video" or spec.provider != primary.provider
                     or spec.base_url != primary.base_url or spec.key_env != primary.key_env
-                    or brief.ratio not in spec.aspect_ratios or brief.shot_seconds not in spec.durations
+                    or brief.ratio not in spec.aspect_ratios or duration not in spec.durations
                     or brief.resolution not in spec.resolutions or (brief.native_audio and not spec.native_audio)):
                 continue
             if self.mode == "real" and (not self.configured(spec) or spec.unit_price <= 0):

@@ -170,7 +170,7 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
         project = Project.model_validate(self.storage.get("projects", id))
         for episode in project.episodes:
             optimization = episode.storyboard_draft.get("quality_optimization", {})
-            if optimization.get("status") == "paused":
+            if optimization.get("status") in {"paused", "needs_edit"}:
                 optimization["message"] = self.quality_pause_message(optimization)
             self.quality_text_key(project, episode)
         return project
@@ -896,6 +896,11 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
         if any(self.export_ready(project, e) for e in episodes):
             return Stage.EDIT, "局部处理声音字幕并合成可用分集；异常保留待优化状态"
         if any(not e.output or e.output.get("quality_status") == "review" for e in episodes):
+            if any(e.storyboard_draft.get("quality_optimization", {}).get("status") == "needs_edit"
+                   and self.quality_convergence_state(project, e, e.storyboard_draft["quality_optimization"])[
+                       "input_key"] == e.storyboard_draft["quality_optimization"].get("convergence", {}).get("input_key")
+                   for e in episodes):
+                return None, "自动优化未取得有效进展，已停止重复提交；请调整对应镜头方案，已完成内容保留"
             if any(e.storyboard_draft.get("quality_optimization", {}).get("status") in {"needs_edit", "paused"}
                    for e in episodes):
                 return None, "其他可执行制作已完成；修复进度已保存，可继续自动优化剩余镜头"

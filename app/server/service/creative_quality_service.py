@@ -31,6 +31,9 @@ class CreativeQualityOperations(QualityDirectionOperations):
     QUALITY_REPAIR_ROUNDS = 6
     QUALITY_REPAIR_TOTAL_ROUNDS = 18
     QUALITY_REVIEW_FORMAT_ROUNDS = 2
+    QUALITY_OPTIMIZATION_VERSION = 4
+    QUALITY_STAGNATION_LIMIT = 3
+    QUALITY_CAPABILITY_VERSION = 2
 
     @staticmethod
     def quality_pause_message(state):
@@ -87,6 +90,14 @@ class CreativeQualityOperations(QualityDirectionOperations):
         state = episode.storyboard_draft.get("quality_optimization", {})
         key = self.quality_text_key(project, episode)
         cache = project.text_cache.get(key, {})
+        if (state.get("status") == "needs_edit"
+                and cache.get("status") not in {"received", "ready", "submitting", "invalid"}
+                and self.quality_convergence_state(project, episode, state).get("input_key")
+                == state.get("convergence", {}).get("input_key")):
+            affected = {sid for direction in state.get("directions", [])
+                        for sid in direction.get("editable_shot_ids", [])}
+            if not affected or affected.intersection(s.id for s in targets):
+                raise ValueError(self.quality_pause_message(state))
         if (cache.get("status") in {"received", "ready"}
                 and state.get("fingerprint") != self.quality_optimization_fingerprint(project, episode)):
             raise TextSubmissionUnconfirmed(
@@ -111,21 +122,46 @@ class CreativeQualityOperations(QualityDirectionOperations):
 
     @staticmethod
     def quality_continuity_constraints(shots, allowed):
-        """Compile exact continuation boundaries, including immutable paid neighbors."""
+        """Include factual boundaries across cuts as well as exact continuations."""
         constraints = []
         for previous, shot in zip(shots, shots[1:], strict=False):
-            if shot.continuity != "continue" or not {previous.id, shot.id} & allowed:
+            if not {previous.id, shot.id} & allowed:
                 continue
             constraints.append({
                 "previous_shot_id": previous.id, "shot_id": shot.id,
                 "previous_editable": previous.id in allowed, "shot_editable": shot.id in allowed,
                 "previous_end_state": previous.end_state, "shot_start_state": shot.start_state,
                 "previous_asset_ids": previous.asset_ids, "shot_asset_ids": shot.asset_ids,
+                "continuity": shot.continuity,
+                "previous_visual": previous.visual, "shot_visual": shot.visual,
                 "rule": ("若保留 continue，两端状态逐字一致且素材集合一致；"
                          "不可修改端的原值固定。需要改变动作起点或素材时，"
-                         "只在可修改的后镜采用有剧情依据的 cut，并同步修改画面和起止状态。"),
+                         "只在可修改的后镜采用有剧情依据的 cut，并同步修改画面和起止状态。"
+                         "cut 仍须继承同一事件已经发生的事实，不能撤销前镜的动作或道具变化。"
+                         "前镜已经渗水、加压或完成操作时，后镜不得声称仍干燥、压力归零或首次操作。"),
             })
         return constraints
+
+    def quality_convergence_state(self, project, episode, previous):
+        """Keep failed attempts across jobs only for unchanged inputs and edit permissions."""
+        fingerprint = self.quality_optimization_fingerprint(project, episode)
+        scope = [[s.id, bool(s.clip), s.remote.get("status", ""), bool(s.remote.get("checked_at"))]
+                 for s in episode.shots]
+        key = hashlib.sha256(json.dumps(
+            [fingerprint, scope, self.QUALITY_CAPABILITY_VERSION], sort_keys=True).encode()).hexdigest()
+        old = previous.get("convergence", {})
+        if (previous.get("version") == self.QUALITY_OPTIMIZATION_VERSION
+                and old.get("input_key") == key):
+            return dict(old)
+        return {"input_key": key, "stagnant_attempts": 0, "attempts": []}
+
+    @staticmethod
+    def quality_record_failed_attempt(convergence, result, feedback):
+        payload = result.model_dump(exclude_none=True) if result is not None else None
+        convergence["stagnant_attempts"] += 1
+        convergence["attempts"] = [*convergence.get("attempts", []), {
+            "patch_hash": hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest(),
+            "reason": feedback, "patches": payload}][-3:]
 
     def merge_quality_patches(self, project, episode, result, allowed, directions=None, confirmed_failed_ids=()):
         """固定字段取原值；仅合并未提交镜头的可修改字段，然后校验完整候选。
@@ -133,6 +169,15 @@ class CreativeQualityOperations(QualityDirectionOperations):
         Retain original fixed fields, merge only editable fields of unsubmitted shots, then validate the
         full candidate.
         """
+        # #region debug-point A:merge-entry
+        import os
+        if os.getenv("QUALITY_DEBUG_URL"):
+            import urllib.request
+            try:
+                urllib.request.urlopen(urllib.request.Request(os.environ["QUALITY_DEBUG_URL"], data=json.dumps({"sessionId": "quality-convergence", "runId": os.getenv("QUALITY_DEBUG_RUN", "pre-fix"), "hypothesisId": "A", "msg": "[DEBUG] merge-entry", "data": {"allowed": sorted(allowed), "patches": [p.shot_id for p in result.patches]}}).encode(), headers={"Content-Type": "application/json"}), timeout=2).read()
+            except (OSError, ValueError):
+                pass
+        # #endregion
         originals = {s.id: s for s in episode.shots}
         patches = {}
         directions_by_id = {d["direction_id"]: d for d in (directions or [])}
@@ -182,9 +227,23 @@ class CreativeQualityOperations(QualityDirectionOperations):
             if state == previous.end_state:
                 shot.start_state = state
         changes = [after.id for before, after in zip(episode.shots, candidate, strict=True) if after != before]
+        # #region debug-point B:merge-validation
+        if os.getenv("QUALITY_DEBUG_URL"):
+            try:
+                urllib.request.urlopen(urllib.request.Request(os.environ["QUALITY_DEBUG_URL"], data=json.dumps({"sessionId": "quality-convergence", "runId": os.getenv("QUALITY_DEBUG_RUN", "pre-fix"), "hypothesisId": "B", "msg": "[DEBUG] merge-validation", "data": {"changes": changes, "beats": {s.id: [b.model_dump() for b in s.speech_beats] for s in candidate if s.id in changes}}}).encode(), headers={"Content-Type": "application/json"}), timeout=2).read()
+            except (OSError, ValueError):
+                pass
+        # #endregion
         self.validate_plan(project, candidate)
         self.validate_storyboard_capabilities(project, candidate)
         self.validate_storyboard_speech(project, episode, candidate)
+        # #region debug-point A:merge-accepted
+        if os.getenv("QUALITY_DEBUG_URL"):
+            try:
+                urllib.request.urlopen(urllib.request.Request(os.environ["QUALITY_DEBUG_URL"], data=json.dumps({"sessionId": "quality-convergence", "runId": os.getenv("QUALITY_DEBUG_RUN", "pre-fix"), "hypothesisId": "A", "msg": "[DEBUG] merge-accepted", "data": {"changes": changes}}).encode(), headers={"Content-Type": "application/json"}), timeout=2).read()
+            except (OSError, ValueError):
+                pass
+        # #endregion
         return candidate, changes
 
     def quality_optimization_fingerprint(self, project, episode):
@@ -204,6 +263,72 @@ class CreativeQualityOperations(QualityDirectionOperations):
                 return int(value)
             return value
         return hashlib.sha256(json.dumps(canonical(content), sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+    async def apply_quality_candidate(self, project, episode, candidate, changes, directions, rounds,
+                                      confirmed_failed_ids=()):
+        """Apply validated fields identically for fresh and locally recovered patches."""
+        from app.domain import ShotPlan
+
+        original = ShotPlan(shots=[s.model_copy(deep=True) for s in episode.shots])
+        changed_fields = {
+            after.id: sorted(field for field in self.QUALITY_REPAIR_FIELDS
+                             if getattr(before, field) != getattr(after, field))
+            for before, after in zip(original.shots, candidate, strict=True) if after.id in changes}
+        for direction in directions:
+            applied = direction.setdefault("applied_changes", {})
+            for sid, fields in changed_fields.items():
+                if sid in direction["editable_shot_ids"]:
+                    applied[sid] = sorted(set(applied.get(sid, [])) | set(fields))
+        await run_io(self.save_note, project.id, "quality", {
+            "scope": f"第 {episode.script.number} 集自动分镜修复", "round": rounds,
+            "original": original.model_dump(), "changed_shot_ids": changes,
+            "changed_fields": changed_fields, "directions": directions})
+        for shot, updated in zip(episode.shots, candidate, strict=True):
+            if shot.id in changes:
+                for field in self.QUALITY_REPAIR_FIELDS:
+                    setattr(shot, field, getattr(updated, field))
+                shot.video_prompt = canonical_video_prompt(project, shot)
+                if shot.id not in confirmed_failed_ids:
+                    shot.request = {}
+                shot.preflight = {}
+        episode.output = {}
+        state = episode.storyboard_draft.setdefault("quality_optimization", {})
+        state["pending_input_key"] = None
+        state["convergence"] = self.quality_convergence_state(project, episode, {})
+        await run_io(self.save, project)
+
+    async def recover_reference_quality_patch(self, project, episode, targets, job):
+        """Revalidate saved reference failures locally before any new paid review or audio."""
+        from pydantic import ValidationError
+
+        previous = episode.storyboard_draft.get("quality_optimization", {})
+        if previous.get("fingerprint") != self.quality_optimization_fingerprint(project, episode):
+            return
+        key = self.quality_text_key(project, episode)
+        if project.text_cache.get(key, {}).get("status") in {"submitting", "invalid", "received", "ready"}:
+            return
+        allowed = {s.id for s in targets if not s.remote and not s.clip}
+        if not allowed:
+            return
+        for attempt in reversed(previous.get("convergence", {}).get("attempts", [])):
+            if "画面出现未绑定的人物" not in attempt.get("reason", "") or not attempt.get("patches"):
+                continue
+            try:
+                result = prompts.StoryboardVisualRepair.model_validate(attempt["patches"])
+                directions = [dict(d) for d in previous.get("directions", [])]
+                candidate, changes = self.merge_quality_patches(project, episode, result, allowed, directions)
+            except (ValueError, ValidationError):
+                continue
+            if not changes:
+                continue
+            await self.apply_quality_candidate(
+                project, episode, candidate, changes, directions, previous.get("rounds", 0))
+            previous.update(status="repairing", directions=directions, feedback="已本地复用通过校验的历史修订。",
+                            fingerprint=self.quality_optimization_fingerprint(project, episode))
+            await run_io(self.save, project)
+            await run_io(self.checkpoint, job, f"第 {episode.script.number} 集："
+                         "历史人物参考误判已解除，已复用保存的修订，未重复请求文本模型")
+            return
 
     async def optimize_episode_preflight(self, project, episode, job, shot_ids=None, confirmed_failed_ids=()):
         """一次操作内依次采用局部修复、定向修复、简化拍法，直到复查通过。
@@ -236,6 +361,9 @@ class CreativeQualityOperations(QualityDirectionOperations):
         reusable_pending = (
             pending_key if project.text_cache.get(pending_key, {}).get("status") in {"ready", "received"}
             and previous.get("fingerprint") == self.quality_optimization_fingerprint(project, episode) else None)
+        convergence = self.quality_convergence_state(project, episode, previous)
+        if convergence["stagnant_attempts"] >= self.QUALITY_STAGNATION_LIMIT and not reusable_pending:
+            raise ValueError(self.quality_pause_message(previous))
         # Apply a received visual repair against its original narration before changing that narration.
         audio_changed = (set() if reusable_pending
                          else await self.repair_narration_timing(
@@ -245,19 +373,24 @@ class CreativeQualityOperations(QualityDirectionOperations):
         # 同任务恢复沿用已持久化轮数；文本层负责未知提交状态和结果缓存。
         # Task recovery reuses persisted round counts; the text layer handles unknown submissions and
         # result caching.
-        rounds = previous.get("rounds", 0) if previous.get("job_id") == job["id"] else 0
+        rounds = (previous.get("rounds", 0)
+                  if previous.get("job_id") == job["id"]
+                  and previous.get("version") == self.QUALITY_OPTIMIZATION_VERSION else 0)
         round_limit = min(rounds + self.QUALITY_REPAIR_ROUNDS, self.QUALITY_REPAIR_TOTAL_ROUNDS)
         feedback = previous.get("feedback", "")
         message = "本次自动优化尚未收敛，进度已保存，可继续自动优化。"
+        allowed = {s.id for s in targets}
         # 旧建议可能包含不可执行的 speech_plan 拆分，重新编译为兼容的节拍方向。
         # Old suggestions may contain unsupported speech_plan splits; recompile them into compatible beat
         # directions.
-        directions = self.normalize_quality_directions(
+        directions = (previous.get("directions", []) if reusable_pending else self.normalize_quality_directions(
             episode, [d for d in previous.get("directions", []) if d.get("status") != "resolved"
                       and not audio_changed.intersection(d.get("target_shot_ids", []))],
-            {s.id for s in targets})
+            {s.id for s in targets}))
         for shot in targets:
             ensure_speech_beats(shot)
+        convergence = self.quality_convergence_state(
+            project, episode, {"version": self.QUALITY_OPTIMIZATION_VERSION, "convergence": convergence})
         await run_io(self.save, project)
         # Reuse the immediate structural preflight, including blocked results. A failed
         # patch does not change inputs and needs another repair, not another review.
@@ -273,33 +406,45 @@ class CreativeQualityOperations(QualityDirectionOperations):
         while True:
             review_job = {**job, "_quality_structural_repair": True, "_quality_directions": directions}
             current_fingerprints = [self.preflight_fingerprint(project, episode, s) for s in targets]
-            if current_fingerprints != checked_fingerprints:
+            if not reusable_pending and current_fingerprints != checked_fingerprints:
                 await self.production_preflight(project, review_job, [(episode, targets)], strict=False)
                 checked_fingerprints = [self.preflight_fingerprint(project, episode, s) for s in targets]
-            blocked = [s for s in targets if s.preflight.get("status") == "blocked"]
+                # Preflight can normalize audio plans and canonical prompts. Track
+                # the actual repair input after that normalization, not its old draft.
+                convergence["input_key"] = self.quality_convergence_state(
+                    project, episode, {})["input_key"]
+            blocked = (targets if reusable_pending
+                       else [s for s in targets if s.preflight.get("status") == "blocked"])
             if not blocked:
                 episode.storyboard_draft["quality_optimization"] = {
-                    "version": 3, "status": "passed", "rounds": rounds, "job_id": job["id"],
+                    "version": self.QUALITY_OPTIMIZATION_VERSION, "status": "passed",
+                    "rounds": rounds, "job_id": job["id"], "convergence": convergence,
                     "directions": [{**d, "status": "resolved"} for d in directions]}
                 await run_io(self.save, project)
                 return
-            issues = []
+            issues = [{**d, "fix": d["instruction"]} for d in directions] if reusable_pending else []
             for shot in blocked:
                 for issue in shot.preflight.get("technical_issues", []):
                     if issue not in issues:
                         issues.append(issue)
-            if not issues:
+            if not issues and not reusable_pending:
                 message = "预检仍有声音或素材状态待处理，修复进度已保存，可继续自动优化。"
                 break
-            if rounds >= round_limit:
+            if not reusable_pending and (
+                    rounds >= round_limit or convergence["stagnant_attempts"] >= self.QUALITY_STAGNATION_LIMIT):
                 break
             original = ShotPlan(shots=[s.model_copy(deep=True) for s in episode.shots])
             previous_directions = {d["direction_id"]: d for d in directions}
-            directions = self.build_quality_directions(episode, issues, {s.id for s in targets})
+            if not reusable_pending:
+                directions = self.build_quality_directions(episode, issues, {s.id for s in targets})
             for direction in directions:
                 direction["applied_changes"] = previous_directions.get(
                     direction["direction_id"], {}).get("applied_changes", {}).copy()
-            allowed = {sid for d in directions for sid in d["editable_shot_ids"]}
+            allowed = ({s.id for s in targets} & set(previous.get("pending_shot_ids") or [s.id for s in targets])
+                       if reusable_pending else {sid for d in directions for sid in d["editable_shot_ids"]})
+            if not allowed:
+                message = "当前问题没有可修改的未提交镜头；已完成镜头保留，请调整制作方案。"
+                break
             if reusable_pending and previous.get("fingerprint") != self.quality_optimization_fingerprint(
                     project, episode):
                 reusable_pending = None
@@ -319,7 +464,8 @@ class CreativeQualityOperations(QualityDirectionOperations):
                 + "\n已确认剧本：" + episode.script.model_dump_json()
                 + "\n参考素材固定设定：" + json.dumps([
                     a.model_dump(include={"id", "kind", "name", "description", "invariants"})
-                    for a in project.assets if a.id in context_assets], ensure_ascii=False)
+                    for a in project.assets if a.id in context_assets or a.kind == "character"],
+                    ensure_ascii=False)
                 + "\n全集剧情节拍（用于远距离伏笔与结果核对）："
                 + json.dumps([s.model_dump(include={"id", "order", "beat", "narration"})
                               for s in original.shots], ensure_ascii=False)
@@ -329,6 +475,9 @@ class CreativeQualityOperations(QualityDirectionOperations):
                                              ensure_ascii=False)
                 + "\n逐对衔接硬约束（不可修改端原值必须保留）："
                 + json.dumps(self.quality_continuity_constraints(original.shots, allowed), ensure_ascii=False)
+                + "\n执行优先级：固定字段、已完成镜头的真实状态和模型能力高于审稿具体措辞。"
+                "不新增旁白，不假设已完成镜头会被修改。建议与固定边界冲突时改用等效画面。"
+                "具名人物实际出镜必须绑定其已确认人物参考；不得只写姓名而省略参考。"
             )
             strategy = (
                 "一次落实全部优化方向：关联镜头共同修复，同镜的画面、运镜和起止状态同步统一；"
@@ -336,6 +485,15 @@ class CreativeQualityOperations(QualityDirectionOperations):
                 "针对剩余问题重做连接依据；改变此前未解决问题的拍法，逐对核对相邻状态。" if rounds < 2 else
                 "简化拍法：每镜最多一个主动作和一段反应，减少平行事件与镜内切换；"
                 "以现有日期、门口、视线等建立时间与空间桥接，保留核心事实、结果和已确认台词。")
+            if convergence["stagnant_attempts"]:
+                strategy = (
+                    "上一方案没有有效进展。本轮先对照固定邻镜的完整画面和起止状态，"
+                    "舍弃要求改旁白或重写固定邻镜的建议措辞，保留待解决的事实与结果。"
+                    "用可修改镜头内的单一动作、构图、道具变化和反应重新设计拍法。"
+                    "不能仅重复原字段，也不能撤销前镜已发生的变化；"
+                    "具名人物出镜同时补全其已确认参考绑定。"
+                    + ("最后一次策略：进一步简化动作，不再沿用前两次失败的拍法。"
+                       if convergence["stagnant_attempts"] > 1 else ""))
             prompt = prompts.render("production/storyboard_visual_repair.md", context=task,
                                     strategy=strategy, editable=json.dumps(sorted(allowed), ensure_ascii=False),
                                     round_number=rounds + 1, feedback=feedback,
@@ -347,7 +505,8 @@ class CreativeQualityOperations(QualityDirectionOperations):
             input_key = reusable_pending or hashlib.sha256(
                 (prompt + prompts.StoryboardVisualRepair.__name__).encode()).hexdigest()
             episode.storyboard_draft["quality_optimization"] = {
-                "version": 3, "status": "repairing", "job_id": job["id"], "rounds": rounds,
+                "version": self.QUALITY_OPTIMIZATION_VERSION, "status": "repairing",
+                "job_id": job["id"], "rounds": rounds, "convergence": convergence,
                 "attempt_round": rounds + 1, "feedback": feedback, "pending_input_key": input_key,
                 "pending_shot_ids": sorted(allowed),
                 "directions": directions,
@@ -366,6 +525,7 @@ class CreativeQualityOperations(QualityDirectionOperations):
                 # budget errors unchanged.
                 rounds += 1
                 feedback = "上一轮输出未能解析；只返回涉及问题镜头的补丁，删除固定字段和无关镜头。"
+                self.quality_record_failed_attempt(convergence, None, feedback)
                 episode.storyboard_draft["quality_optimization"].update(
                     rounds=rounds, feedback=feedback, pending_input_key=None)
                 await run_io(self.checkpoint, job, feedback)
@@ -384,59 +544,54 @@ class CreativeQualityOperations(QualityDirectionOperations):
                     + revised.model_dump_json(exclude_none=True)
                     + "\n修正这份补丁中的冲突，保留其中已解决各优化方向的修改；"
                     "不要从原分镜重新猜测，不重复提交同一冲突。")
+                self.quality_record_failed_attempt(convergence, revised, str(error))
                 episode.storyboard_draft["quality_optimization"]["feedback"] = feedback
                 episode.storyboard_draft["quality_optimization"]["pending_input_key"] = None
                 await run_io(self.save, project)
                 await run_io(self.checkpoint, job, feedback + "；系统将自动重新修订")
                 continue
             if not changes:
-                feedback = "上一轮未改变有效字段；请实际调整画面/起止状态/衔接，已完成镜头保持原样。"
+                feedback = (
+                    "上一轮未改变任何有效字段，原问题未解决。对照固定邻镜真实状态重新设计"
+                    "可修改镜头的画面/起止状态/衔接；不新增旁白，不要求修改已完成镜头。"
+                    "\n上一轮无效补丁：" + revised.model_dump_json(exclude_none=True))
+                self.quality_record_failed_attempt(convergence, revised, "未改变任何有效字段")
                 episode.storyboard_draft["quality_optimization"]["feedback"] = feedback
                 episode.storyboard_draft["quality_optimization"]["pending_input_key"] = None
                 await run_io(self.save, project)
                 await run_io(self.checkpoint, job, feedback + "；系统将自动切换修复策略")
                 continue
-            changed_fields = {
-                after.id: sorted(field for field in self.QUALITY_REPAIR_FIELDS
-                                 if getattr(before, field) != getattr(after, field))
-                for before, after in zip(original.shots, candidate, strict=True) if after.id in changes}
-            for direction in directions:
-                for sid, fields in changed_fields.items():
-                    if sid in direction["editable_shot_ids"]:
-                        direction["applied_changes"][sid] = sorted(
-                            set(direction["applied_changes"].get(sid, [])) | set(fields))
-            await run_io(self.save_note, project.id, "quality", {
-                "scope": f"第 {episode.script.number} 集自动分镜修复", "round": rounds,
-                "original": original.model_dump(), "changed_shot_ids": changes,
-                "changed_fields": changed_fields, "directions": directions})
-            for shot, updated in zip(episode.shots, candidate, strict=True):
-                if shot.id in changes:
-                    for field in self.QUALITY_REPAIR_FIELDS:
-                        setattr(shot, field, getattr(updated, field))
-                    shot.video_prompt = canonical_video_prompt(project, shot)
-                    if shot.id not in confirmed_failed_ids:
-                        shot.request = {}
-                    shot.preflight = {}
-            episode.output = {}
-            episode.storyboard_draft["quality_optimization"]["pending_input_key"] = None
-            await run_io(self.save, project)
+            await self.apply_quality_candidate(
+                project, episode, candidate, changes, directions, rounds, confirmed_failed_ids)
+            convergence = episode.storyboard_draft["quality_optimization"]["convergence"]
             await self.repair_narration_timing(
                 project, episode, targets, job, confirmed_failed_ids=confirmed_failed_ids)
             self.require_narration_repairs_ready(targets)
             await self.prepare_reference_capabilities(project, episode, targets, job)
             feedback = "上一轮补丁已应用。请依据重新审查的剩余问题继续，不重复已解决的修改。"
         fingerprint = self.quality_optimization_fingerprint(project, episode)
-        if any(s.preflight.get("technical_issues") for s in targets):
+        stalled = convergence["stagnant_attempts"] >= self.QUALITY_STAGNATION_LIMIT or not allowed
+        if stalled:
+            message = (
+                "自动优化未取得有效进展，已停止重复提交，已完成内容保留。"
+                "请调整对应镜头的拍法或修改意见后继续；相同输入不会再次付费尝试。"
+                "具体原因：" + (convergence["attempts"][-1]["reason"][:400]
+                              if convergence.get("attempts") else message))
+        elif any(s.preflight.get("technical_issues") for s in targets):
             message = ("本批修复进度已保存，系统会自动继续优化，无需再次点击。"
                        if rounds < self.QUALITY_REPAIR_TOTAL_ROUNDS else
                        "自动优化达到本任务轮数上限，尚存问题和修复依据已保存，任务尚未完成。")
         episode.storyboard_draft["quality_optimization"] = {
-            "version": 3, "status": "paused", "job_id": job["id"], "rounds": rounds,
+            "version": self.QUALITY_OPTIMIZATION_VERSION, "status": "needs_edit" if stalled else "paused",
+            "job_id": job["id"], "rounds": rounds, "convergence": convergence,
             "fingerprint": fingerprint, "message": message, "feedback": feedback, "directions": directions}
         for shot in targets:
             if shot.preflight.get("status") == "blocked":
-                shot.preflight["optimization"] = {"status": "paused", "message": message}
-                shot.preflight["remedies"] = [{"action": "optimize", "label": "继续自动优化", "description": message}]
+                shot.preflight["optimization"] = {
+                    "status": "needs_edit" if stalled else "paused", "message": message}
+                shot.preflight["remedies"] = [
+                    {"action": "edit" if stalled else "optimize",
+                     "label": "修改镜头" if stalled else "继续自动优化", "description": message}]
         await run_io(self.save, project)
         await run_io(self.checkpoint, job, message)
 
@@ -707,8 +862,8 @@ class CreativeQualityOperations(QualityDirectionOperations):
                 continue
             assets = {aid for s in batch for aid in s.asset_ids}
             content = {
-                    "review_standard": ("technical-structural-repair-v6" if job.get("_quality_structural_repair")
-                                    else "audience-watchability-technical-v3"),
+                    "review_standard": ("technical-structural-repair-v7" if job.get("_quality_structural_repair")
+                                    else "audience-watchability-technical-v4"),
                 "source": project.brief.source[:12000],
                 "source_truncated": len(project.brief.source) > 12000,
                 "script": episode.script.model_dump(),
@@ -721,6 +876,17 @@ class CreativeQualityOperations(QualityDirectionOperations):
             }
             scope = f"第 {episode.script.number} 集镜头 {batch[0].order}–{batch[-1].order}生成前"
             content["editable_shot_ids"] = [s.id for s in editable]
+            content["fixed_shot_ids"] = [s.id for s in episode.shots if s.id not in target_ids]
+            content["boundary_constraints"] = self.quality_continuity_constraints(
+                episode.shots, {s.id for s in editable})
+            content["repair_feasibility_contract"] = (
+                "所有旁白、声音计划、镜头时长及 fixed_shot_ids 都固定；只对可修改镜头提出可执行修复。"
+                "不能要求新增台词或重写已生成镜头；优先用现有动作、构图、道具及反应表达相同因果。"
+                "人物执行已有剧情中的操作不必须额外说出口头指令，"
+                "不能仅因没有指令台词把可见的操作因果判为严重技术冲突。"
+                "具名人物出镜须有对应参考，真实跨镜状态矛盾仍要报告。"
+                "cut 不撤销同一事件已发生的事实；前镜渗水后，后镜须承接湿润状态与后续进展。"
+                "等效拍法已解决根因时判 resolved，不因未照抄不可执行建议而继续阻断。")
             if job.get("_quality_structural_repair"):
                 batch_directions = [
                     d for d in job.get("_quality_directions", [])

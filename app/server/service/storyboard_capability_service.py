@@ -32,9 +32,9 @@ def character_names(name):
 
 
 def visible_character_text(shot, assets):
-    """视线括注及明确画外声音不表示出镜；其他人物描写仍须绑定。
+    """视线、画外声音及下一镜准备说明不表示当前出镜。
 
-    Gaze annotations and explicit off-screen voices do not imply a visible character.
+    Gaze, off-screen voices and explicit preparation notes for a later shot are not appearances.
     """
     visible = "\n".join((shot.visual, shot.camera, shot.start_state, shot.end_state))
     for asset in assets:
@@ -44,6 +44,15 @@ def visible_character_text(shot, assets):
                 visible = re.sub(
                     r"画外(?:传来|响起)\s*" + re.escape(name) + r"(?:的)?(?:声音|说话声|喊声|笑声)",
                     "", visible)
+                # Mask only the name within a bounded editorial purpose clause. Do not remove
+                # the whole sentence: a later clause may show this same character on screen.
+                # “为下一镜老周连线留出基准” describes a future shot, not another subject
+                # in this shot. A screen showing 老周, or 老周 entering now, still needs a binding.
+                visible = re.sub(
+                    r"(为(?:下一(?:个)?(?:镜头|镜)|后续(?:镜头|镜)|第\s*\d+\s*(?:镜头|镜))\s*)"
+                    + re.escape(name)
+                    + r"(?=[^。！？!?；;\n]{0,60}(?:留出|留下|提供|建立|准备|铺垫))",
+                    r"\1", visible)
     return visible
 
 
@@ -145,7 +154,7 @@ class StoryboardCapabilityOperations:
 
     def choose_shot_video_model(self, project, shot, preferred=None):
         preferred = preferred or shot.request.get("_model_id")
-        models = self.settings.video_adaptations(project.brief, preferred)
+        models = self.settings.video_adaptations(project.brief, preferred, duration=shot.duration)
         characters = sum(self.asset(project, aid).kind == "character" for aid in shot.asset_ids)
         if not shot.asset_ids:
             raise ReferenceCapabilityError("分镜须绑定至少一项已确认参考素材")
@@ -153,13 +162,11 @@ class StoryboardCapabilityOperations:
         missing = [a.name for a in project.assets if a.kind == "character"
                    and a.id not in shot.asset_ids and any(name in visible for name in character_names(a.name))]
         if missing:
-            raise ReferenceCapabilityError("画面出现未绑定的人物：" + "、".join(missing) + "；不能只删除人物参考而保留原多人画面")
+            raise ReferenceCapabilityError(f"镜头 {shot.order} 画面出现未绑定的人物："
+                                           + "、".join(missing) + "；不能只删除人物参考而保留原多人画面")
         _, primary = models[0]
         if project.brief.native_audio and not primary.native_audio:
             raise ValueError("原生对白要求视频模型支持原生声音")
-        if shot.duration not in primary.durations or project.brief.resolution not in primary.resolutions \
-                or project.brief.ratio not in primary.aspect_ratios:
-            raise ValueError("视频模型不支持当前分镜时长、分辨率或画幅")
         if shot.remote or shot.clip:
             # 已提交视频只能查询原模型，不能为了恢复再发付费请求。
             # Submitted videos can query only their original model; recovery must not issue another paid
@@ -171,8 +178,15 @@ class StoryboardCapabilityOperations:
                     and project.brief.resolution in spec.resolutions
                     and (not project.brief.native_audio or spec.native_audio)):
                 return model_id, spec
-        raise ReferenceCapabilityError(f"镜头 {shot.order} 绑定 {characters} 个人物，当前模型仅支持 "
-                         f"{self.settings.reference_capacity(primary)} 张参考，"
+        compatible = [spec for _, spec in models
+                      if shot.duration in spec.durations and project.brief.ratio in spec.aspect_ratios
+                      and project.brief.resolution in spec.resolutions
+                      and (not project.brief.native_audio or spec.native_audio)]
+        if not compatible:
+            raise ValueError(f"镜头 {shot.order} 视频模型不支持当前分镜时长 {shot.duration} 秒、"
+                             f"分辨率 {project.brief.resolution} 或画幅 {project.brief.ratio}")
+        raise ReferenceCapabilityError(f"镜头 {shot.order} 时长 {shot.duration} 秒，绑定 {characters} 个人物，"
+                         f"兼容该时长的模型最多支持 {max(self.settings.reference_capacity(s) for s in compatible)} 张参考，"
                          "没有同供应商且单价不增加的兼容模型；请调整单人拍法或选择支持多人参考的模型")
 
     def validate_storyboard_capabilities(self, project, shots):

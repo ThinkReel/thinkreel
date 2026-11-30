@@ -15,6 +15,13 @@ class QualityDirectionOperations:
     @staticmethod
     def quality_direction_instruction(direction):
         contract = (
+            "修改权限优先于具体建议：只修改 editable_shot_ids，其他镜头和现有旁白、"
+            "声音计划、时长全部固定。建议要求新增台词、重写已生成镜头或改变既有事实时，"
+            "用可修改镜头的动作、构图和反应表达同一结果，不执行冲突要求。"
+            "cut 只改变剪辑关系，不能抹去前镜已经发生的动作或道具变化；"
+            "同一事件后镜不得恢复前镜变化前的状态，除非已确认剧本明确有时间转换。\n"
+        )
+        contract += (
             "保留完整 narration 和唯一 narrator speech_plan，不拆声音计划或改 delivery。"
             "在 speech_beats 中按原文和标点编排句段时间，配合 visual 的对应动作节拍，"
             "不得扩大已有配音有声时间窗；优先调整 visual 切镜和动作时刻匹配现有配音，"
@@ -58,6 +65,9 @@ class QualityDirectionOperations:
             goal = re.sub(r"\s+", "", instruction)
             if speech_sync:
                 goal = "voiceover_visual_sync"
+            elif issue.get("category") == "continuity":
+                # One boundary repair can carry several complementary suggestions.
+                goal = "continuity"
             identity = {"category": issue.get("category", ""), "shots": sorted(targets), "goal": goal}
             key = "direction_" + hashlib.sha256(
                 json.dumps(identity, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:20]

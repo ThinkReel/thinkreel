@@ -4,6 +4,9 @@
  */
 
 export default {
+  "复制": "Copy",
+  "复制这条消息": "Copy this message",
+  "复制失败，请选中文案手动复制。": "Copy failed. Please select the message text and copy it manually.",
   "第 {0} 集 · 镜头 {1}": "Episode {0} · Shot {1}",
   "调整旁白": "Edit narration",
   "保留关键事实，让声音从容落在画面里。": "Keep the key facts and give the narration room to breathe.",

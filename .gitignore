@@ -32,6 +32,8 @@ node_modules/
 .ruff_cache/
 .mypy_cache/
 *.log
+debug-*.md
+.dbg/
 *.sqlite
 *.sqlite3
 *.db

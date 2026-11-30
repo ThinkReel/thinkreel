@@ -250,6 +250,14 @@ html[lang="en"] .production-controls select { max-width: 220px; }
 .message.user .bubble { background: #25272c; border: 1px solid #383b42; border-radius: 10px 10px 3px 10px; padding: 12px 16px; max-width: 85%; }
 .bubble { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.85; min-width: 0; }
 .message.assistant .bubble { padding-top: 2px; width: 100%; }
+.message-actions { display: flex; margin-top: 8px; white-space: normal; }
+.message.user .message-actions { justify-content: flex-end; }
+.message-copy { display: inline-flex; align-items: center; gap: 6px; min-height: 32px;
+  padding: 4px 8px; border-color: transparent; background: transparent; color: var(--muted);
+  font-size: 11px; line-height: 1.4; }
+.message-copy:hover { color: var(--text); background: #25282d; border-color: var(--line); }
+.message-copy.copied { color: var(--accent); }
+@media (hover: none), (max-width: 600px) { .message-copy { min-height: 44px; padding: 8px 10px; } }
 .meta { font-size: 10px; color: #81848e; margin-top: 9px; }
 .attachment { padding: 8px 0; } summary { cursor: pointer; }
 .download { margin: 6px 0; font-size: 12px; }

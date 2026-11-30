@@ -185,8 +185,14 @@ class ProductionPreflightOperations:
         for episode, targets in selections:
             if not targets:
                 continue
-            await self.prepare_narrations(project, episode, targets, job)
+            await self.recover_reference_quality_patch(project, episode, targets, job)
             await self.prepare_reference_capabilities(project, episode, targets, job)
+            # Validate the confirmed audio contract before purchasing narration. Compression may
+            # repair timing, but cannot turn an invalid on-screen voiceover into valid dialogue.
+            for shot in targets:
+                _, spec = self.choose_shot_video_model(project, shot)
+                self.validate_speech_plan(project, shot, spec)
+            await self.prepare_narrations(project, episode, targets, job)
             reusable = all(s.preflight.get("status") == "passed" and
                            s.preflight.get("fingerprint") == self.preflight_fingerprint(project, episode, s)
                            for s in targets)
@@ -302,15 +308,17 @@ class ProductionPreflightOperations:
                 if shot.preflight["status"] == "passed" and (not strict or not errors):
                     shot.preflight["fingerprint"] = shot.preflight["checked_fingerprint"]
             optimization = episode.storyboard_draft.get("quality_optimization", {})
-            if (optimization.get("status") == "paused"
+            if (optimization.get("status") in {"paused", "needs_edit"}
                     and optimization.get("fingerprint") == self.quality_optimization_fingerprint(project, episode)):
                 message = self.quality_pause_message(optimization)
                 for shot in targets:
                     if shot.preflight["status"] == "blocked":
                         shot.preflight["optimization"] = {
-                            "status": "paused", "message": message}
+                            "status": optimization["status"], "message": message}
                         shot.preflight["remedies"] = [
-                            {"action": "optimize", "label": "继续自动优化", "description": message}]
+                            {"action": "edit" if optimization["status"] == "needs_edit" else "optimize",
+                             "label": "修改镜头" if optimization["status"] == "needs_edit" else "继续自动优化",
+                             "description": message}]
             await run_io(self.save, project)
         if errors:
             if strict:

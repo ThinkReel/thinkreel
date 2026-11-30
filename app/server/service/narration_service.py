@@ -320,8 +320,7 @@ class NarrationOperations:
                         episode.output = {}
             for shot in episode.shots:
                 if not shot.clip and not shot.remote and shot.request:
-                    model_id, _ = self.choose_shot_video_model(project, shot)
-                    shot.request["_model_id"] = model_id
+                    await self.prepare_shot_video_model(project, shot, job)
             await run_io(self.save, project)
             if needs_preflight_repair:
                 await self.optimize_episode_preflight(project, episode, job)
@@ -350,6 +349,12 @@ class NarrationOperations:
             episode = self.episode(project, number)
             state = episode.storyboard_draft.get("quality_optimization", {})
             targets = [s for s in episode.shots if not shot_ids or s.id in shot_ids]
+            if (state.get("status") == "needs_edit"
+                    and self.quality_convergence_state(project, episode, state).get("input_key")
+                    == state.get("convergence", {}).get("input_key")
+                    and any(not s.clip and not s.remote and s.preflight.get("status") == "blocked"
+                            for s in targets)):
+                raise ValueError(self.quality_pause_message(state))
             if not any(not s.clip and not s.remote and s.preflight.get("status") == "blocked"
                        for s in targets):
                 continue

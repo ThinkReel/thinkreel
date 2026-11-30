@@ -8,19 +8,27 @@ error wording.
 """
 
 
-def output_image_rejected(code):
-    return isinstance(code, str) and code.split(".", 1)[0] == "OutputImageSensitiveContentDetected"
+IMAGE_CONTENT_REJECTIONS = {
+    "InputTextSensitiveContentDetected",
+    "InputImageSensitiveContentDetected",
+    "OutputTextSensitiveContentDetected",
+    "OutputImageSensitiveContentDetected",
+}
+
+
+def image_content_rejected(code):
+    return isinstance(code, str) and code.split(".", 1)[0] in IMAGE_CONTENT_REJECTIONS
 
 
 def image_error_kind(fields):
-    if fields.get("http_status") in {400, 403, 422} and output_image_rejected(fields.get("error_code")):
+    if fields.get("http_status") in {400, 403, 422} and image_content_rejected(fields.get("error_code")):
         return "content_rejected"
     return "submission_unknown"
 
 
 def confirmed_image_rejection(record):
     error = record.get("error") or {}
-    if not isinstance(error, dict) or not output_image_rejected(error.get("code")):
+    if not isinstance(error, dict) or not image_content_rejected(error.get("code")):
         return False
     status = error.get("http_status")
     # 旧版本只存了供应商错误码与请求编号；这两项来自明确收到的拒绝响应。
