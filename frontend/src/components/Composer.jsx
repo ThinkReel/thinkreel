@@ -6,7 +6,8 @@
 import { t, getLanguage } from "../i18n.js";
 
 import React, { useEffect, useRef, useState } from "react";
-import { initialChoices, modelAvailable, modelLabel, selectModel } from "../api/modelSelection";
+import { modelAvailable, modelLabel, selectModel } from "../api/modelSelection";
+import { browserSettingsStorage, compatibleSettings, restoreSettings, saveSettings } from "../api/composerSettings";
 
 const skillNames = { "video-production": "视频制作", storyboard: "分镜设计", "audio-subtitles": "音频与字幕",
   "seedance-generation": "Seedance 视频生成", "content-strategy": "内容策划", "web-research": "联网搜索",
@@ -26,19 +27,30 @@ function ModelIcon({ kind }) {
     strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{t(paths[kind])}</svg>;
 }
 export default function Composer({ api, models, skills, mode, session, projectLanguage, send, busy, onError, draft, setDraft }) {
-  const [choices, setChoices] = useState(() => initialChoices(models, mode, session));
+  const [settings, setSettings] = useState(() => restoreSettings(models, mode, session, browserSettingsStorage()));
+  const { choices, resolution, seconds, ratio, imageSize, voice, audio, subtitles, contentLanguageChoice } = settings;
+  const settingsRef = useRef(settings);
+  function updateSettings(changes) {
+    const next = compatibleSettings({ ...settingsRef.current, ...changes }, models, mode, session);
+    settingsRef.current = next;
+    setSettings(next);
+    if (!saveSettings(next, mode, session, browserSettingsStorage())) {
+      onError(t("浏览器无法保存制作设置，请检查浏览器存储权限；当前选择仍可用于发送消息。"));
+    }
+  }
+  const setChoices = change => updateSettings({ choices: change(settingsRef.current.choices) });
+  const setResolution = resolution => updateSettings({ resolution });
+  const setSeconds = seconds => updateSettings({ seconds });
+  const setRatio = ratio => updateSettings({ ratio });
+  const setImageSize = imageSize => updateSettings({ imageSize });
+  const setVoice = voice => updateSettings({ voice });
+  const setAudio = audio => updateSettings({ audio });
+  const setSubtitles = subtitles => updateSettings({ subtitles });
+  const setContentLanguage = contentLanguageChoice => updateSettings({ contentLanguageChoice });
   const [skill, setSkill] = useState("");
   const [files, setFiles] = useState([]);
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(null);
-  const [resolution, setResolution] = useState("768P");
-  const [seconds, setSeconds] = useState(10);
-  const [ratio, setRatio] = useState("9:16");
-  const [imageSize, setImageSize] = useState("");
-  const [voice, setVoice] = useState("");
-  const [audio, setAudio] = useState("voiceover");
-  const [subtitles, setSubtitles] = useState("bilingual");
-  const [contentLanguageChoice, setContentLanguage] = useState("");
   const contentLanguage = session?.project_id ? projectLanguage || session.content_language || "zh"
     : contentLanguageChoice || session?.content_language || getLanguage();
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -72,27 +84,11 @@ export default function Composer({ api, models, skills, mode, session, projectLa
     && (audio !== "voiceover" || !!effective.speech);
   useEffect(() => {
     if (!models.length) return;
-    const initial = initialChoices(models, mode, session);
-    const preferredVideo = selectModel(models, mode, "video", initial.video);
-    setChoices(initial);
-    setResolution(session?.resolution || preferredVideo?.resolutions?.[0] || "768P");
-    setSeconds(session?.shot_seconds || 10);
-    setRatio(session?.ratio || "9:16");
-    setImageSize(session?.image_size || "");
-    setVoice(session?.voice_id || "");
-    setAudio(session?.native_audio ? "native" : session?.voiceover === false ? "silent" : "voiceover");
-    setSubtitles(session?.delivery?.subtitles || "bilingual");
-    setContentLanguage(session?.content_language || "");
-  }, [session?.id, models, mode]);
+    const next = restoreSettings(models, mode, session, browserSettingsStorage());
+    settingsRef.current = next;
+    setSettings(next);
+  }, [session?.id, session?.project_id, models, mode]);
   useEffect(() => { setFiles([]); }, [session?.id]);
-  useEffect(() => {
-    if (session?.project_id) return;
-    if (resolutions.length && !resolutions.includes(resolution)) setResolution(resolutions[0]);
-    if (durations.length && !durations.includes(Number(seconds))) setSeconds(durations.includes(10) ? 10 : durations[0]);
-    if (ratios.length && !ratios.includes(ratio)) setRatio(ratios[0]);
-    if (imageSize && !imageSizes.includes(imageSize)) setImageSize("");
-    if (voice && !voices.includes(voice)) setVoice("");
-  }, [choices, models, mode, resolution, seconds, ratio, imageSize, voice, audio, session?.project_id]);
   async function submit(event) {
     event?.preventDefault();
     if (!draft.trim() || busy || uploading) return;
@@ -176,13 +172,16 @@ export default function Composer({ api, models, skills, mode, session, projectLa
         </select></label>)}</div>
       <div className="composer-footer"><div className="production-controls">
       <select aria-label={t("视频分辨率")} title={t("视频分辨率")} disabled={busy} value={resolution} onChange={e => setResolution(e.target.value)}>
+        {!resolutions.includes(resolution) && <option value={resolution} disabled>{resolution}</option>}
         {resolutions.map(value => <option key={value}>{value}</option>)}
       </select>
       <select aria-label={t("画幅")} title={t("画幅")} disabled={busy} value={ratio} onChange={e => setRatio(e.target.value)}>
+        {!ratios.includes(ratio) && <option value={ratio} disabled>{ratio}</option>}
         {ratios.map(value => <option key={value}>{value}</option>)}
       </select>
       <select aria-label={t("图片尺寸")} disabled={busy} value={imageSize} onChange={e => setImageSize(e.target.value)}>
         <option value="">{t("图片尺寸 · 默认")}</option>
+        {imageSize && !imageSizes.includes(imageSize) && <option value={imageSize} disabled>{imageSize}</option>}
         {imageSizes.map(value => <option key={value}>{value}</option>)}
       </select>
       <select aria-label={t("声音制作")} disabled={busy} value={audio} onChange={e => setAudio(e.target.value)}>
@@ -203,11 +202,13 @@ export default function Composer({ api, models, skills, mode, session, projectLa
       {audio === "voiceover" && <select aria-label={t("音色")} disabled={busy} value={voice}
         onChange={e => setVoice(e.target.value)}>
         <option value="">{t("音色 · 默认")}</option>
+        {voice && !voices.includes(voice) && <option value={voice} disabled>{voice}</option>}
         {voices.map(value => <option key={value} value={value} title={value}>
           {t(speech?.voice_names?.[value] || value)}
         </option>)}
       </select>}
       <select aria-label={t("镜头时长")} disabled={busy} value={seconds} onChange={e => setSeconds(Number(e.target.value))}>
+        {!durations.includes(Number(seconds)) && <option value={seconds} disabled>{seconds}{t("秒/镜头")}</option>}
         {durations.map(value => <option key={value} value={value}>{value}{t("秒/镜头")}</option>)}
       </select>
       <select aria-label={t("选择技能")} disabled={busy} value={skill} onChange={e => setSkill(e.target.value)}>
