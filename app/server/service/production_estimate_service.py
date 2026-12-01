@@ -26,8 +26,12 @@ def production_estimate(project, catalog):
         if units <= 0:
             return
         try:
-            if model_id and model_id in catalog.models:
+            if model_id:
+                if model_id not in catalog.models or catalog.models[model_id].kind != kind:
+                    raise ValueError("模型不存在或类型不匹配")
                 spec = catalog.models[model_id]
+                if catalog.mode == "real" and not catalog.configured(spec):
+                    raise ValueError("模型未配置")
             else:
                 _, spec = catalog.choose(kind, brief)
             price = (spec.price_for_resolution(brief.resolution, generated_audio(brief, spec))
@@ -69,7 +73,8 @@ def production_estimate(project, catalog):
             if not shot.clip and not shot.remote:
                 priced("video", shot.duration, shot.request.get("_model_id"))
             if needs_voice(shot, brief) and not shot.voice:
-                priced("speech", len(shot.narration) / 1000)
+                priced("speech", len(shot.narration) / 1000,
+                       shot.voice_config.model_code if shot.voice_config else None)
         storyboard_calls += math.ceil(missing / storyboard_size)
         prompt_calls += math.ceil((missing + sum(not shot.request for shot in shots)) / 20)
         review_calls += math.ceil((missing + sum(not shot.remote and not shot.clip for shot in shots)) / 20)

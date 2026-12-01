@@ -250,6 +250,8 @@ class NarrationOperations:
         key = self.quality_text_key(project, episode)
         if project.text_cache.get(key, {}).get("status") in {"received", "ready"}:
             return
+        for shot in targets:
+            self.refresh_shot_voice_identity(project, episode, shot)
         for shot in eligible:
             shot.narration_timing["preparation_status"] = "preparing"
             await run_io(self.save, project)
@@ -300,6 +302,7 @@ class NarrationOperations:
             self.require_narration_text_results(project, episode, episode.shots)
             targets = [s for s in episode.shots if not s.clip and not s.remote]
             await self.recover_reference_quality_patch(project, episode, targets, job)
+            await self.recover_quality_gate(project, episode, targets, job)
             self.require_quality_text_results(project, episode, targets)
         batch_done = []
         for number in numbers:
@@ -380,9 +383,9 @@ class NarrationOperations:
             raise ValueError(errors[0])
 
     def voice_fingerprint(self, project, shot):
-        model_id, spec = self.narration_spec(project.brief)
+        model_id, spec = self.narration_spec(project.brief, shot)
         content = {"narration": shot.narration, "model_id": model_id, "model": spec.model,
-                   "voice_id": project.brief.voice_id or spec.voice_id,
+                   "voice_id": spec.voice_id,
                    "voice_setting": spec.voice_setting.model_dump(),
                    "audio_setting": spec.audio_setting.model_dump(),
                    **({"language": spec.speech_language, "instructions": spec.speech_instructions}

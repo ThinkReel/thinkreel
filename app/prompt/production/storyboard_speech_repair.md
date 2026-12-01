@@ -5,7 +5,8 @@
 
 严格保留每镜 id、order、duration、asset_ids、asset_variants；不修改项目声音模式。
 保留剧本剧情、人物意图、笑点铺垫和兑现，通过调整声音、动作及反应解决冲突。
-后期旁白模式：使用单条 narrator/narration/voiceover，text=narration，
+后期旁白模式：使用单条 narrator/narration/voiceover 或人物/off_screen/voiceover，
+保留已确认的说话身份、用户镜头音色设置；人物画外音不要求出镜或对口型。text=narration，
 start=narration_start、end=duration。把人物对白的剧情信息转为简短旁白与可见动作，
 不保留说话、唱歌、喊话、口型要求或带台词的引号；画面描述仅写动作和反应。
 不让旁白替代可见的关键结果，每秒约3个字，留出动作及情绪停顿。

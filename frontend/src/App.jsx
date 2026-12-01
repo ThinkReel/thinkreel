@@ -149,6 +149,7 @@ export default function App() {
         <div className="production-workspace" ref={production}><div className="inner">
           <ProductionResults key={studio.snapshot.project.id} snapshot={studio.snapshot}
             api={studio.api} action={studio.action} updateNarration={studio.updateNarration} models={studio.models}
+            updateVoice={(projectId, number, shotId, body) => studio.recoverShot(projectId, number, shotId, "voice", body)}
             onSwitchProject={studio.switchProject}
             onQualityEdit={(episode, shot) => {
               setDraft(t("请优化第 {0} 集镜头 {1}：{2}。", [episode.script.number, shot.order, qualityMessage(episode, shot)]));

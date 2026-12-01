@@ -4,7 +4,7 @@
 from typing import Literal
 
 from pydantic import Field, model_validator
-from app.domain.speech import NarrationVoiceOptions
+from app.domain.speech import NarrationVoiceOptions, ShotVoiceConfig
 from app.domain.values import Schema, uid
 from app.domain.commands import Cue
 
@@ -161,6 +161,8 @@ class Shot(Schema):
     remote: dict = Field(default_factory=dict)
     clip: dict = Field(default_factory=dict)
     voice: dict = Field(default_factory=dict)
+    voice_config: ShotVoiceConfig | None = None
+    voice_history: list[dict] = Field(default_factory=list)
     preflight: dict = Field(default_factory=dict)
 
     @model_validator(mode="after")

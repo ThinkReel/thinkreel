@@ -11,9 +11,89 @@ from app.server.service.async_io import run_io
 from app.model.providers.partial import storyboard_prefix
 from app.model.providers.text_output import TextOutputError
 from app.model.text_tasks import storyboard_batch_size
+from app.server.service.storyboard_timing import normalize_storyboard, parse_storyboard, protect_storyboard_content
+from app.server.service.budget_service import settle
 
 
 class StoryboardPlanOperations:
+    async def shot_plan_text(self, project, prompt, mock_value, *, preserve_identity=True):
+        """Recover complete known responses; bounded corrections reuse their own cache."""
+        current_prompt = prompt
+        original_content = None
+        original_output = None
+        for round_number in range(3):
+            try:
+                result = await self.text(project, current_prompt, ShotPlan, mock_value)
+            except TextOutputError as error:
+                if error.finish_reason == "length":
+                    raise
+                if original_output is None:
+                    original_output = error.output
+                    try:
+                        original_content = parse_storyboard(error.output)
+                    except (ValueError, RecursionError):
+                        pass
+                try:
+                    result = normalize_storyboard(parse_storyboard(error.output), mock_value,
+                                                  voiceover=project.brief.voiceover,
+                                                  preserve_identity=preserve_identity)
+                    protect_storyboard_content(original_content, result)
+                except (ValueError, TypeError, KeyError, RecursionError) as local_error:
+                    # Derive feedback from the receipt, never from provider/cache exception
+                    # decoration: a restart must produce the same correction input key.
+                    feedback = str(local_error)
+                    result = None
+                if result is not None:
+                    # Retain the paid raw receipt, its usage and billing as well as the recovery.
+                    for key, cache in list(project.text_cache.items()):
+                        if (cache.get("status") in {"invalid", "received"}
+                                and cache.get("schema") in {None, "ShotPlan"}
+                                and cache.get("result", {}).get("output") == error.output):
+                            settle(project, cache.get("billing"), cache.get("usage"))
+                            # Archive through the existing result payload envelope so large
+                            # receipts do not overflow the bounded operation metadata column.
+                            archive_key = "recovered:" + key
+                            project.text_cache[archive_key] = {
+                                **cache, "status": "superseded", "original_key": key}
+                            cache.update(status="ready", raw_result_key=archive_key,
+                                         result=result.model_dump(), recovery="shot-local-timeline-v1")
+                    await run_io(self.save, project)
+                    return result
+                if round_number == 2:
+                    raise TextOutputError(
+                        "分镜格式经两轮纠正仍未通过，响应与用量已保存；请查看具体分镜约束：" + str(error),
+                        error.output, error.usage, error.finish_reason) from error
+                # Original prompt + exact saved response produce a stable correction identity.
+                current_prompt = prompts.render(
+                    "production/storyboard_format_repair.md", task=prompt,
+                    content=original_output, issues=feedback,
+                    layout=json.dumps([{"order": s["order"], "duration": s["duration"],
+                                        **({"id": s["id"]} if preserve_identity else {})}
+                                       for s in mock_value["shots"]], ensure_ascii=False))
+            else:
+                try:
+                    normalized = normalize_storyboard(result.model_dump(), mock_value,
+                                                      voiceover=project.brief.voiceover,
+                                                      preserve_identity=preserve_identity)
+                    protect_storyboard_content(original_content, normalized)
+                    return normalized
+                except ValueError as error:
+                    # Only known returned content can trigger correction, never transport or
+                    # unknown-submission exceptions from text().
+                    if round_number == 2:
+                        raise TextOutputError("分镜时间轴经两轮纠正仍未通过：" + str(error),
+                                              result.model_dump_json(), {}) from error
+                    if original_output is None:
+                        original_output = result.model_dump_json()
+                        original_content = result.model_dump()
+                    current_prompt = prompts.render(
+                        "production/storyboard_format_repair.md", task=prompt,
+                        content=original_output, issues=str(error),
+                        layout=json.dumps([{"order": s["order"], "duration": s["duration"],
+                                            **({"id": s["id"]} if preserve_identity else {})}
+                                           for s in mock_value["shots"]], ensure_ascii=False))
+        raise AssertionError("unreachable")
+
     async def storyboard_text(self, project, episode, job, start, remaining, notes, constraints, mock_factory):
         """Reuse the old batch before changing its range; retain only complete prefix objects."""
         _, spec = self.settings.choose("text", project.brief)
@@ -32,7 +112,7 @@ class StoryboardPlanOperations:
             prompt = prompts.storyboard_prompt(
                 project, episode, start, size, notes=notes, video_constraints=constraints)
             try:
-                result = await self.text(project, prompt, ShotPlan, mock_factory(size))
+                result = await self.shot_plan_text(project, prompt, mock_factory(size), preserve_identity=False)
                 return result, prompt, size
             except TextOutputError as error:
                 if error.finish_reason != "length":
@@ -85,5 +165,5 @@ class StoryboardPlanOperations:
                 assets=json.dumps([a.model_dump(include={
                     "id", "kind", "name", "description", "invariants", "variants"})
                     for a in project.assets if a.approved], ensure_ascii=False))
-            result = await self.text(project, prompt, ShotPlan, original.model_dump())
+            result = await self.shot_plan_text(project, prompt, original.model_dump())
         return result

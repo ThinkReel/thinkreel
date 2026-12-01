@@ -29,10 +29,12 @@ import StageNotice from "./StageNotice";
 import { budgetTotals } from "../budget";
 import SessionProjects from "./SessionProjects";
 import EpisodeOutput from "./EpisodeOutput";
+import VoiceDialog from "./VoiceDialog";
 
 export default function ProductionResults({ snapshot, api, action, updateNarration, pendingAction,
   actionFeedback, busy, onError, onRecover, boardRef, storyboardTarget, onQualityEdit, models = [],
-  onSwitchProject }) {
+  onSwitchProject, updateVoice }) {
+  const [voiceEditor, setVoiceEditor] = useState(null);
   const [excluded, setExcluded] = useState([]);
   const [revision, setRevision] = useState(null);
   const [narrationEditor, setNarrationEditor] = useState(null);
@@ -90,6 +92,8 @@ export default function ProductionResults({ snapshot, api, action, updateNarrati
     }}>{ready ? t("提出修改") : t("修改或导入参考素材")}</button>
   </div>;
   return <section className="resultbox">
+    {voiceEditor && <VoiceDialog project={project} {...voiceEditor} api={api} disabled={busy || active}
+      onSave={updateVoice} onClose={() => setVoiceEditor(null)} />}
     {editing && <EditingDialog project={project} episode={editing} models={models} jobs={jobs}
       api={api} onClose={() => setEditing(null)} />}
     {narrationEditor && <NarrationDialog key={narrationEditor.shot.id} {...narrationEditor}
@@ -136,6 +140,7 @@ export default function ProductionResults({ snapshot, api, action, updateNarrati
       {activeJobs.map(job => <ProductionProgress key={job.id} project={project} job={job} next={snapshot.next} />)}
     </details>}
     <StoryboardBoard snapshot={snapshot} boardRef={boardRef} target={storyboardTarget}
+      onVoice={(episode, shot) => setVoiceEditor({ episode, shot })}
       confirm={number => action("storyboard", String(number))} busy={busy} />
     {episodes.some(episode => episode.preflight?.status) && <div className="preflight-overview" aria-label={t("视频生成前检查")}>
       <b>{t("视频生成前检查")}</b>
@@ -280,6 +285,8 @@ export default function ProductionResults({ snapshot, api, action, updateNarrati
       <div className="episode-cards">
       {episodes.map(episode => <article className="card episode-card" key={episode.script.number}>
         <h3>{t("第")}{episode.script.number}{t("集 ·")}{episode.script.title}</h3>
+        {project.brief.voiceover && episode.shots.some(s => s.narration?.trim()) && updateVoice &&
+          <button disabled={busy || active} onClick={() => setVoiceEditor({ episode })}>{t("调整镜头声音")}</button>}
         {episode.script.synopsis && <details className="episode-synopsis">
           <summary>{t("剧情梗概")}</summary><p>{episode.script.synopsis}</p>
         </details>}

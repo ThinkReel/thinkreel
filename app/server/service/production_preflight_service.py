@@ -26,9 +26,9 @@ from app.server.service.video_recovery_service import REFERENCE_REPLACEMENT_REQU
 class ProductionPreflightOperations:
     def preflight_fingerprint(self, project, episode, shot):
         spec = self.settings.models[shot.request["_model_id"]]
-        speech = self.settings.choose("speech", project.brief)[1] if project.brief.voiceover else None
+        speech = self.narration_spec(project.brief, shot)[1] if project.brief.voiceover else None
         fields = {"id", "order", "duration", "visual", "camera", "start_state", "end_state", "continuity", "beat", "narration",
-                  "sound", "audio_source", "narration_start", "speech_plan", "speech_beats", "asset_ids", "asset_variants", "video_prompt"}
+                  "sound", "audio_source", "voice_config", "narration_start", "speech_plan", "speech_beats", "asset_ids", "asset_variants", "video_prompt"}
         # Approval authorizes submission but does not change the checked content.
         # Stage validation enforces approval separately; confirming a prepared
         # storyboard must not invalidate its technical check and buy another review.
@@ -279,6 +279,7 @@ class ProductionPreflightOperations:
         for episode, targets in selections:
             self.require_narration_text_results(project, episode, targets)
             await self.recover_reference_quality_patch(project, episode, targets, job)
+            await self.recover_quality_gate(project, episode, targets, job)
             self.require_quality_text_results(project, episode, targets,
                                               allow_stalled_shots=bool(job.get("_automatic")))
         if job.get("_automatic"):

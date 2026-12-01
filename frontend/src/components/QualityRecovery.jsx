@@ -33,6 +33,7 @@ export default function QualityRecovery({ project, action, busy, active, jobs = 
     shot.voice?.duration_status === "over" &&
     shot.narration_timing?.automatic_repair?.status === "needs_edit");
   const resuming = items.some(({ shot }) => ["needs_edit", "paused"].includes(shot.preflight?.optimization?.status));
+  const disputed = items.some(({ shot }) => shot.preflight?.optimization?.status === "needs_edit");
   const optimizing = jobs.some(job => job.stage === "optimize" ||
     project.episodes.some(episode => episode.storyboard_draft?.quality_optimization?.job_id === job.id));
   const preparing = active && items.some(({ shot }) => shot.narration_timing?.preparation_status === "preparing");
@@ -44,7 +45,8 @@ export default function QualityRecovery({ project, action, busy, active, jobs = 
     </div>
     <p className="muted">{optimizing || preparing
       ? t("系统正在修改并复查这些镜头，通过后会继续制作，无需重复点击。")
-      : t("旁白会先检查时长并自动修订；这里保留尚未通过的镜头，便于继续处理。")}</p>
+      : disputed ? t("系统会先核查未收敛问题的当前证据，剔除过期意见，再修复剩余冲突并继续制作。")
+        : t("旁白会先检查时长并自动修订；这里保留尚未通过的镜头，便于继续处理。")}</p>
     <div className="quality-cards">{items.map(({ episode, shot }) => {
       const overflow = shot.voice?.duration_status === "over";
       const manual = shot.narration_timing?.automatic_repair?.status === "needs_edit";
@@ -78,7 +80,7 @@ export default function QualityRecovery({ project, action, busy, active, jobs = 
       onClick={() => action("optimize", "", true, "", numbers, { AllowPaidRetry: true })}>
       {pendingAction?.action === "optimize" ? t("正在提交优化…") : optimizing ? t("正在自动优化并继续…")
         : active ? t("制作进行中…") : needsNarrationEdit ? t("请先修改超长旁白")
-          : resuming ? t("✦ 继续自动优化") : t("✦ 优化并继续")}</button>
+          : disputed ? t("✦ 核查并继续优化") : resuming ? t("✦ 继续自动优化") : t("✦ 优化并继续")}</button>
     </div>
   </section>;
 }

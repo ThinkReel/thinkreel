@@ -193,6 +193,16 @@ def register(router, service, runtime):
     def narration_voice(id: ResourceId, body: NarrationVoiceUpdate):
         return service.configure_narration_voice(id, body)
 
+    @router.post("/api/projects/{id}/episodes/{number}/shots/{shot_id}/voice/options",
+                 summary="查看本镜头实际声音与可用音色")
+    def shot_voice_options(id: ResourceId, number: EpisodeNumber, shot_id: ResourceId):
+        return service.narration_voices(id, number, shot_id)
+
+    @router.post("/api/projects/{id}/episodes/{number}/shots/{shot_id}/voice",
+                 summary="修改本镜头声音并保留原配音与视频")
+    def shot_voice(id: ResourceId, number: EpisodeNumber, shot_id: ResourceId, body: NarrationVoiceUpdate):
+        return service.configure_shot_voice(id, number, shot_id, body)
+
     @router.post(
         "/api/projects/{id}/jobs",
         status_code=202,

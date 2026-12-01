@@ -20,6 +20,9 @@
 不能偷偷删除人物参考或把单人参考图当成未经制作的多人合成首帧。
 全篇恰好 {count} 个镜头。本次只返回第 {start}–{end} 个镜头，
 order 从 {start} 连续编号，每镜头 duration={duration}。
+每镜的所有时间均从 0 重新计时，禁止填写整集累计秒数。
+例如第 4 镜时长 10 秒时，整集 36–38 秒必须写成镜内 6–8 秒；
+narration_start、speech_plan、speech_beats、subtitle_cues 都遵守同一镜内时间轴。
 此前分镜：{history}
 每个镜头只描述一个主要动作，包含景别、镜头运动、节奏功能、旁白、环境声和有效 asset_ids。
 asset_ids 中将最适合作为图生视频首帧的场景或角色放在第一位。
@@ -46,7 +49,9 @@ text（逐字台词）、speaker（本镜 character 素材 id 或旁白 narrator
 source（native 或 voiceover）、delivery（on_screen、off_screen 或 narration）。
 原生模式每句 text 必须原样摘自已确认剧本，不新增或改写；标明真正说话人物与时间窗，
 每秒约 3 字并预留停顿，按时间排序、不重叠、不越镜；narration 按顺序汇总这些原文。
-后期配音模式只支持一条 narrator/narration/voiceover 旁白，text 与 narration 完全一致，
+后期配音模式每镜支持一条 narrator/narration/voiceover 旁白或人物/off_screen/voiceover 画外音，
+画外人物用已确认的人物素材 ID，不要求其出现在画面里；童声需明确写入声音设计。
+text 与 narration 完全一致，
 start=narration_start、end=duration；不能把人物画内对白交给旁白音色并要求对口型。
 beat/visual/sound 只描述动作、反应及环境声，全部可听台词统一放在 speech_plan。
 无台词才将 narration 留空。narration_start 填镜内开始秒数，默认 0；

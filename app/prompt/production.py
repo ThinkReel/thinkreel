@@ -13,7 +13,7 @@ from app.domain import Schema
 from app.domain.entities import SpeechBeat
 from app.domain.commands import Cue
 from app.domain.narration import narration_budget, voice_window
-from pydantic import AliasChoices, ConfigDict, Field, field_validator, model_validator
+from pydantic import AliasChoices, ConfigDict, Field, field_validator
 from app.prompt.loader import render as render_template
 
 
@@ -28,6 +28,21 @@ REVIEW_CONCISE_GUIDANCE = (
     "直接引用冲突与可执行改法，不复述整段剧本。"
     "同一问题不要在 issues 与 assessments 重复展开；不同问题、技术冲突及方向检查不得省略。")
 
+LEGACY_TECHNICAL_ASSESSMENTS = (
+    "assessments 包含 audience_appeal/watchability/craft 三个维度，\n"
+    "仅记录当前可见依据，缺乏审美证据可 needs_improvement，但不得由此新增技术阻塞。")
+TECHNICAL_ASSESSMENTS = (
+    "assessments 可省略或返回空列表；如返回 audience_appeal/watchability/craft 总评，\n"
+    "仅记录当前可见依据，needs_improvement 尽量附具体 fix，但总评不得新增技术阻塞。\n"
+    "真实技术冲突必须写入 issues，未解决的修复方向必须写入 direction_checks，不能仅写在总评里。")
+
+SPEECH_REVIEW_GUIDANCE = (
+    "speech_plan.end 是预留声音窗的上限，不是实测结束时间；配音提前结束并留出停顿属于正常状态。\n"
+    "只有实测人声超出时间窗、字幕超出实测台词或明确画面节拍错位才构成时间冲突。\n"
+    "每镜允许一条旁白或人物画外音；画外音不用对口型，也不要求人物出镜。\n"
+    "声音身份按 voice 中的实际模型、voice_id 和 voice_name 判断，不能仅因 speaker=narrator\n"
+    "就认定实际声音为成年人；voice_config 为用户设置，不得在自动优化中覆盖。\n")
+
 CAPABILITY_REPAIR_GUIDANCE = (
     "如果画面明确只出现已绑定人物，其他人物参考确属冗余，可以仅清理未出镜人物的绑定，\n"
     "无需为了通过校验改写原本正确的画面。多人、匿名人物或归属不明的描述必须先明确拍法。\n"
@@ -40,6 +55,11 @@ SUBTITLE_GUIDANCE = (
     "纯字幕、无旁白镜头保持 narration 为空、speech_plan=[]、speech_beats=[]。"
     "speech_beats 仅用于同步真实旁白，片段须完整拼回 narration 原文。"
     "不得为通过声音校验而丢弃字幕，或把字幕改成旁白。\n")
+
+STORYBOARD_TIMING_GUIDANCE = (
+    "每镜的所有时间均从 0 重新计时，禁止填写整集累计秒数。\n"
+    "例如第 4 镜时长 10 秒时，整集 36–38 秒必须写成镜内 6–8 秒；\n"
+    "narration_start、speech_plan、speech_beats、subtitle_cues 都遵守同一镜内时间轴。\n")
 
 
 def genre_guidance():
@@ -69,13 +89,28 @@ def legacy_prompt_variants(prompt, schema):
     request identities.
     """
     variants = [prompt, prompt.replace(genre_guidance(), "")]
+    variants.extend(value.replace(SPEECH_REVIEW_GUIDANCE, "") for value in variants[:])
     if schema.__name__ == "ShotPlan":
+        def old_voice_contract(value):
+            return value.replace(
+                "后期配音模式每镜支持一条 narrator/narration/voiceover 旁白或人物/off_screen/voiceover 画外音，\n"
+                "画外人物用已确认的人物素材 ID，不要求其出现在画面里；童声需明确写入声音设计。\n"
+                "text 与 narration 完全一致，",
+                "后期配音模式只支持一条 narrator/narration/voiceover 旁白，text 与 narration 完全一致，").replace(
+                "后期旁白模式：使用单条 narrator/narration/voiceover 或人物/off_screen/voiceover，\n"
+                "保留已确认的说话身份、用户镜头音色设置；人物画外音不要求出镜或对口型。text=narration，",
+                "后期旁白模式：使用单条 narrator/narration/voiceover，text=narration，")
+        variants.extend(old_voice_contract(value) for value in variants[:])
+    if schema.__name__ == "ShotPlan":
+        variants.extend(value.replace(STORYBOARD_TIMING_GUIDANCE, "") for value in variants[:])
         variants.extend(value.replace(SUBTITLE_GUIDANCE, "") for value in variants[:])
     if schema is NarrationRevision and "上一版具体反馈：无。" in prompt:
         legacy = re.sub(r"^当前配音实测：.*\n上一版具体反馈：.*\n", "", prompt, flags=re.MULTILINE)
         legacy = re.sub(r"(可用时长：\d+)\.0( 秒)", r"\1\2", legacy)
         variants.append(legacy)
     if schema is CreativeReview:
+        variants.extend(value.replace(TECHNICAL_ASSESSMENTS, LEGACY_TECHNICAL_ASSESSMENTS)
+                        for value in variants[:])
         variants.extend(value.replace(REVIEW_CONCISE_GUIDANCE, "") for value in variants[:])
         variants.extend(legacy_creative_review_prompt(value) for value in variants[:])
     if schema.__name__ == "ShotPlan" and prompt.startswith("按实际视频参考容量调整分镜拍法，"):
@@ -86,6 +121,8 @@ def legacy_prompt_variants(prompt, schema):
     # New optional caption metadata must not invalidate paid requests for
     # existing shots which have no authored captions.
     variants.extend(re.sub(r', ?"subtitle_cues": ?\[\]', "", value) for value in variants[:])
+    variants.extend(re.sub(r', ?"voice_config": ?null|, ?"voice_history": ?\[\]', "", value)
+                    for value in variants[:])
     # A new environment-audio option must not lose the identity of older paid
     # text requests; actual video submission still rechecks the current settings.
     variants.extend(re.sub(r', ?"ambient_audio": ?(?:true|false)', "", value) for value in variants[:])
@@ -151,12 +188,6 @@ class CreativeAssessment(Schema):
     evidence: str = Field(min_length=1, max_length=400)
     fix: str = Field(default="", max_length=400)
 
-    @model_validator(mode="after")
-    def actionable(self):
-        if self.level == "needs_improvement" and not self.fix.strip():
-            raise ValueError("质量不足的评价须包含可执行优化建议")
-        return self
-
 
 QUALITY_DIMENSIONS = {"audience_appeal": "吸引力", "watchability": "观赏性", "craft": "创作质量"}
 TECHNICAL_CATEGORIES = {"timing", "identity", "execution", "continuity"}
@@ -200,7 +231,12 @@ class CreativeReview(Schema):
         return self.issues + [
             CreativeIssue(severity="major", location=QUALITY_DIMENSIONS[a.dimension],
                           evidence=a.evidence, fix=a.fix)
-            for a in self.assessments if a.level == "needs_improvement"]
+            for a in self.assessments if a.level == "needs_improvement" and a.fix.strip()]
+
+    @property
+    def incomplete_assessments(self):
+        """Technical reviews retain optional commentary without inventing fixes."""
+        return [a for a in self.assessments if a.level == "needs_improvement" and not a.fix.strip()]
 
     @property
     def blocking(self):

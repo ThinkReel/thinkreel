@@ -41,7 +41,7 @@ class QualityDirectionOperations:
             "同一事件后镜不得恢复前镜变化前的状态，除非已确认剧本明确有时间转换。\n"
         )
         contract += (
-            "保留完整 narration 和唯一 narrator speech_plan，不拆声音计划或改 delivery。"
+            "保留完整 narration 和唯一配音 speech_plan 的说话身份，不拆声音计划或改 delivery。"
             "在 speech_beats 中按原文和标点编排句段时间，配合 visual 的对应动作节拍，"
             "不得扩大已有配音有声时间窗；优先调整 visual 切镜和动作时刻匹配现有配音，"
             "允许旁白结束后保留静默反应或环境声，不能要求新增台词。"
@@ -61,6 +61,16 @@ class QualityDirectionOperations:
             orders.update(s.order for s in episode.shots if lower <= s.order <= upper)
         return {s.id for s in episode.shots if s.order in orders or re.search(
             r"(?<![A-Za-z0-9_])" + re.escape(s.id) + r"(?![A-Za-z0-9_])", location)}
+
+    def quality_requested_edit_ids(self, episode, fixes):
+        """A reference to a fixed boundary is not a request to rewrite that boundary."""
+        requested = set()
+        for clause in re.split(r"[，,；;。\n]", "；".join(fixes)):
+            if re.search(r"不改|不修改|不得.*改|不能.*改|勿改|保留.*原值", clause):
+                continue
+            if re.search(r"修改|重写|改为|改回|调整|补拍|替换|删除|新增|补充|改成|将|让", clause):
+                requested.update(self.quality_location_shot_ids(episode, clause))
+        return requested
 
     def quality_issue_shot_ids(self, episode, issue, eligible_ids=None):
         eligible_ids = set(eligible_ids) if eligible_ids is not None else {s.id for s in episode.shots}
@@ -146,7 +156,7 @@ class QualityDirectionOperations:
                 if editable == previous_editable:
                     break
             original_fixes = issue.get("original_requested_fixes", fixes)
-            requested = self.quality_location_shot_ids(episode, "；".join(original_fixes))
+            requested = self.quality_requested_edit_ids(episode, original_fixes)
             scope_corrected = bool(requested - eligible_ids and editable)
             boundary_contract = []
             if scope_corrected:

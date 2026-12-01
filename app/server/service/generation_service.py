@@ -163,12 +163,13 @@ class GenerationOperations:
                       if s.narration_timing.get("automatic_repair", {}).get("pending_input_key") == input_key]
             if len(owners) == 1:
                 metadata["scope"] = {"episode_number": owners[0][0], "shot_id": owners[0][1]}
-        elif schema.__name__ == "StoryboardVisualRepair":
+        elif schema.__name__ in {"StoryboardVisualRepair", "QualityVerification"}:
+            state_name = "quality_verification" if schema.__name__ == "QualityVerification" else "quality_optimization"
             owners = [e for e in project.episodes if
-                      e.storyboard_draft.get("quality_optimization", {}).get("pending_input_key") == input_key]
+                      e.storyboard_draft.get(state_name, {}).get("pending_input_key") == input_key]
             if len(owners) == 1:
                 metadata["scope"] = {"episode_number": owners[0].script.number,
-                                    "shot_ids": owners[0].storyboard_draft["quality_optimization"].get("pending_shot_ids", [])}
+                                    "shot_ids": owners[0].storyboard_draft[state_name].get("pending_shot_ids", [])}
         project.text_cache[key] = {"status": "submitting", "model": model_id, **metadata}
         await run_io(self.save, project)
         log_call("任务模式", spec, mode=self.settings.mode, project_id=project.id, model_id=model_id,
@@ -505,6 +506,8 @@ class GenerationOperations:
         return f"{location}视频生成失败：{video_error_text(error)}{code}"
 
     async def voice(self, project, shot):
+        episode = next(e for e in project.episodes if any(s.id == shot.id for s in e.shots))
+        self.refresh_shot_voice_identity(project, episode, shot)
         if shot.voice.get("remote_audio_url") and not shot.voice.get("file"):
             if shot.voice.get("input_fingerprint") != self.voice_fingerprint(project, shot):
                 raise ValueError("已生成的远程配音与当前配置不一致")
@@ -521,11 +524,13 @@ class GenerationOperations:
             return
         if shot.voice.get("status") == "submitting":
             raise ValueError("语音提交结果待核实；请显式允许付费重试")
-        model_id, spec = self.narration_spec(project.brief)
+        model_id, spec = self.narration_spec(project.brief, shot)
         if len(shot.narration) > spec.max_speech_chars:
             raise ValueError(f"本镜配音超过 {model_id} 的 {spec.max_speech_chars} 字符上限，请局部缩短台词")
         billing = self.reserve(project, model_id, spec, len(shot.narration) / 1000, "voice:" + shot.id)
         shot.voice = {"status": "submitting", "model": model_id,
+                      "voice_id": spec.voice_id, "actual_model": spec.model,
+                      "voice_name": spec.voice_names.get(spec.voice_id, spec.voice_id),
                       "input_fingerprint": self.voice_fingerprint(project, shot), "billing": billing}
         await run_io(self.save, project)
         if self.settings.mode == "mock":
@@ -534,7 +539,7 @@ class GenerationOperations:
             log_call("模拟返回", spec, mode="mock", project_id=project.id,
                      model_id=model_id, shot_id=shot.id)
         else:
-            data, info = await Provider(spec).speech(shot.narration, project.brief.voice_id)
+            data, info = await Provider(spec).speech(shot.narration, spec.voice_id)
             shot.voice["usage"] = info
             settle(project, billing, info)
             await run_io(self.save, project)

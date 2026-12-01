@@ -385,7 +385,7 @@ class StoryboardCapabilityOperations:
                 "production/storyboard_capability_repair.md", task=task,
                 constraints=json.dumps(self.settings.storyboard_video_constraints(project.brief), ensure_ascii=False),
                 content=result.model_dump_json(), issues=json.dumps(issues, ensure_ascii=False))
-            revised = await self.text(project, prompt, ShotPlan, result.model_dump())
+            revised = await self.shot_plan_text(project, prompt, result.model_dump())
             def effective_content(plan):
                 value = plan.model_dump()
                 for shot in value["shots"]:

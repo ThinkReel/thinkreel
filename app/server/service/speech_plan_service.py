@@ -26,6 +26,19 @@ COLON_SPEECH = re.compile(r"(?:说|喊|问|回答)(?:道)?[：:]\s*([^。.!！?�
 SPEAKING = re.compile(r"(?:说道|说出|说话|(?:说|喊|问|回答)[：:]|念出|喊道|问道|回答道|开口说|嘴唇开合|口型|对白|台词|\b(?:dialogue|speaks?|says?)\b)", re.I)
 logger = logging.getLogger(__name__)
 
+# Remove only explicit negative speech clauses, never the whole field. A later
+# positive instruction still has to pass the same confirmed-dialogue guard.
+NEGATIVE_SPEECH = re.compile(
+    r"(?:不出现|不进行|不做|不让|不生成|不要|禁止|避免|不得|没有|无|不)"
+    r"(?:任何|新增|额外|人物|角色|其他人物|全程|可见|明显|直接|的|需|要|再|出现|生成|进行|对|有){0,5}"
+    r"(?:说话口型|嘴唇开合|开口说话|开口说|说话|对口型|口型|对白|台词)"
+    r"|(?:no|without|do not)\s+(?:any\s+|additional\s+)?(?:dialogue|speech|speaking|lip[- ]sync)",
+    re.I)
+
+
+def speech_instructions(field):
+    return NEGATIVE_SPEECH.sub("", field)
+
 
 def spoken_text(text):
     """仅忽略空白、标点与字母大小写；不把近义改写当成同一句台词。
@@ -74,6 +87,8 @@ class SpeechPlanOperations:
                 (s.id, s.order, s.duration, s.asset_ids, s.asset_variants) for s in original]:
             raise ValueError("分镜声音调整改变了镜头标识、时长或素材绑定")
         for before, after in zip(original, revised, strict=True):
+            after.voice_config = before.voice_config.model_copy(deep=True) if before.voice_config else None
+            after.voice_history = [dict(value) for value in before.voice_history]
             if before.subtitle_cues and not after.subtitle_cues:
                 after.subtitle_cues = [cue.model_copy(deep=True) for cue in before.subtitle_cues]
             if before.subtitle_cues and before.subtitle_cues != after.subtitle_cues:
@@ -140,6 +155,9 @@ class SpeechPlanOperations:
         # Work on a candidate copy; native dialogue and invalid audio windows retain their guards.
         result = result.model_copy(deep=True)
         def validate_candidate(candidate):
+            candidate_episode = episode.model_copy(deep=True)
+            for shot in candidate.shots:
+                self.restore_authored_speech_identity(project, candidate_episode, shot)
             self.validate_storyboard_speech(project, episode, candidate.shots)
 
         reason = ""
@@ -156,7 +174,7 @@ class SpeechPlanOperations:
         await run_io(self.checkpoint, job, f"第 {episode.script.number} 集：正在调整分镜声音与画面")
         prompt = prompts.render("production/storyboard_speech_repair.md", task=task,
                                 content=result.model_dump_json(), issues=reason)
-        revised = await self.text(project, prompt, ShotPlan, result.model_dump())
+        revised = await self.shot_plan_text(project, prompt, result.model_dump())
         self.validate_storyboard_repair(result.shots, revised.shots, project.brief.native_audio)
         revised = await self.ensure_storyboard_plan(project, episode, job, revised, task)
         try:
@@ -199,7 +217,7 @@ class SpeechPlanOperations:
                 correction_task += "原生模式保留已确认剧本中的原文台词，只修复未登记的对白和不合格时间窗。"
             prompt = prompts.render("production/storyboard_speech_repair.md", task=correction_task,
                                     content=revised.model_dump_json(), issues=json.dumps(issues, ensure_ascii=False))
-            corrected = await self.text(project, prompt, ShotPlan, revised.model_dump())
+            corrected = await self.shot_plan_text(project, prompt, revised.model_dump())
             self.validate_storyboard_repair(result.shots, corrected.shots, project.brief.native_audio)
             corrected = await self.ensure_storyboard_plan(project, episode, job, corrected, task)
             try:
@@ -230,7 +248,7 @@ class SpeechPlanOperations:
                     task=correction_task + "\n本轮只输出提供的冲突镜头，不补齐全集。"
                     "逐项检查并消除 beat/visual/sound/video_prompt 中的旧对白。",
                     content=focused.model_dump_json(), issues=json.dumps(feedback, ensure_ascii=False))
-                repaired = await self.text(project, prompt, ShotPlan, focused.model_dump())
+                repaired = await self.shot_plan_text(project, prompt, focused.model_dump())
                 self.validate_storyboard_repair(remaining, repaired.shots, project.brief.native_audio)
                 replacements = {s.id: s for s in repaired.shots}
                 corrected.shots = [replacements.get(s.id, s) for s in corrected.shots]
@@ -320,7 +338,9 @@ class SpeechPlanOperations:
         for line in lines:
             if not spoken_text(line.text):
                 raise ValueError("台词须包含可发音文字；静默用空的 speech_plan")
-            if line.speaker != "narrator" and line.speaker not in characters:
+            offscreen = line.source == "voiceover" and line.delivery == "off_screen"
+            identities = {a.id for a in project.assets if a.kind == "character"} if offscreen else characters
+            if line.speaker != "narrator" and line.speaker not in identities:
                 raise ValueError("说话角色必须绑定本镜已确认人物素材")
             if line.delivery == "narration" and line.speaker != "narrator":
                 raise ValueError("旁白说话人须为 narrator")
@@ -336,10 +356,9 @@ class SpeechPlanOperations:
                 if index < 0:
                     raise ValueError("原生台词不是已确认剧本原文或顺序不一致，禁止新增、重复或改写对白")
                 script_cursor = index + len(spoken_text(line.text))
-        if voice and (len(voice) != 1 or voice[0].speaker != "narrator"
-                      or voice[0].delivery != "narration" or voice[0].text != shot.narration
+        if voice and (len(voice) != 1 or voice[0].delivery not in {"narration", "off_screen"} or voice[0].text != shot.narration
                       or voice[0].start != shot.narration_start or voice[0].end != shot.duration):
-            raise ValueError("当前后期配音仅支持一条 narrator 旁白，须与 narration 及其时间窗一致；人物口型对白需原生模式")
+            raise ValueError("每镜后期配音支持一条旁白或人物画外音，须与 narration 及时间窗一致；人物口型对白需原生模式")
         if spoken_text("".join(line.text for line in lines)) != spoken_text(shot.narration):
             raise ValueError("speech_plan 与 narration 内容不一致；narration 须按顺序汇总全部可听台词")
         return lines
@@ -360,7 +379,7 @@ class SpeechPlanOperations:
         prompt = image_instruction_text(prompt, project.assets)
         visual = image_instruction_text(shot.visual, project.assets)
         if not lines and shot.speech_plan is None and any(
-                SPEAKING.search(field) for field in (shot.beat, visual, shot.sound)):
+                SPEAKING.search(speech_instructions(field)) for field in (shot.beat, visual, shot.sound)):
             raise ValueError("剧情描述可能包含未登记对白，请填写 speech_plan 后审阅")
         # 可判定的隐藏对白必须先阻断；未引号的复杂语义仍由技术审稿检查。
         # Block detectable hidden dialogue first; technical review checks complex semantics without
@@ -387,14 +406,14 @@ class SpeechPlanOperations:
 
     @staticmethod
     def validate_speech_description(field, allowed):
+        field = speech_instructions(field)
         if SPEAKING.search(field):
             quotes = QUOTES.findall(field) + [
                 text for text in COLON_SPEECH.findall(field)
                 if not text.lstrip().startswith(("“", "「", "『", '"'))]
             if any(spoken_text(q) not in allowed for q in quotes):
                 raise ValueError("画面或提示词包含声音计划之外的对白")
-            if not allowed and not re.search(
-                    r"(?:不要|禁止|无|不生成|避免|不得|no |without ).{0,12}(?:口型|对白|台词|说话|dialogue|speech)", field, re.I):
+            if not allowed:
                 raise ValueError("后期旁白或无台词镜头不能要求人物说话；请调整画面提示词")
 
     @staticmethod
@@ -403,8 +422,11 @@ class SpeechPlanOperations:
         if shot.speech_plan is not None:
             if any(line.source == "native" for line in shot.speech_plan):
                 raise ValueError("已确认原生对白不可自动缩写，请修改剧本及分镜后重新审阅")
-            shot.speech_plan = ([SpeechLine(text=shot.narration, speaker="narrator", start=shot.narration_start,
-                                           end=shot.duration, source="voiceover", delivery="narration")]
+            previous = next(iter(shot.speech_plan), None)
+            shot.speech_plan = ([SpeechLine(text=shot.narration,
+                                           speaker=previous.speaker if previous else "narrator", start=shot.narration_start,
+                                           end=shot.duration, source="voiceover",
+                                           delivery=previous.delivery if previous else "narration")]
                                 if shot.narration.strip() else [])
 
     def dialogue_fingerprint(self, project, shot, digest):

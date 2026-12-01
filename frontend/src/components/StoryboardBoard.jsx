@@ -10,7 +10,7 @@ import { isActiveJob } from "../productionProgress";
 import { stageActivity } from "../stageActivity";
 import StageNotice from "./StageNotice";
 
-export default function StoryboardBoard({ snapshot, boardRef, target, confirm, busy }) {
+export default function StoryboardBoard({ snapshot, boardRef, target, confirm, busy, onVoice }) {
   const { project, jobs = [], next } = snapshot;
   const [episodeNumber, setEpisodeNumber] = useState(null);
   const [selection, setSelection] = useState({});
@@ -44,6 +44,9 @@ export default function StoryboardBoard({ snapshot, boardRef, target, confirm, b
   const selectedOrder = selection[number] || items[0]?.shot.order || 1;
   const selected = items.find(item => item.shot.order === selectedOrder);
   const shot = selected?.shot;
+  // #region debug-point C:sound-editor
+  if (typeof window !== "undefined" && new URLSearchParams(window.location.search).has("debugSpeech")) fetch("http://127.0.0.1:7778/event", { method: "POST", body: JSON.stringify({ sessionId: "speech-identity", runId: "post-fix", hypothesisId: "C", msg: "[DEBUG] storyboard sound editor", data: { shot: shot?.id, soundEditor: !!onVoice } }) }).catch(() => {});
+  // #endregion
   const label = selected?.draft ? reviewing ? t("审稿中草稿") : t("待复核草稿")
     : shot ? episode.storyboard_approved ? t("已确认") : t("待确认")
       : activity ? activity.waiting ? t("等待生成") : t("生成中") : t("待生成");
@@ -97,6 +100,8 @@ export default function StoryboardBoard({ snapshot, boardRef, target, confirm, b
             onClick={() => confirm(number)}>{blocked ? t("确认并自动修复第 {0} 集分镜", [number]) : t("确认第 {0} 集分镜", [number])}</button>}
         </div>}
         <h4>{shot.beat}</h4>
+        {!selected.draft && project.brief.voiceover && shot.narration?.trim() && onVoice &&
+          <button disabled={busy || jobs.some(isActiveJob)} onClick={() => onVoice(episode, shot)}>{t("调整本镜声音")}</button>}
         <dl className="storyboard-fields">
           {[[t("画面与动作"), shot.visual], [t("景别与运镜"), shot.camera], [t("对白 / 旁白"), shot.narration || t("无对白 / 旁白")],
             ...(shot.subtitle_cues?.length ? [[t("画面字幕（不发声）"),

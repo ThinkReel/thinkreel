@@ -765,8 +765,8 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
             for key in selected:
                 if project.text_cache.get(key, {}).get("status") not in {"submitting", "invalid"}:
                     raise ValueError("所选文本请求不是待恢复状态")
-                if any(e.storyboard_draft.get("quality_optimization", {}).get("pending_input_key") == key
-                       for e in project.episodes):
+                if any(e.storyboard_draft.get(name, {}).get("pending_input_key") == key
+                       for e in project.episodes for name in ("quality_optimization", "quality_verification")):
                     raise ValueError("分镜优化文本请使用本集文本恢复入口")
             for key in selected:
                 cache = project.text_cache.pop(key)
@@ -789,17 +789,19 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
         """Expose request identity and scope, without exposing raw model responses."""
         values = []
         for episode in project.episodes:
-            state = episode.storyboard_draft.get("quality_optimization", {})
-            key = self.quality_text_key(project, episode)
-            cache = project.text_cache.get(key, {})
-            if key and cache.get("status") in {"submitting", "invalid", "received", "ready"}:
-                changed = (cache["status"] in {"received", "ready"} and
-                           state.get("fingerprint") != self.quality_optimization_fingerprint(project, episode))
-                values.append({"input_key": key, "episode_number": episode.script.number,
-                               "status": cache["status"], "model": cache.get("model"),
-                               "submitted_at": cache.get("submitted_at"),
-                               "content_changed": changed,
-                               "requires_paid_retry": changed or cache["status"] in {"submitting", "invalid"}})
+            for name in ("quality_optimization", "quality_verification"):
+                state = episode.storyboard_draft.get(name, {})
+                key = (self.quality_text_key(project, episode) if name == "quality_optimization"
+                       else state.get("pending_input_key"))
+                cache = project.text_cache.get(key, {})
+                if key and cache.get("status") in {"submitting", "invalid", "received", "ready"}:
+                    changed = (cache["status"] in {"received", "ready"} and
+                               state.get("fingerprint") != self.quality_optimization_fingerprint(project, episode))
+                    values.append({"input_key": key, "episode_number": episode.script.number,
+                                   "status": cache["status"], "model": cache.get("model"),
+                                   "submitted_at": cache.get("submitted_at"),
+                                   "content_changed": changed,
+                                   "requires_paid_retry": changed or cache["status"] in {"submitting", "invalid"}})
         return values
 
     def recover_quality_text(self, id, number, input_key, allow_paid_retry, idempotency_key):
@@ -818,7 +820,10 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
         self.editable(project)
         episode = self.episode(project, number)
         state = episode.storyboard_draft.get("quality_optimization", {})
-        if self.quality_text_key(project, episode) != input_key:
+        verification = episode.storyboard_draft.get("quality_verification", {})
+        if verification.get("pending_input_key") == input_key:
+            state = verification
+        elif self.quality_text_key(project, episode) != input_key:
             raise Conflict("原文本请求已改变，请刷新后查看恢复状态")
         cache = project.text_cache.get(input_key, {})
         status = cache.get("status")

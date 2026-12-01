@@ -15,6 +15,7 @@ from app.server.service.async_io import run_io
 from app.model.text_tasks import text_task
 from app.model.providers.text_output import TextOutputError
 from app.server.service.quality_direction_service import QualityDirectionOperations
+from app.server.service.quality_verification_service import QualityVerificationOperations
 from app.server.service.speech_beat_service import ensure_speech_beats, canonical_video_prompt, beat_window
 
 
@@ -22,7 +23,7 @@ class ScriptRevisionError(ValueError):
     """A patch cannot safely be applied to the original script."""
 
 
-class CreativeQualityOperations(QualityDirectionOperations):
+class CreativeQualityOperations(QualityVerificationOperations, QualityDirectionOperations):
     QUALITY_VISUAL_FIELDS = {"visual", "camera", "start_state", "end_state", "continuity", "beat", "sound", "speech_beats", "subtitle_cues"}
     QUALITY_PLAN_FIELDS = QUALITY_VISUAL_FIELDS | {
         "id", "order", "duration", "narration", "narration_start", "audio_source", "speech_plan",
@@ -32,7 +33,7 @@ class CreativeQualityOperations(QualityDirectionOperations):
     QUALITY_REPAIR_TOTAL_ROUNDS = 18
     QUALITY_REVIEW_FORMAT_ROUNDS = 2
     QUALITY_OPTIMIZATION_VERSION = 5
-    QUALITY_STRUCTURAL_REVIEW_VERSION = 10
+    QUALITY_STRUCTURAL_REVIEW_VERSION = 11
     QUALITY_STAGNATION_LIMIT = 3
     QUALITY_CAPABILITY_VERSION = 3
 
@@ -116,6 +117,7 @@ class CreativeQualityOperations(QualityDirectionOperations):
         """在任何新审稿或配音前检查旧修复请求；仅约束其涉及的待制作镜头。"""
         if not targets:
             return
+        self.require_quality_verification_results(project, episode)
         state = episode.storyboard_draft.get("quality_optimization", {})
         key = self.quality_text_key(project, episode)
         cache = project.text_cache.get(key, {})
@@ -142,6 +144,9 @@ class CreativeQualityOperations(QualityDirectionOperations):
     @staticmethod
     def quality_shot_content(shot, fields):
         return {**shot.model_dump(include=fields),
+                **({"voice_config": shot.voice_config.model_dump()} if shot.voice_config else {}),
+                **({"voice": {key: shot.voice[key] for key in ("model", "actual_model", "voice_id", "voice_name")
+                             if key in shot.voice}} if shot.voice.get("voice_id") else {}),
                 "speech_window": {"start": beat_window(shot)[0], "end": beat_window(shot)[1],
                                   "alignment": shot.narration_timing.get("cue", {}).get("alignment", "estimated")}}
 
@@ -239,6 +244,7 @@ class CreativeQualityOperations(QualityDirectionOperations):
         structural = {**job, "_quality_structural_repair": True}
         self.require_narration_text_results(project, episode, targets)
         await self.recover_reference_quality_patch(project, episode, targets, structural)
+        await self.recover_quality_gate(project, episode, targets, structural)
         self.require_quality_text_results(project, episode, targets)
         await run_io(self.checkpoint, job, f"第 {episode.script.number} 集："
                      "分镜交付前自动检查并修复动作、衔接、参考与声音时间轴，尚未提交视频")
@@ -378,7 +384,8 @@ class CreativeQualityOperations(QualityDirectionOperations):
         content = {
             "brief": project.brief.model_dump(), "script": episode.script.model_dump(),
             "shots": [s.model_dump(include=(self.QUALITY_PLAN_FIELDS - {"subtitle_cues"}) | {"video_prompt"}
-                                  | ({"subtitle_cues"} if s.subtitle_cues else set())) for s in episode.shots],
+                                  | ({"subtitle_cues"} if s.subtitle_cues else set())
+                                  | ({"voice_config"} if s.voice_config else set())) for s in episode.shots],
             "assets": [a.model_dump() for a in project.assets],
             "models": {key: spec.model_dump() for key, spec in self.settings.models.items()},
             "mode": self.settings.mode,
@@ -553,6 +560,7 @@ class CreativeQualityOperations(QualityDirectionOperations):
             raise TextSubmissionUnconfirmed("自动优化文本结果待核实；请先恢复已有优化补丁，不能覆盖其记录")
         self.require_narration_text_results(project, episode, targets)
         await self.recover_reference_quality_patch(project, episode, targets, job)
+        await self.recover_quality_gate(project, episode, targets, job)
         self.require_quality_text_results(project, episode, targets)
         if any(not shot.request for shot in targets):
             await self.prepare_reference_capabilities(project, episode, targets, job)
@@ -789,6 +797,12 @@ class CreativeQualityOperations(QualityDirectionOperations):
                 episode.storyboard_draft["quality_optimization"]["feedback"] = feedback
                 episode.storyboard_draft["quality_optimization"]["pending_input_key"] = None
                 await run_io(self.save, project)
+                if await self.verify_quality_blockers(project, episode, targets, job):
+                    directions = episode.storyboard_draft["quality_optimization"].get("directions", [])
+                    convergence = self.quality_convergence_state(project, episode, {})
+                    feedback = "当前证据核查已剔除过期或误判问题；仅修复剩余真实冲突。"
+                    checked_fingerprints = None
+                    continue
                 await run_io(self.checkpoint, job, feedback + "；系统将自动切换修复策略")
                 continue
             await self.apply_quality_candidate(
@@ -862,7 +876,10 @@ class CreativeQualityOperations(QualityDirectionOperations):
                 if any(old.get(field) != new.get(field) for old, new in zip(before[key], after[key], strict=False))]
 
     async def review_creative(self, project, job, scope, content, *, script_reasoning=False):
-        prompt = prompts.render("production/creative_review.md", request=prompts.context(project),
+        template = ("production/technical_review.md"
+                    if content.get("confirmed", {}).get("technical_review_contract")
+                    else "production/creative_review.md")
+        prompt = prompts.render(template, request=prompts.context(project),
                                 content=json.dumps({"scope": scope, **content}, ensure_ascii=False))
         directions = content.get("confirmed", {}).get("repair_directions", [])
         if directions:
@@ -876,7 +893,10 @@ class CreativeQualityOperations(QualityDirectionOperations):
                 "scope_corrected 方向的 original_requested_fixes 是已弃用的原建议，不是验收要求。"
                 "按 instruction 与 fixed_boundary_contract 判断可修改端是否兼容固定端；"
                 "不得要求修改 fixed_shot_id 的起幅、内部动作、重复描述或镜尾。")
-        await run_io(self.checkpoint, job, scope + "：评估吸引力、观赏性与同类型优秀作品的创作标准")
+        await run_io(self.checkpoint, job, scope + (
+            "：核对当前技术可执行性与确认剧情的关键结果"
+            if template == "production/technical_review.md"
+            else "：评估吸引力、观赏性与同类型优秀作品的创作标准"))
         mock = {
                 "issues": [], "assessments": [{"dimension": dimension, "level": "strong",
                                               "evidence": "离线流程示例，不代表真实内容或受众评价", "fix": ""}
@@ -885,9 +905,19 @@ class CreativeQualityOperations(QualityDirectionOperations):
                                       "status": "resolved" if d.get("applied_changes") else "unresolved",
                                       "evidence": "离线流程示例，不代表实际内容质量"}
                                      for d in directions]}
+        async def read_review(review_prompt):
+            result = await self.text(project, review_prompt, prompts.CreativeReview, mock)
+            # Technical gates consume issues and direction checks; optional overall
+            # commentary must not discard complete received technical evidence.
+            # Creative polishing still requires actionable advice for every weak dimension.
+            if template != "production/technical_review.md" and result.incomplete_assessments:
+                raise TextOutputError(
+                    "创作评价缺少可执行优化建议", result.model_dump_json(), {})
+            return result
+
         with text_task("script" if script_reasoning else "default"):
             try:
-                review = await self.text(project, prompt, prompts.CreativeReview, mock)
+                review = await read_review(prompt)
             except TextOutputError as error:
                 # 已收到无效响应才重新审查。未知提交、预算、供应商异常不进入此分支。
                 # Rereview only received invalid responses; unknown submissions, budget errors and provider
@@ -904,7 +934,7 @@ class CreativeQualityOperations(QualityDirectionOperations):
                         "每段 evidence/fix 控制在120字以内，最多12条 issues，避免截断；"
                         "保留真实技术冲突和未解决方向，不降低质检标准。")
                     try:
-                        review = await self.text(project, retry_prompt, prompts.CreativeReview, mock)
+                        review = await read_review(retry_prompt)
                         break
                     except TextOutputError as retry_error:
                         if attempt == self.QUALITY_REVIEW_FORMAT_ROUNDS:
@@ -979,7 +1009,10 @@ class CreativeQualityOperations(QualityDirectionOperations):
                                     all(c.episodes[0].number == 1 for c in result.candidates)
                                     and prepare_revision is None))
                 else:
-                    revised = await self.text(project, prompt, type(result), result.model_dump())
+                    if type(result).__name__ == "ShotPlan":
+                        revised = await self.shot_plan_text(project, prompt, result.model_dump())
+                    else:
+                        revised = await self.text(project, prompt, type(result), result.model_dump())
             except (TextOutputError, TextSubmissionUnconfirmed) as error:
                 reason = ("原请求结果待确认，不重复提交" if isinstance(error, TextSubmissionUnconfirmed)
                           else "输出截断" if error.finish_reason == "length" else "格式无效")
@@ -1186,7 +1219,7 @@ class CreativeQualityOperations(QualityDirectionOperations):
                    and n["content"].get("scope") == scope
                    and n["content"].get("fingerprint") == fingerprint()), None)
             if cached:
-                unresolved.extend(cached.get("technical_issues", []))
+                unresolved.extend(self.verified_quality_issues(project, episode, cached.get("technical_issues", [])))
                 continue
             confirmed = {**content, "shots": [{k: v for k, v in s.items() if k != "video_prompt"}
                                              for s in content["shots"]]}
@@ -1230,6 +1263,7 @@ class CreativeQualityOperations(QualityDirectionOperations):
                                "fix": "选择优化并继续复审，或修改对应分镜/提示词后重查"})
             issues = [i for i in issues if self.quality_issue_shot_ids(episode, i, target_ids)
                       and (not job.get("_quality_structural_repair") or self.blocking_structural_issue(episode, i))]
+            issues = self.verified_quality_issues(project, episode, issues)
             unresolved.extend(issues)
             by_id = {p.shot_id: p.prompt for p in result.prompts}
             for shot in editable:
