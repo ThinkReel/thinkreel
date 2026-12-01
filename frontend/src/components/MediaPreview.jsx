@@ -47,7 +47,7 @@ export function MediaPreview({ artifact, api, kind, onError }) {
     if (media.current && position.current) media.current.currentTime = position.current;
   }
   return <div className="media-preview">
-    {error ? <div className="error">{t(error)} <button onClick={() => setAttempt(n => n + 1)}>{t("重试预览")}</button></div>
+    {error ? <div className="error">{t(error)} <button type="button" onClick={() => setAttempt(n => n + 1)}>{t("重试预览")}</button></div>
       : !source ? <span className="muted working-status" role="status">
         <i className="reference-spinner" aria-hidden="true" />{t("正在读取素材…")}</span>
       : type === "image" ? <img src={source.url} alt={artifact?.name || t("制作素材")} onError={failed} />
@@ -55,7 +55,7 @@ export function MediaPreview({ artifact, api, kind, onError }) {
         onError={failed} onLoadedMetadata={loaded} />
       : type === "audio" ? <audio ref={media} src={source.url} controls preload="metadata"
         onError={failed} onLoadedMetadata={loaded} /> : <span className="muted">{artifact?.name || file}</span>}
-    <button className="download" disabled={downloading} onClick={async () => {
+    <button type="button" className="download" disabled={downloading} onClick={async () => {
       setDownloading(true);
       try { await downloadFile(api, file); }
       catch (err) { onError(err.message); }

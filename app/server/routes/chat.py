@@ -7,7 +7,7 @@ from app.server.request.chat_request import ChatRequest, SessionCreate, SessionU
 from app.server.routes.parameters import ResourceId
 from app.storage.local_store import Conflict
 from app.domain import chat_commands
-from app.server.request.chat_request import ProjectSwitch
+from app.server.request.chat_request import ProjectSwitch, ModelPreferences
 
 
 def register(router, service, chat):
@@ -57,6 +57,14 @@ def register(router, service, chat):
                  description="保存名称和置顶状态，返回更新后的会话与 revision；正在响应时返回 409。")
     async def update_session(id: ResourceId, body: SessionUpdate):
         return await chat.update_session(id, **body.model_dump(exclude_unset=True))
+
+    @router.post("/api/sessions/{id}/models", summary="保存会话模型偏好",
+                 description="同步保存会话和当前项目模型，未提交视频按新模型重建请求，已提交媒体保留；不调用模型。")
+    async def model_preferences(id: ResourceId, body: ModelPreferences):
+        options = body.model_dump(include={"resolution", "voice_id", "delivery"}, exclude_unset=True)
+        if options.get("delivery") is None:
+            options.pop("delivery", None)
+        return await chat.save_model_preferences(id, body.model, body.model_overrides, options)
 
     @router.post("/api/sessions/{id}/delete", summary="删除会话",
                  description="删除对话历史和回答事件；保留制作项目和媒体。正在响应时返回 409。")

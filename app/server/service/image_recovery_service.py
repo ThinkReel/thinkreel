@@ -24,7 +24,7 @@ class ImagePromptRepair(Schema):
 
 class ImageRecoveryOperations:
     async def image_with_recovery(self, project, job, asset, record, prompt, purpose, *,
-                                  references=None, state_lock=None):
+                                  references=None, state_lock=None, repair_model_code=None):
         lock = state_lock if state_lock is not None else asyncio.Lock()
         while True:
             async with lock:
@@ -65,7 +65,8 @@ class ImageRecoveryOperations:
                     # Serialize the few repair text requests under the project lock to prevent concurrent image
                     # archiving from overwriting costs and text caches.
                     repair = await self.text(project, repair_task, ImagePromptRepair,
-                                             {"prompt": current_prompt + "\n采用原创场景与服装，无商标、队徽或受保护图案。"})
+                                             {"prompt": current_prompt + "\n采用原创场景与服装，无商标、队徽或受保护图案。"},
+                                             **({"model_code": repair_model_code} if repair_model_code else {}))
                     revised_prompt = repair.prompt.strip()
                     if not revised_prompt or len(revised_prompt) > spec.max_prompt_chars:
                         raise ValueError("图片自动适配提示词超出模型限制，请调整素材描述")

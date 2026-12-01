@@ -25,17 +25,39 @@ export function recoveryMessage(text = "") {
 
 export function historicalShots(project, job) {
   const shots = productionShots(project, job?.episode_numbers);
-  if (!job) return shots.filter(item => item.playable || Object.keys(item.shot.remote || {}).length);
+  if (!job) return shots.filter(item => item.playable || Object.keys(item.shot.remote || {}).length
+    || item.shot.preflight?.reference_block);
   return job.payload?.shot_ids?.length ? shots.filter(item => job.payload.shot_ids.includes(item.shot.id)) : shots;
 }
 
+export function blockedReferenceShots(items) {
+  return items.filter(({ shot, playable }) => !playable &&
+    (shot.preflight?.reference_block || shot.remote?.error?.kind === "input_image_rejected"));
+}
+
 export function openHistoricalShots(items, onRecover) {
-  const target = items.find(item => !item.playable) || items[0];
+  const target = items.find(item => !item.playable && (item.state === "failed" || item.shot.preflight?.reference_block))
+    || items.find(item => !item.playable && item.shot.preflight?.status === "blocked")
+    || items.find(item => !item.playable) || items[0];
   if (target) onRecover({ ...target, scopeKeys: items.map(item => item.key) });
 }
 
 export function failureSummary(job, project) {
   const text = job?.error || t("任务未完成，请查看错误详情");
+  // A saved provider rejection is historical context, not the cause of every later retry.
+  const referenceFailure = /PrivacyInformation|真人信息检查|参考图仍是已拒绝/.test(text);
+  const scopedFailures = referenceFailure ? blockedReferenceShots(historicalShots(project, job)) : [];
+  if (scopedFailures.length) {
+    const item = scopedFailures[0];
+    const reference = item.shot.preflight?.rejected_references?.[0] || item.shot.remote?.error?.reference
+      || item.shot.remote?.error?.references?.[0];
+    const asset = project?.assets?.find(value => value.id === reference?.asset_id);
+    if (item.shot.preflight?.reference_block && item.shot.remote?.error?.kind !== "input_image_rejected")
+      return t("第 {0} 集镜头 {1} 的参考图{2}需要更换；此镜头尚未提交，其他已完成片段保留。",
+        [item.episode, item.shot.order, asset ? `「${asset.name}」` : ""]);
+    return t("第 {0} 集镜头 {1} 的参考图{2}未通过真人信息检查。请在镜头处理面板替换图片；其他镜头结果保留。",
+      [item.episode, item.shot.order, asset ? `「${asset.name}」` : ""]);
+  }
   if (/OutputImageSensitiveContentDetected|output image may contain sensitive|参考图片被供应商拒绝|参考图片未通过内容检查/i.test(text)) {
     const failed = (project?.assets || []).filter(asset =>
       [asset.reference, ...(asset.variants || [])].some(record => record?.error?.kind === "content_rejected"));

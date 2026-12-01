@@ -11,7 +11,7 @@ import asyncio
 from app.domain.narration import estimate_narration, needs_voice, voice_window
 from app.prompt import production as prompts
 from app.domain import Asset, AssetSpec, Discovery, EpisodeScript, ScriptCandidate, PostProcess, ScriptResult, Shot, Stage, uid
-from app.domain.errors import Pending
+from app.domain.errors import Pending, TextSubmissionUnconfirmed
 from app.model.call_logging import diagnostic_context
 
 
@@ -98,6 +98,19 @@ class StageOperations:
             raise ValueError("项目创建模式与当前运行模式不同；请复制新项目，避免混用测试素材和真实作品")
         stage = Stage(job["stage"])
         numbers = job["episode_numbers"]
+        if stage == Stage.VIDEO and job.get("payload", {}).get("video_operation") == "optimize_reference":
+            await self.execute_reference_optimization(project, job)
+            return
+        if not job.get("_remake_step") and project.video_remake:
+            if job.get("payload", {}).get("video_operation") == "remake":
+                await self.execute_video_remake(project, job)
+                return
+            remake_numbers = project.video_remake["episode_numbers"]
+            resume_numbers = [n for n in remake_numbers if not numbers or n in numbers]
+            if stage == Stage.AUTO and resume_numbers and any(
+                    not self.episode(project, n).output for n in resume_numbers):
+                await self.execute_video_remake(project, job, resume_numbers)
+                project = await run_io(self.project, project.id)
         if stage == Stage.STORYBOARD and job.get("payload", {}).get("storyboard_operation") == "repair":
             await self.execute_storyboard_repair(project, job)
             return
@@ -132,10 +145,27 @@ class StageOperations:
             raise Pending("制作流程继续")
         if stage == Stage.POSTPROCESS:
             await run_io(self.checkpoint, job, "音视频后处理", stage.value)
-            result = await self.media.process(PostProcess.model_validate(job["payload"]))
+            if job["payload"].get("operation") == "edit_generation":
+                result = await self.generate_edit_draft(project, job)
+            elif job["payload"].get("operation") == "episode_edit":
+                episode = self.episode(project, job["payload"]["episode_number"])
+                if episode.output.get("export_job_id") == job["id"]:
+                    result = episode.output
+                else:
+                    result = await self.render_episode_edit(project, episode, job["payload"]["settings"], job)
+            else:
+                result = await self.media.process(PostProcess.model_validate(job["payload"]))
             latest = await run_io(self.storage.get, "jobs", job["id"])
             latest["output"] = result
             await run_io(self.save_job, latest)
+            return
+        if stage == Stage.EDIT and numbers and all(self.episode(project, n).postproduction for n in numbers):
+            for number in numbers:
+                episode = self.episode(project, number)
+                if not episode.output or episode.output.get("reexport_required") or (
+                        job.get("payload", {}).get("reexport") and episode.output.get("export_job_id") != job["id"]):
+                    await run_io(self.checkpoint, job, f"第 {number} 集：正在合成编辑后的声音与字幕", stage)
+                    await self.render_episode_edit(project, episode, episode.postproduction, job)
             return
         self.validate_stage(project, stage, numbers)
         await run_io(self.checkpoint, job, "开始 " + stage.value, stage.value)
@@ -215,25 +245,45 @@ class StageOperations:
         if stage in {Stage.REFERENCES, Stage.VARIANTS}:
             await self.image_stage(project, job, stage)
             return
+        deferred_preflight_error = None
+        reference_errors = []
+        reference_recovery = False
         if stage == Stage.VIDEO and job.get("payload", {}).get("video_operation") not in {"retry", "check"}:
-            ids = job.get("payload", {}).get("shot_ids")
+            payload = job.get("payload", {})
+            ids = payload.get("shot_ids")
+            reference_recovery = payload.get("repair_rejected_references") is True
             # 全部分镜统一做技术复查；发现结构问题交回同一自动修复链，
             # Technically recheck all storyboards; route structural issues back through the same automatic
             # repair chain,
             # 不再用独立 PromptResult 改写已确认的动作和衔接。
             # without using an independent PromptResult to rewrite confirmed actions and transitions.
             job = {**job, "_quality_structural_repair": True}
+            if reference_recovery:
+                _, reference_errors = await self.repair_quality_video_inputs(project, job, numbers, shot_ids=ids)
+                known_reference_failures = {
+                    s.id for n in numbers for s in self.episode(project, n).shots
+                    if self.confirmed_reference_rejection(s)}
+                known_reference_records = len(project.video_reference_rejections)
             selections = [
                 (self.episode(project, number), [
                     s for s in self.episode(project, number).shots
                     if not s.clip and not s.remote and (not ids or s.id in ids)])
                 for number in numbers]
-            await self.production_preflight(project, job, selections, strict=False)
-            for episode, targets in selections:
-                if (any(s.preflight.get("status") == "blocked" for s in targets)
-                        and episode.script.number not in job.get("_quality_batch_done", [])):
-                    await self.optimize_episode_preflight(project, episode, job, shot_ids=ids)
+            try:
+                await self.production_preflight(project, job, selections, strict=False)
+                for episode, targets in selections:
+                    stalled = self.quality_stalled_shot_ids(project, episode) if job.get("_automatic") else set()
+                    repairable = [s for s in targets if s.id not in stalled and not s.preflight.get("reference_block")]
+                    if (any(s.preflight.get("status") == "blocked" for s in repairable)
+                            and episode.script.number not in job.get("_quality_batch_done", [])):
+                        await self.optimize_episode_preflight(project, episode, job, shot_ids=[s.id for s in repairable])
+            except ValueError as error:
+                # New submissions stop; existing videos still receive GET-only
+                # recovery. Unknown paid text results must never be retried.
+                deferred_preflight_error = error
         pending = False
+        video_errors = []
+        stop_new_video = deferred_preflight_error is not None
         for number in numbers:
             episode = self.episode(project, number)
             await run_io(self.checkpoint, job, f"处理第 {number} 集")
@@ -272,7 +322,7 @@ class StageOperations:
                             "job_id": job["id"], "round": round_number,
                             "shots": [s.model_dump(include={
                                 "id", "order", "duration", "beat", "visual", "camera", "start_state", "end_state", "continuity",
-                                "narration", "narration_start", "audio_source", "speech_plan", "sound", "asset_ids", "asset_variants",
+                                "narration", "narration_start", "audio_source", "speech_plan", "subtitle_cues", "sound", "asset_ids", "asset_variants",
                             }) for s in draft.shots],
                         }
                         await run_io(self.save, project)
@@ -296,6 +346,7 @@ class StageOperations:
                     result = await self.ensure_storyboard_speech(project, episode, job, result, prompt)
                     for shot in result.shots:
                         shot.video_prompt, shot.request, shot.remote, shot.clip, shot.voice = "", {}, {}, {}, {}
+                        shot.reference_overrides = {}
                         shot.dialogue_check = {}
                         shot.narration_timing = estimate_narration(shot.narration, voice_window(shot))
                     episode.shots.extend(result.shots)
@@ -303,7 +354,7 @@ class StageOperations:
                     await run_io(self.save, project)
                 self.validate_plan(project, episode.shots)
                 self.validate_storyboard_capabilities(project, episode.shots)
-                await self.revise_narrations(project, episode, job)
+                await self.prepare_storyboard_quality(project, episode, job)
             elif stage == Stage.PROMPTS:
                 try:
                     self.validate_storyboard_capabilities(project, episode.shots)
@@ -313,7 +364,9 @@ class StageOperations:
                 for shot in episode.shots:
                     if shot.request and not shot.remote and not shot.clip:
                         await self.prepare_shot_video_model(project, shot, job)
+                await self.restore_video_requests(project, episode.shots)
                 if all(s.request for s in episode.shots):
+                    await self.prepare_storyboard_quality(project, episode, job)
                     continue
                 model_id, _ = self.settings.choose("video", project.brief)
                 # 每次生成至多 20 条，已完成镜头复用文本缓存。
@@ -343,6 +396,8 @@ class StageOperations:
                 await run_io(self.save, project)
                 if len(remaining) > 20:
                     pending = True
+                else:
+                    await self.prepare_storyboard_quality(project, episode, job)
             elif stage in {Stage.VIDEO, Stage.VOICE}:
                 for shot in episode.shots:
                     if stage == Stage.VIDEO and job.get("payload", {}).get("shot_ids") \
@@ -353,6 +408,8 @@ class StageOperations:
                     if stage == Stage.VIDEO:
                         payload = job.get("payload", {})
                         video_operation = payload.get("video_operation")
+                        if stop_new_video and not shot.remote and not shot.clip:
+                            continue
                         if video_operation in {None, "generate"} and not shot.clip and not shot.remote \
                                 and shot.preflight.get("status") == "blocked":
                             continue
@@ -377,6 +434,23 @@ class StageOperations:
                             await self.video(project, shot)
                         except Pending:
                             pending = True
+                        except Exception as error:
+                            if shot.remote.get("status") not in {"failed", "submitting"} \
+                                    and "参考图仍是已拒绝版本" not in str(error):
+                                raise
+                            if not shot.remote:
+                                # An earlier shot in this batch can add a rejection
+                                # after preflight. Resolve it or record its exact slots.
+                                if not await self.check_preflight_references(project, episode, [shot], job):
+                                    if shot.preflight.get("status") == "passed":
+                                        raise  # No reference changed; do not requeue unchanged input.
+                                    pending = True
+                                    continue
+                            video_errors.append(error)
+                            stop_new_video = stop_new_video or shot.remote.get("status") == "submitting"
+                            await run_io(self.checkpoint, job,
+                                         f"第 {number} 集镜头 {shot.order} 待处理，继续保存其他镜头："
+                                         + self.failure_message(project, error, shot_id=shot.id, stage="video"))
                     elif needs_voice(shot, project.brief):
                         if job.get("_automatic") and not self.voice_actionable(project, shot):
                             continue
@@ -400,7 +474,12 @@ class StageOperations:
                                           and episode.output.get("export_job_id") != job["id"]):
                     await run_io(self.checkpoint, job, f"第 {number} 集：正在合成音视频与导出字幕")
                     issues = []
+                    ambience = {}
                     try:
+                        if episode.postproduction:
+                            await self.render_episode_edit(project, episode, episode.postproduction, job)
+                            await run_io(self.checkpoint, job, f"第 {number} 集：编辑后的声音与字幕已导出", stage)
+                            continue
                         issues = await self.prepare_export_audio(project, episode)
                         if any(issue["blocking"] for issue in issues):
                             raise ValueError("本集配音待局部优化；其他集继续制作")
@@ -418,7 +497,19 @@ class StageOperations:
                             # Compose previews even if translation fails; never present original text as translated subtitles.
                             brief.delivery.subtitles = "none"
                             texts = {}
-                        episode.output = await self.media.edit(draft, brief, texts)
+                        result = await self.media.edit(draft, brief, texts)
+                        ambience = result.get("ambient_repair", {})
+                        if ambience.get("status") == "review":
+                            ranges = "、".join(f"{gap['start']:.1f}–{gap['end']:.1f} 秒"
+                                               for gap in ambience["ranges"])
+                            issues.append({"kind": "ambient_audio", "blocking": False,
+                                           "message": (f"自动补底声未通过复测（{ranges}）" if ranges else
+                                                       "未能完成成片的长静音检查")
+                                           + "。已保留原混音，可在「编辑成片」中试听并按需添加环境音。"})
+                        if episode.output.get("file") and not any(
+                                v.get("file") == episode.output["file"] for v in episode.output_history):
+                            episode.output_history.append(dict(episode.output))
+                        episode.output = result
                         episode.output.update(quality_status="review" if issues else "ready", quality_issues=issues)
                         if job.get("payload", {}).get("reexport"):
                             episode.output["export_job_id"] = job["id"]
@@ -431,11 +522,38 @@ class StageOperations:
                         await run_io(self.checkpoint, job, f"第 {number} 集合成待处理，继续其他集：{message}")
                     await run_io(self.save, project)
                     if not episode.preflight.get("export_issue"):
-                        await run_io(self.checkpoint, job,
-                            f"第 {number} 集：成片预览已导出，声音或字幕仍待优化" if issues
-                            else f"第 {number} 集：成片已导出，可播放或下载", stage)
+                        message = (f"第 {number} 集：成片预览已导出，声音或字幕仍待优化" if issues
+                                   else f"第 {number} 集：成片已导出，可播放或下载")
+                        if ambience.get("status") == "filled":
+                            message += f"；已为 {len(ambience['ranges'])} 处长静音补底声并复测"
+                        await run_io(self.checkpoint, job, message, stage)
         if pending:
             raise Pending("部分镜头生成中")
+        if isinstance(deferred_preflight_error, TextSubmissionUnconfirmed):
+            raise deferred_preflight_error
+        if (reference_recovery and not deferred_preflight_error
+                and not any(isinstance(error, TextSubmissionUnconfirmed) for error in reference_errors) and (
+                len(project.video_reference_rejections) != known_reference_records
+                or any(s.id not in known_reference_failures and self.confirmed_reference_rejection(s)
+                       for n in numbers for s in self.episode(project, n).shots))):
+            changed, errors = await self.repair_quality_video_inputs(project, job, numbers, shot_ids=ids)
+            if changed:
+                raise Pending("已修复新发现的参考图问题，进度已保存，系统将继续制作")
+            reference_errors.extend(errors)
+        if reference_errors:
+            raise reference_errors[0]
+        if video_errors:
+            raise video_errors[0]
+        if deferred_preflight_error:
+            raise deferred_preflight_error
         if stage == Stage.VIDEO and job.get("payload", {}).get("video_operation") in {None, "generate"}:
             self.require_quality_recovery_finished(project, job, numbers,
                                                   shot_ids=job.get("payload", {}).get("shot_ids"))
+        if (stage == Stage.VIDEO and project.video_remake and not job.get("_remake_step")
+                and job.get("payload", {}).get("video_operation") != "check"):
+            exports = [n for n in numbers if n in project.video_remake["episode_numbers"]
+                       and not self.episode(project, n).output
+                       and all(s.clip for s in self.episode(project, n).shots)]
+            if exports:
+                # Completing a failed remake through the existing shot-retry UI also finishes the movie.
+                await self.execute_video_remake(project, job, exports)

@@ -14,9 +14,13 @@ import mimetypes
 from app.domain.narration import AUDIO_TOLERANCE_SECONDS, estimate_narration, narration_cue, voice_window, needs_voice
 from app.domain.errors import Pending
 from app.model.providers.factory import create_provider as Provider
+from app.model.providers.video_error import video_rejection_kind
+from app.model.provenance import trusted_portrait_output, original_url_available
 from app.server.service.async_io import run_io
 from app.utils.time import now
 from app.server.service.speech_beat_service import ensure_speech_beats, canonical_video_prompt
+from app.server.service.storyboard_capability_service import ReferenceCapabilityError
+from app.server.service.video_recovery_service import REFERENCE_REPLACEMENT_REQUIRED
 
 
 class ProductionPreflightOperations:
@@ -25,24 +29,39 @@ class ProductionPreflightOperations:
         speech = self.settings.choose("speech", project.brief)[1] if project.brief.voiceover else None
         fields = {"id", "order", "duration", "visual", "camera", "start_state", "end_state", "continuity", "beat", "narration",
                   "sound", "audio_source", "narration_start", "speech_plan", "speech_beats", "asset_ids", "asset_variants", "video_prompt"}
-        content = {"version": 2, "brief": project.brief.model_dump(), "mode": self.settings.mode,
-                   "script": episode.script.model_dump(), "approved": episode.storyboard_approved,
-                   "shots": [s.model_dump(include=fields) for s in episode.shots],
+        # Approval authorizes submission but does not change the checked content.
+        # Stage validation enforces approval separately; confirming a prepared
+        # storyboard must not invalidate its technical check and buy another review.
+        content = {"version": 3, "brief": project.brief.model_dump(), "mode": self.settings.mode,
+                   "script": episode.script.model_dump(),
+                   "shots": [s.model_dump(include=fields | ({"subtitle_cues"} if s.subtitle_cues else set()))
+                             for s in episode.shots],
                    "assets": [a.model_dump() for a in project.assets],
                    "model": spec.model_dump(), "speech": speech.model_dump() if speech else None,
-                   "shot": shot.id, "voice": shot.voice}
-        return hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+                   "shot": shot.id, "voice": shot.voice, "reference_overrides": shot.reference_overrides}
+        def canonical(value):
+            # Defaults and parsed JSON can represent the same time as 0 or 0.0.
+            # A storage roundtrip must not invalidate a completed review.
+            if isinstance(value, dict):
+                return {key: canonical(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [canonical(item) for item in value]
+            return int(value) if isinstance(value, float) and value.is_integer() else value
+        return hashlib.sha256(json.dumps(canonical(content), sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
     async def build_shot_video(self, project, shot, prompt=None, model_id=None, validate_references=True,
-                               continuity_frame=False, submission=False):
+                               continuity_frame=False, submission=False, reference_inputs=None):
         """所有调用阶段采用同一参考顺序，并补充供应商角色标识。
 
         Use the same reference order at every call stage and add provider character identifiers.
         """
         model_id = model_id or shot.request["_model_id"]
         spec = self.settings.models[model_id]
-        if validate_references or spec.provider == "wan":
-            urls, ids = await self.video_references(project, shot, model_id=model_id, submission=submission)
+        if validate_references or submission or spec.provider == "wan":
+            # Preparing a draft is local. Let preflight resolve known rejections
+            # after the draft exists; every real submission still checks them.
+            urls, ids = await self.video_references(project, shot, model_id=model_id, submission=submission,
+                                                   check_rejection=submission)
         else:
             references = [self.asset(project, aid).variants[shot.asset_variants[aid]]
                           if aid in shot.asset_variants else self.asset(project, aid).reference
@@ -74,8 +93,19 @@ class ProductionPreflightOperations:
                                for i, aid in enumerate(ids, 1))
             prompt = "参考素材对应关系：" + mapping + "。\n" + prompt
         request = provider.build_video(prompt, urls, project.brief, shot.duration)
+        if reference_inputs is not None:
+            records = self.video_reference_records(project, shot, model_id)
+            if continuity_frame and shot.continuity == "continue" and spec.reference_mode == "first_frame":
+                records = [(None, frame)]
+            reference_inputs.extend({**self.reference_snapshot(aid, record, project, shot),
+                                     "content_index": index} for index, (aid, record) in enumerate(records, 1))
         if submission and spec.provider == "minimax-video" and len(json.dumps(request).encode()) > 64 * 1024 * 1024:
             raise ValueError("参考图片过大，无法直接传入，请配置媒体云归档后继续")
+        if not submission:
+            request["_generation_settings"] = {
+                "duration": shot.duration, "resolution": project.brief.resolution,
+                "ratio": project.brief.ratio, "native_audio": project.brief.native_audio,
+                "ambient_audio": project.brief.delivery.ambient_audio}
         return request
 
     async def video_reference_input(self, spec, record, *, submission=False):
@@ -83,6 +113,20 @@ class ProductionPreflightOperations:
 
         MiniMax submits local images; binaries stay out of project snapshots and text reviews.
         """
+        if spec.provider == "seedance" and record.get("asset_uri"):
+            return record["asset_uri"]
+        if trusted_portrait_output(record, spec):
+            # Keep Ark's original URL and bytes; image editing and re-encoding lose source trust.
+            if original_url_available(record["url"]):
+                return record["url"]
+            if record.get("file"):
+                path = await self.media.path_async(record["file"])
+                if not path.is_file() or hashlib.sha256(await run_io(path.read_bytes)).hexdigest() != record["sha256"]:
+                    raise ValueError("参考图片文件校验失败，请恢复已确认的原图")
+                archived = await run_io(self.media.remote_url, record)
+                if archived and archived != record["url"] and original_url_available(archived):
+                    return archived
+            raise ValueError("参考图片访问链接已失效，请恢复原始图片的云归档访问")
         if submission and spec.provider == "minimax-video" and record.get("file"):
             path = await self.media.path_async(record["file"])
             if path.is_file():
@@ -97,7 +141,7 @@ class ProductionPreflightOperations:
                 return f"data:{mime};base64," + base64.b64encode(content).decode("ascii")
         return await run_io(self.media.remote_url, record)
 
-    async def video_references(self, project, shot, model_id=None, *, submission=False):
+    def video_reference_records(self, project, shot, model_id=None):
         """人物主参考优先；容量不足不让供应商静默截掉人物。
 
         Prioritize main character references; never let providers silently truncate characters when
@@ -126,8 +170,18 @@ class ProductionPreflightOperations:
             record = asset.variants[index] if index is not None else asset.reference
             if not any(record == saved for _, saved in records):
                 records.append((asset.id, record))
-        urls, ids = [], []
+        selected = []
         for aid, record in records[:capacity]:
+            snapshot = self.reference_snapshot(aid, record, project)
+            selected.append((aid, shot.reference_overrides.get(snapshot["key"], record)))
+        return selected
+
+    async def video_references(self, project, shot, model_id=None, *, submission=False, check_rejection=True):
+        spec = self.settings.models[model_id or shot.request["_model_id"]]
+        if check_rejection or submission:
+            self.require_reference_replacement(project, shot, model_id or shot.request["_model_id"])
+        urls, ids = [], []
+        for aid, record in self.video_reference_records(project, shot, model_id):
             if self.settings.mode == "mock":
                 url = "https://offline.invalid/reference/" + aid
             else:
@@ -171,21 +225,69 @@ class ProductionPreflightOperations:
         ensure_speech_beats(shot)
         await run_io(self.save, project)
 
-    async def production_preflight(self, project, job, selections, strict=True):
-        """所有目标集完成检查后才放行；查询中的镜头不进入此流程。
+    @staticmethod
+    def has_video_reference_rejections(project):
+        return bool(project.video_reference_rejections) or any(
+            isinstance(error := previous.remote.get("error"), dict)
+            and (error.get("kind") == "input_image_rejected"
+                 or video_rejection_kind(error) == "input_image_rejected")
+            for episode in project.episodes for previous in episode.shots)
 
-        Allow submission only after checking all target episodes; shots being queried bypass this
-        workflow.
-        """
+    async def check_preflight_references(self, project, episode, targets, job):
+        """Resolve known rejections before requesting reviews, audio or video."""
+        if not self.has_video_reference_rejections(project):
+            return []
+        blocked = []
+        for shot in targets:
+            if shot.clip:
+                continue
+            try:
+                model_id, _ = self.choose_shot_video_model(project, shot)
+            except ReferenceCapabilityError:
+                # Let the capability repair stage rebind the confirmed characters first.
+                continue
+            rejected = self.rejected_video_references(project, shot, model_id)
+            reused = await self.reuse_accepted_video_references(project, shot, model_id, rejected)
+            if reused:
+                rejected = self.rejected_video_references(project, shot, model_id)
+                shot.preflight = {}
+                await run_io(self.save, project)
+                await run_io(self.checkpoint, job, f"第 {episode.script.number} 集镜头 {shot.order}："
+                             "已复用同一原图通过视频生成的替代参考图，无需重新生图")
+            if rejected:
+                shot.preflight = {"status": "blocked", "reference_block": True,
+                                  "issues": [REFERENCE_REPLACEMENT_REQUIRED], "rejected_references": rejected}
+                await run_io(self.save, project)
+                blocked.append(shot.id)
+            elif shot.preflight.get("reference_block"):
+                shot.preflight = {}
+                await run_io(self.save, project)
+        return blocked
+
+    async def production_preflight(self, project, job, selections, strict=True):
+        """Check all selected episodes before submission; existing video queries bypass preflight."""
+        eligible, errors = [], []
+        for episode, targets in selections:
+            blocked = set(await self.check_preflight_references(project, episode, targets, job))
+            if blocked and strict:
+                raise ValueError(REFERENCE_REPLACEMENT_REQUIRED)
+            errors.extend(f"第 {episode.script.number} 集镜头 {shot.order}：{REFERENCE_REPLACEMENT_REQUIRED}"
+                          for shot in targets if shot.id in blocked)
+            eligible.append((episode, [shot for shot in targets if shot.id not in blocked]))
+        selections = eligible
         # Check every selected episode before the first paid review or audio call.
         for episode, targets in selections:
-            self.require_quality_text_results(project, episode, targets)
             self.require_narration_text_results(project, episode, targets)
-        errors = []
+            await self.recover_reference_quality_patch(project, episode, targets, job)
+            self.require_quality_text_results(project, episode, targets,
+                                              allow_stalled_shots=bool(job.get("_automatic")))
+        if job.get("_automatic"):
+            selections = [(episode, [shot for shot in targets if shot.id not in stalled])
+                          for episode, targets in selections
+                          for stalled in [self.quality_stalled_shot_ids(project, episode)]]
         for episode, targets in selections:
             if not targets:
                 continue
-            await self.recover_reference_quality_patch(project, episode, targets, job)
             await self.prepare_reference_capabilities(project, episode, targets, job)
             # Validate the confirmed audio contract before purchasing narration. Compression may
             # repair timing, but cannot turn an invalid on-screen voiceover into valid dialogue.
@@ -206,10 +308,21 @@ class ProductionPreflightOperations:
                 try:
                     previous_model = shot.request["_model_id"]
                     _, spec = await self.prepare_shot_video_model(project, shot, job)
+                    # Request preparation invalidates old preflight state even when
+                    # only duration, resolution or provider fields changed.
+                    shot.preflight = {"status": "checking", "issues": [], "warnings": []}
                     if shot.request["_model_id"] != previous_model:
                         shot.preflight = {"status": "checking", "issues": [], "warnings": [
                             "人物参考已自动适配同供应商多人模型，单价不增加，人物与素材绑定保留。"]}
                     self.compile_speech_prompt(project, shot, spec, shot.video_prompt)
+                    if project.brief.delivery.ambient_audio and not spec.native_audio and shot.sound.strip():
+                        shot.preflight["warnings"].append(
+                            "当前视频模型不支持按分镜生成环境声。自动合成只为长静音补通用底声；"
+                            "特定动作音效仍需在后期添加。")
+                    shot.preflight["audio_generation"] = {
+                        "environment_requested": project.brief.delivery.ambient_audio,
+                        "supported": spec.native_audio,
+                        "enabled": bool(shot.request.get("generate_audio"))}
                     if project.brief.native_audio and shot.speech_plan is None and not shot.narration.strip():
                         # 已确认无台词的历史草稿，在新提交前登记静默计划；已完成片段不迁移。
                         # Register silent plans for confirmed dialogue-free legacy drafts before new submissions; do not
@@ -305,6 +418,8 @@ class ProductionPreflightOperations:
             for shot in targets:
                 shot.preflight["checked_fingerprint"] = self.preflight_fingerprint(project, episode, shot)
                 shot.preflight["structural_review"] = bool(job.get("_quality_structural_repair"))
+                if shot.preflight["structural_review"]:
+                    shot.preflight["structural_review_version"] = self.QUALITY_STRUCTURAL_REVIEW_VERSION
                 if shot.preflight["status"] == "passed" and (not strict or not errors):
                     shot.preflight["fingerprint"] = shot.preflight["checked_fingerprint"]
             optimization = episode.storyboard_draft.get("quality_optimization", {})
@@ -323,9 +438,13 @@ class ProductionPreflightOperations:
         if errors:
             if strict:
                 raise ValueError("生成前检查未通过，可优化后继续：" + "；".join(errors[:8]))
-            await run_io(self.checkpoint, job, "部分镜头待优化，检查通过的镜头继续制作：" + "；".join(errors[:8]))
+            await run_io(self.checkpoint, job,
+                         ("生成前检查发现问题，继续处理未提交镜头：" if job.get("_quality_structural_repair")
+                          else "部分镜头待优化，检查通过的镜头继续制作：") + "；".join(errors[:8]))
             return
-        await run_io(self.checkpoint, job, "生成前检查通过，开始生成视频；实际画面与口型仍须生成后复核")
+        await run_io(self.checkpoint, job, "生成前检查通过，"
+                     + ("分镜已具备制作条件，尚未提交视频" if job.get("_quality_structural_repair")
+                        else "开始生成视频；实际画面与口型仍须生成后复核"))
 
     def require_video_preflight(self, project, shot):
         episode = next(e for e in project.episodes if any(s.id == shot.id for s in e.shots))

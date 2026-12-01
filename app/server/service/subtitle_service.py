@@ -24,27 +24,50 @@ class SubtitleTranslation(Schema):
 class SubtitleOperations:
     async def subtitle_texts(self, project, episode):
         mode = project.brief.delivery.subtitles
-        shots = [s for s in episode.shots if s.narration]
-        if mode == "none" or not shots:
+        # Explicit captions take precedence over automatic dialogue subtitles
+        # for that shot. Each caption is translated independently without
+        # changing its authored start/end times.
+        entries = []
+        for shot in episode.shots:
+            if shot.subtitle_cues:
+                entries.extend({"shot_id": f"{shot.id}:caption:{i}", "text": cue.text}
+                               for i, cue in enumerate(shot.subtitle_cues))
+            elif shot.narration:
+                entries.append({"shot_id": shot.id, "text": shot.narration})
+        if mode == "none" or not entries:
             return {}
-        if mode == "zh" and all(re.search(r"[\u3400-\u9fff]", s.narration) for s in shots):
-            return {s.id: s.narration for s in shots}
-        if mode == "en" and all(not re.search(r"[\u3400-\u9fff]", s.narration) for s in shots):
-            return {s.id: s.narration for s in shots}
+        texts = {}
+        untranslated = []
+        for entry in entries:
+            bilingual = re.fullmatch(r"(.+[\u3400-\u9fff].*?)\s*/\s+([^\u3400-\u9fff]+)", entry["text"])
+            if bilingual and re.search(r"[A-Za-z]", bilingual[2]):
+                zh, en = (part.strip() for part in bilingual.groups())
+                texts[entry["shot_id"]] = zh if mode == "zh" else en if mode == "en" else zh + "\n" + en
+            else:
+                untranslated.append(entry)
+        entries = untranslated
+        if not entries:
+            return texts
+        if mode == "zh" and all(re.search(r"[\u3400-\u9fff]", e["text"]) for e in entries):
+            return {**texts, **{e["shot_id"]: e["text"] for e in entries}}
+        if mode == "en" and all(not re.search(r"[\u3400-\u9fff]", e["text"]) for e in entries):
+            return {**texts, **{e["shot_id"]: e["text"] for e in entries}}
         import json
         prompt = ("将台词翻译为简体中文和自然英文，保留人物关系、信息差、笑点和语气，"
                   "不加解释或新剧情。原文为中文时 zh 逐字保留原文；英文时 en 逐字保留原文。"
                   "每条 shot_id 原样返回且顺序不变，只输出 lines，每项包含 shot_id/zh/en。\n"
-                  + json.dumps([{"shot_id": s.id, "text": s.narration} for s in shots], ensure_ascii=False))
+                  + json.dumps(entries, ensure_ascii=False))
         result = await self.text(project, prompt, SubtitleTranslation, {
-            "lines": [{"shot_id": s.id, "zh": s.narration,
-                       "en": "[Offline subtitle preview]"} for s in shots]})
-        if [line.shot_id for line in result.lines] != [s.id for s in shots]:
+            "lines": [{"shot_id": e["shot_id"], "zh": e["text"],
+                       "en": "[Offline subtitle preview]"} for e in entries]})
+        if [line.shot_id for line in result.lines] != [e["shot_id"] for e in entries]:
             raise ValueError("字幕翻译镜头对应不一致，请重新导出或选择中文字幕；已有视频片段保留")
-        texts = {}
-        for line, shot in zip(result.lines, shots, strict=True):
-            chinese = bool(re.search(r"[\u3400-\u9fff]", shot.narration))
-            zh = shot.narration if chinese else line.zh
-            en = line.en if chinese else shot.narration
-            texts[line.shot_id] = zh if mode == "zh" else en if mode == "en" else zh + "\n" + en
+        for line, entry in zip(result.lines, entries, strict=True):
+            chinese = bool(re.search(r"[\u3400-\u9fff]", entry["text"]))
+            zh = entry["text"] if chinese else line.zh
+            en = line.en if chinese else entry["text"]
+            # Reserve the separating newline for the language boundary; model
+            # paragraph breaks must not be mistaken for a second language.
+            texts[line.shot_id] = (zh if mode == "zh" else en if mode == "en" else
+                                  " ".join(zh.splitlines()) + "\n" + " ".join(en.splitlines()))
         return texts

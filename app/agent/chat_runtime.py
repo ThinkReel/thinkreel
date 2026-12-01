@@ -158,6 +158,47 @@ class ChatRuntime:
             async with lock:
                 return await self.conversations.update(session_id, **changes)
 
+    async def save_model_preferences(self, session_id, model, overrides, options=None):
+        options = {key: value or None if key == "voice_id" else value
+                   for key, value in (options or {}).items()}
+        async with self.prepare_locks.setdefault(session_id, asyncio.Lock()):
+            lock = self.locks.setdefault(session_id, asyncio.Lock())
+            if lock.locked():
+                raise Conflict("该对话正在响应，请等待回答完成后再修改")
+            async with lock:
+                text_id, _ = self.select_model(model)
+                from app.model.catalog import ModelCatalog
+                for kind, id in overrides.items():
+                    spec = self.settings.models.get(id)
+                    if kind not in {"image", "video", "speech"} or not spec or spec.kind != kind:
+                        raise ValueError("模型能力与选择不匹配")
+                    if self.settings.mode == "real" and (not ModelCatalog.configured(spec) or spec.unit_price <= 0):
+                        raise ValueError("所选模型未配置密钥或正数价格")
+                session = await self.sessions.get_session(session_id)
+                selected = {**session.get("model_overrides", {}), **overrides}
+                selected["text"] = text_id
+                if session.get("project_id"):
+                    project = await asyncio.to_thread(self.service.project, session["project_id"])
+                    selected = {**project.brief.model_overrides, **selected}
+                    changed = self.service.apply_model_selection(project, selected, options)
+                    if changed:
+                        if await self.repository.query("chat_turns", filters={
+                                "session_id": session_id, "status": "running"}, limit=1):
+                            raise Conflict("该对话正在响应，请等待回答完成后再切换模型")
+                        revision = session["revision"]
+                        session.update(model_code=model, model_overrides=selected,
+                                       resolution=project.brief.resolution, voice_id=project.brief.voice_id,
+                                       delivery=project.brief.delivery.model_dump(),
+                                       revision=revision + 1, updated_at=now())
+                        # Project and conversation accept the selection together or roll back together.
+                        await asyncio.to_thread(self.service.save, project,
+                                                [("sessions", session, revision)])
+                        return session
+                return await self.sessions.update_session(session_id, require_idle=True,
+                    model_code=model, model_overrides=selected,
+                    **({**options, "resolution": project.brief.resolution, "voice_id": project.brief.voice_id}
+                       if session.get("project_id") else options))
+
     async def delete_session(self, session_id):
         # 与新回合注册和运行共享锁，防止删除后生产者重新写入消息。
         # Share the turn registration and execution lock to prevent producers from writing messages after
@@ -201,7 +242,12 @@ class ChatRuntime:
             raise Conflict("该会话正在响应，请等待完成")
         async with lock:
             # Keep pre-batch action payloads compatible with persisted request IDs.
-            payload = body.model_dump(exclude={"asset_ids"} if not body.asset_ids else set())
+            excluded = {"asset_ids"} if not body.asset_ids else set()
+            if body.action != "video_remake":
+                excluded |= {"video_model_id", "video_resolution"}
+            if body.video_ambient_audio is None:
+                excluded.add("video_ambient_audio")
+            payload = body.model_dump(exclude=excluded)
             turn, fresh = await self.sessions.begin_turn(session_id, body.request_id, payload)
             if not fresh:
                 if turn["status"] != "finished":
@@ -215,6 +261,14 @@ class ChatRuntime:
                 if not id:
                     raise ValueError("尚无制作项目")
                 project = self.service.project(id)
+                if body.action in {"continue", "optimize", "text_recovery", "storyboard", "storyboard_repair"}:
+                    selected = {**project.brief.model_overrides, **session.get("model_overrides", {})}
+                    if self.service.apply_model_selection(project, selected):
+                        revision = session["revision"]
+                        session.update(model_overrides=selected, resolution=project.brief.resolution,
+                                       voice_id=project.brief.voice_id, revision=revision + 1, updated_at=now())
+                        await asyncio.to_thread(self.service.save, project,
+                                                [("sessions", session, revision)])
                 event = {"type": "PRODUCTION_ACTION", "action": body.action, "target_id": body.target_id,
                          "approved": body.approved, "feedback": body.feedback, "project_id": id, "at": now()}
                 if body.action == "text_recovery":
@@ -225,8 +279,25 @@ class ChatRuntime:
                         f"chat:{body.request_id}")
                     event["job_id"] = result["id"]
                     text = "已恢复本集文本制作，保留其他请求和已完成产物"
+                elif body.action == "video_remake":
+                    if not body.allow_paid_retry:
+                        raise ValueError("请确认按所选模型重做视频，可能产生模型费用")
+                    selected_model = session.get("model_overrides", {}).get("video") \
+                        or project.brief.model_overrides.get("video")
+                    resolution = session.get("resolution") or project.brief.resolution
+                    if (body.video_model_id, body.video_resolution) != (selected_model, resolution):
+                        raise Conflict("模型选择刚刚更新，请核对重做面板中的模型和分辨率后再提交")
+                    version, result = await asyncio.to_thread(self.service.remake_video,
+                        id, body.episode_numbers, body.target_id, selected_model,
+                        resolution,
+                        f"chat:{body.request_id}", session, ambient_audio=body.video_ambient_audio)
+                    event.update(project_id=version.id, previous_project_id=id, job_id=result["id"])
+                    text = "已创建视频新版本，按当前模型重做所选片段并合成成片；可切回原作品"
                 elif body.action in {"continue", "optimize"}:
-                    result = self.service.submit(id, Submit(stage="optimize" if body.action == "optimize" else "auto", episode_numbers=body.episode_numbers),
+                    result = self.service.submit(id, Submit(
+                        stage="optimize" if body.action == "optimize" else "auto",
+                        episode_numbers=body.episode_numbers,
+                        repair_rejected_references=True if body.allow_paid_retry else None),
                                                  f"chat:{body.request_id}")
                     text = "已提交优化任务，修复后继续制作" if body.action == "optimize" else "已提交制作任务，后台继续处理"
                     event["job_id"] = result["id"]
@@ -410,29 +481,9 @@ class ChatRuntime:
             # request.
             if session["project_id"]:
                 project = await asyncio.to_thread(self.service.project, session["project_id"])
-                if any(getattr(project.brief, key) != value for key, value in generation.items()
-                       if key not in {"delivery", "voice_id"}):
-                    raise Conflict("项目创建后制作规格固定，请新建会话调整")
-                candidate = type(project.brief).model_validate(
-                    {**project.brief.model_dump(), "model_overrides": overrides,
-                     "delivery": generation.get("delivery", project.brief.delivery.model_dump()),
-                     "voice_id": generation.get("voice_id", project.brief.voice_id)})
-                self.settings.validate_brief(candidate)
-                service_busy = any(j["status"] in {"queued", "running"}
-                                   for j in await asyncio.to_thread(self.service.jobs, project.id))
-                if project.brief != candidate:
-                    if service_busy:
-                        raise Conflict("制作任务执行中，完成后再切换模型")
-                    delivery_changed = project.brief.delivery != candidate.delivery
-                    if project.brief.voiceover:
-                        self.service.apply_narration_voice_configuration(project, candidate)
-                    elif project.brief.voice_id != candidate.voice_id:
-                        raise Conflict("原声项目不能通过后期配音设置替换对白")
-                    if delivery_changed:
-                        for episode in project.episodes:
-                            self.service.mark_export_pending(episode)
-                    project.brief = candidate
+                if self.service.apply_model_selection(project, overrides, generation):
                     await asyncio.to_thread(self.service.save, project)
+                generation.update(resolution=project.brief.resolution, voice_id=project.brief.voice_id)
             else:
                 from app.domain import Brief
                 options = {key: session[key] for key in (

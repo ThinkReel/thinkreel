@@ -6,6 +6,32 @@
 Limited video failure fields; do not store complete provider responses or asset URLs.
 """
 from app.utils.diagnostics import failure_reason, safe_reason
+import re
+
+
+def video_rejection_kind(fields):
+    code = str(fields.get("error_code") or fields.get("code") or "")
+    message = str(fields.get("error_message") or fields.get("message") or "")
+    if re.search(r"InputImageSensitiveContentDetected|input image.*(?:real person|sensitive)", code + " " + message, re.I):
+        return "input_image_rejected"
+    if re.search(r"(?:Input|Output)(?:Text|Image)SensitiveContentDetected", code, re.I):
+        return "content_rejected"
+    return None
+
+
+def rejected_reference(fields, inputs):
+    """Map only explicit provider content indexes; never guess which image failed."""
+    match = re.search(r"content\[(\d+)\]", str(fields.get("error_message") or fields.get("message") or ""))
+    if not match:
+        return None
+    index = int(match[1])
+    return next((dict(item) for item in inputs if item.get("content_index") == index), None)
+
+
+def rejected_references(fields, inputs):
+    indexes = {int(i) for i in re.findall(r"content\[(\d+)\]",
+                                        str(fields.get("error_message") or fields.get("message") or ""))}
+    return [dict(item) for item in inputs if item.get("content_index") in indexes]
 
 
 def confirmed_video_rejection(fields):

@@ -6,6 +6,8 @@
 import { t } from "./i18n.js";
 
 export function actionText(action, target, approved, project, pending = false) {
+  if (action === "video_remake") return pending ? t("正在创建视频新版本…")
+    : t("已创建视频新版本，按当前模型重做所选片段并合成成片；可切回原作品");
   if (action === "text_recovery") return pending ? t("正在恢复文本制作…") : t("已恢复本集文本制作，保留其他请求和已完成产物");
   if (action === "assets_confirm") return pending ? t("正在批量确认…") : t("参考素材已批量确认");
   if (action === "storyboard_repair") return pending ? t("正在提交第 {0} 集分镜声音调整…", [target])

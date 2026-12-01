@@ -72,6 +72,9 @@ class ChatAction(Schema):
     request_id: str = Field(default_factory=uid, pattern=r"^[a-zA-Z0-9_-]{1,100}$")
     asset_ids: list[str] = Field(default_factory=list, max_length=100,
                                  description="批量确认的参考素材 ID；仅用于 assets_confirm")
+    video_model_id: str | None = Field(default=None, min_length=1, max_length=200)
+    video_resolution: str | None = Field(default=None, min_length=1, max_length=40)
+    video_ambient_audio: bool | None = None
 
     @model_validator(mode="after")
     def validate_batch_confirmation(self):
@@ -84,4 +87,14 @@ class ChatAction(Schema):
                 raise ValueError("批量确认仅支持确认指定参考素材")
         elif self.asset_ids:
             raise ValueError("素材 ID 列表仅适用于批量确认")
+        if self.action == "video_remake":
+            if (not self.allow_paid_retry or not self.video_model_id or not self.video_resolution
+                    or not self.episode_numbers or len(self.episode_numbers) > 100
+                    or any(n < 1 for n in self.episode_numbers)
+                    or len(set(self.episode_numbers)) != len(self.episode_numbers)
+                    or self.target_id and len(self.episode_numbers) != 1):
+                raise ValueError("重做需要确认费用、明确视频模型和分辨率，并指定有效分集")
+        elif (self.video_model_id is not None or self.video_resolution is not None
+              or self.video_ambient_audio is not None):
+            raise ValueError("重做模型参数仅适用于 video_remake")
         return self

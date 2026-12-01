@@ -13,6 +13,32 @@ from app.utils.diagnostics import exception_details
 
 DEFAULT_MESSAGE = "操作未完成，请稍后重试；已完成的内容会保留。"
 RULES = (
+    (r"旧参考图优化方案已停用",
+     "旧参考图优化方案已停用，已保存图片保留。请在镜头处理面板点击按项目风格重新优化；本次未提交新的生成请求。"),
+    (r"写实人像优化需要",
+     "写实人像优化支持同账号的 Seedream 5.0 Flash 或 Pro 文生图模型。请在制作设置中选择已配置的图片模型；ep-* 接入点须声明正确的底层版本。也可导入当前视频账号可用的人像资产；本次未调用模型。"),
+    (r"请确认自动优化参考图|自动继续制作前需要优化本镜头全部被拒参考图",
+     "自动优化可能产生模型费用，请确认后处理本镜头全部问题参考图；原图和已完成内容保留。"),
+    (r"参考图仍是已拒绝版本",
+     "参考图仍是已拒绝的版本，本次未重新提交。请在镜头处理面板替换该参考图，再继续制作。"),
+    (r"参考图自动修复已停止",
+     "参考图自动修复已停止：当前输入没有可用的新替代图，请在镜头处理面板更换参考图；已完成内容保留。"),
+    (r"供应商未能定位可自动更换的参考图",
+     "供应商未能定位可自动更换的参考图，请在镜头面板选择合适的替代图。"),
+    (r"参考图请求结果待核实",
+     "参考图请求结果待核实；核实前不会再次提交，已完成内容保留。"),
+    (r"原视频任务已终止，参考图未通过供应商检查",
+     "原视频任务已终止，参考图未通过供应商检查；请在镜头处理面板查看替换选项。"),
+    (r"InputImageSensitiveContentDetected\.PrivacyInformation|input image.*real person",
+     "视频参考图因真人信息检查被拒绝，没有创建视频任务。请在镜头处理面板查看并替换该参考图，再继续制作。"),
+    (r"PrivacyInformation|input image.*may contain real person|参考图被识别为可能包含真人",
+     "视频参考图被识别为可能包含真人，供应商已拒绝提交。请在素材区更换对应参考图后再试；已完成内容会保留。"),
+    (r"音轨或字幕超出",
+     "音轨或字幕超出本集时长，请调整开始和结束时间；原成片已保留。"),
+    (r"有旁白的镜头必须先生成语音",
+     "镜头缺少可复用的配音。请先完成配音，或将基础声音改为原视频片段声音或静音后再合成；原成片已保留。"),
+    (r"旁白节拍|配音时间窗无效|字幕时间轴|静默字幕",
+     "镜头的旁白或字幕时间轴未通过检查，请检查对应镜头的文字与起止时间；原稿和已完成内容已保留。"),
     (r"自动优化文本结果待核实",
      "上次分镜优化的文本请求未收到完整结果，本次已停止，未重复调用审稿或生成视频。请核实原请求；确认可能再次计费后才能重试。"),
     (r"分镜结构经两轮自动纠正|连续动作镜头|首镜不能延续",
@@ -88,7 +114,7 @@ DIAGNOSTIC_TEXT = re.compile(
     r"Seedream|Seedance|MiniMax|DeepSeek|OpenAI|langgraph|langchain|"
     r"https?://|/(?:Users|var|tmp|home)/", re.I)
 PRIVATE_KEYS = {"raw_msgs", "text_cache", "diagnostic_fields", "error_location", "traceback",
-                "error_type", "supplier_request_id", "error_code", "error_message"}
+                "error_type", "supplier_request_id", "error_code", "error_message", "account_signature"}
 ERROR_PRIVATE_KEYS = {"code", "request_id", "method", "http_status", "url", "model",
                       "provider", "model_id", "api_host", "api_path", "endpoint",
                       "base_url", "response", "request", "headers", "body", "task_id"}
@@ -99,8 +125,56 @@ def public_error(value):
 
     Return fixed messages only; unknown errors never echo original text.
     """
+    fields = getattr(value, "diagnostic_fields", {})
+    # Codes are authoritative even when the provider's human-readable message changes.
+    if isinstance(fields, dict) and fields.get("error_code"):
+        classified = public_error(str(fields["error_code"]))
+        if classified != DEFAULT_MESSAGE:
+            return classified
+    fields = getattr(value, "diagnostic_fields", {})
     text = str(value)
+    if fields:
+        text += " " + str(fields.get("error_code") or "") + " " + str(fields.get("error_message") or "")
     if text in SAFE_MESSAGES:
+        return text
+    track = re.fullmatch(r"音轨 (\d{1,2}) (不是有效音频|素材开始位置超出音频时长)", text)
+    if track:
+        return (f"音轨 {track[1]} 无法读取声音，请重新上传有效的 MP3、WAV 或 M4A 文件；原成片已保留。"
+                if track[2] == "不是有效音频" else
+                f"音轨 {track[1]} 的素材开始位置超出音频时长，请减小素材开始秒数；原成片已保留。")
+    if re.fullmatch(r"音轨 \d{1,2} (?:无法读取声音，请重新上传有效的 MP3、WAV 或 M4A 文件|"
+                    r"的素材开始位置超出音频时长，请减小素材开始秒数)；原成片已保留。", text):
+        return text
+    timeline = re.fullmatch(r"镜头 (\d{1,5}) (?:旁白节拍[^\n]*|当前配音时间窗无效[^\n]*|"
+                            r"字幕时间轴无效[^\n]*|存在两份不同的静默字幕时间轴[^\n]*|静默字幕原稿[^\n]*)", text)
+    if timeline:
+        return (f"镜头 {timeline[1]} 的旁白或字幕时间轴未通过检查。请核对该镜头的文字与起止时间；"
+                "原稿和已完成内容已保留。")
+    if re.fullmatch(r"镜头 \d{1,5} 的旁白或字幕时间轴未通过检查。请核对该镜头的文字与起止时间；"
+                    r"原稿和已完成内容已保留。", text):
+        return text
+    binding = re.fullmatch(
+        r"(?:分镜模型能力自动调整(?:未通过，原分镜已保留：|未产生有效修改，已停止重复请求，原分镜已保留：))?"
+        r"镜头 (\d{1,5}) 画面出现未绑定的人物：[^；\n]+；不能只删除人物参考而保留原多人画面", text)
+    if binding:
+        return (f"镜头 {binding[1]} 的画面人物未绑定参考。请检查该镜头的画面、机位及起止状态，"
+                "为出镜人物绑定参考，或改为符合模型参考容量的拍法；原分镜和已完成内容已保留。")
+    if re.fullmatch(
+        r"镜头 \d{1,5} 的画面人物未绑定参考。请检查该镜头的画面、机位及起止状态，"
+        r"为出镜人物绑定参考，或改为符合模型参考容量的拍法；原分镜和已完成内容已保留。", text):
+        return text
+    capacity = re.fullmatch(
+        r"(?:分镜模型能力自动调整(?:未通过，原分镜已保留：|未产生有效修改，已停止重复请求，原分镜已保留：))?"
+        r"镜头 (\d{1,5}) 时长 \d{1,5} 秒，绑定 (\d{1,5}) 个人物，"
+        r"兼容该时长的模型最多支持 (\d{1,5}) 张参考，"
+        r"没有同供应商且单价不增加的兼容模型；请调整单人拍法或选择支持多人参考的模型", text)
+    if capacity:
+        return (f"镜头 {capacity[1]} 绑定了 {capacity[2]} 个人物参考，当前可用模型最多支持 "
+                f"{capacity[3]} 张参考。请减少同镜出镜人物或选择支持更多参考的模型；"
+                "原分镜和已完成内容已保留。")
+    if re.fullmatch(
+        r"镜头 \d{1,5} 绑定了 \d{1,5} 个人物参考，当前可用模型最多支持 \d{1,5} 张参考。"
+        r"请减少同镜出镜人物或选择支持更多参考的模型；原分镜和已完成内容已保留。", text):
         return text
     duration = re.match(r"配音实测 (\d{1,5}(?:\.\d{1,3})?) 秒，超过镜头可用的 (\d{1,5}(?:\.\d{1,3})?) 秒", text)
     if duration:
@@ -140,6 +214,8 @@ def public_payload(value, *, error_context=False):
         "content_rejected", "submission_unknown"}
     result = {}
     for key, item in value.items():
+        if key == "account_signature" or key.endswith("/account_signature"):
+            continue
         # 产物历史采用路径增量，不能只过滤普通字典中的 error 字段。
         # Artifact history uses incremental paths; filtering only error fields in ordinary dictionaries is
         # insufficient.
@@ -155,6 +231,10 @@ def public_payload(value, *, error_context=False):
         if key in PRIVATE_KEYS:
             continue
         if error_context and key in ERROR_PRIVATE_KEYS:
+            continue
+        if error_context and key == "message" and isinstance(item, str):
+            result[key] = public_error(item if item in SAFE_MESSAGES else
+                                       f"HTTP {value.get('http_status', '')} {value.get('code', '')} {item}")
             continue
         if key in {"error", "stream_error"}:
             result[key] = (public_payload(item, error_context=True) if isinstance(item, (dict, list))

@@ -11,9 +11,13 @@ from app.server.service.production_stages import StageOperations
 from app.server.service.narration_service import NarrationOperations
 from app.server.service.narration_voice_service import NarrationVoiceOperations
 from app.server.service.video_recovery_service import VideoRecoveryOperations
+from app.server.service.reference_service import ReferenceOperations
 from app.server.service.creative_quality_service import CreativeQualityOperations
 from app.server.service.production_preflight_service import ProductionPreflightOperations
 from app.server.service.subtitle_service import SubtitleOperations
+from app.server.service.model_selection_service import ModelSelectionOperations
+from app.server.service.video_remake_service import VideoRemakeOperations
+from app.server.service.editing_service import EditingOperations
 from app.domain.narration import estimate_narration, needs_voice, voice_window
 from app.media.transcription import NativeTranscriber
 from app.server.service.audio_export_service import AudioExportOperations
@@ -73,10 +77,10 @@ def artifact_changes(previous, current):
     return {"changes": changes, "removed": removed}
 
 
-class ProductionService(GenerationOperations, StageOperations, NarrationOperations, NarrationVoiceOperations, VideoRecoveryOperations,
+class ProductionService(GenerationOperations, StageOperations, NarrationOperations, NarrationVoiceOperations, VideoRecoveryOperations, ReferenceOperations,
                         CreativeQualityOperations, ProductionPreflightOperations, SubtitleOperations, AudioExportOperations,
                         SpeechPlanOperations, ScriptRevisionOperations, StoryboardCapabilityOperations, ImageRecoveryOperations,
-                        StoryboardPlanOperations):
+                        StoryboardPlanOperations, ModelSelectionOperations, VideoRemakeOperations, EditingOperations):
     def __init__(self, storage, settings):
         self.storage = production_store(storage, settings)
         self.settings = settings
@@ -404,7 +408,9 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
         project = self.project(id)
         self.editable(project)
         episode = self.episode(project, number)
-        if any(s.remote or s.clip or s.voice for s in episode.shots):
+        # Approval changes only the confirmation flag. Early narration remains
+        # intact; rejecting the draft would delete shots and must retain the guard.
+        if any(s.remote or s.clip or (s.voice and not decision.approved) for s in episode.shots):
             raise Conflict("该集已进入视频制作，修改整体分镜请创建新版本")
         self.validate_plan(project, episode.shots)
         if decision.approved:
@@ -440,13 +446,17 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
         project = self.project(id)
         self.editable(project)
         episode = self.episode(project, number)
-        if any(s.remote or s.clip or s.voice for s in episode.shots):
+        if any(s.remote or s.clip for s in episode.shots):
             raise Conflict("该集已进入视频制作，修改整体分镜请创建新版本")
         self.validate_plan(project, episode.shots)
         # 模型配置不可用不属于可通过修改内容修复的问题。
         # Unavailable model configuration cannot be fixed by editing content.
         self.settings.choose("video", project.brief)
         if self.storyboard_readiness(project, episode)["status"] == "blocked":
+            if any(s.voice for s in episode.shots):
+                raise Conflict("该集已有配音，整体修订会改变已制作内容；请使用镜头局部修订或创建新版本")
+            return project, self.submit(id, request, key)
+        if not self.storyboard_quality_ready(project, episode):
             return project, self.submit(id, request, key)
         return self.decide_storyboard(id, number, Decision(approved=True)), None
 
@@ -567,10 +577,26 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
             raise ValueError("分集编号不能重复")
         if request.stage in {Stage.SCRIPT, Stage.DISCOVER, Stage.REFERENCES, Stage.VARIANTS} and request.episode_numbers:
             raise ValueError("此阶段属于全剧制作，不支持限定分集")
+        if request.stage == Stage.EDIT and numbers and all(self.episode(project, n).postproduction for n in numbers):
+            if any(not self.episode(project, n).shots or not all(
+                    s.clip.get("file") for s in self.episode(project, n).shots) for n in numbers):
+                raise ValueError("请先完成本集视频片段")
+            job = self.new_job(project, request, idempotency_key, numbers)
+            self.save(project, extra_writes=[("jobs", job, None)])
+            return job
         if request.stage in {Stage.AUTO, Stage.OPTIMIZE, Stage.VIDEO, Stage.VOICE, Stage.EDIT}:
             for number in numbers:
                 episode = self.episode(project, number)
-                self.require_quality_text_results(project, episode, [s for s in episode.shots if not s.clip])
+                targets = [s for s in episode.shots if not s.clip]
+                if request.stage in {Stage.AUTO, Stage.VIDEO} and any(
+                        s.remote.get("task_id") and s.remote.get("status") in {"submitted", "succeeded"}
+                        and not s.clip for s in targets):
+                    stalled = self.quality_stalled_shot_ids(project, episode)
+                    targets = [s for s in targets if s.id not in stalled]
+                self.require_quality_text_results(
+                    project, episode, targets,
+                    allow_local_recovery=request.stage in {Stage.AUTO, Stage.OPTIMIZE, Stage.VIDEO},
+                    allow_stalled_shots=request.stage == Stage.AUTO)
         self.validate_stage(project, request.stage, numbers)
         for asset_id in request.asset_ids or []:
             self.asset(project, asset_id)
@@ -578,8 +604,12 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
             for number in numbers:
                 episode = self.episode(project, number)
                 self.validate_plan(project, episode.shots)
-                if any(s.remote or s.clip or s.voice for s in episode.shots):
+                if any(s.remote or s.clip for s in episode.shots):
                     raise ValueError("已进入视频制作的分镜不能调整声音方案")
+                if any(s.voice for s in episode.shots) and (
+                        not request.confirm_after_repair
+                        or self.storyboard_readiness(project, episode)["status"] != "passed"):
+                    raise ValueError("该集已有配音，整体修订会改变已制作内容；请使用镜头局部修订或创建新版本")
         job = self.new_job(project, request, idempotency_key, numbers)
         self.storage.save("jobs", job)
         return job
@@ -896,10 +926,11 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
         if any(self.export_ready(project, e) for e in episodes):
             return Stage.EDIT, "局部处理声音字幕并合成可用分集；异常保留待优化状态"
         if any(not e.output or e.output.get("quality_status") == "review" for e in episodes):
-            if any(e.storyboard_draft.get("quality_optimization", {}).get("status") == "needs_edit"
-                   and self.quality_convergence_state(project, e, e.storyboard_draft["quality_optimization"])[
-                       "input_key"] == e.storyboard_draft["quality_optimization"].get("convergence", {}).get("input_key")
-                   for e in episodes):
+            if any(not s.clip and (s.remote.get("status") in {"failed", "submitting"}
+                                   or s.preflight.get("reference_block"))
+                   for e in episodes for s in e.shots):
+                return None, "其他可执行镜头已处理；请在镜头处理面板解决失败或待核实的镜头，已完成片段保留"
+            if any(self.quality_stalled_shot_ids(project, e) for e in episodes):
                 return None, "自动优化未取得有效进展，已停止重复提交；请调整对应镜头方案，已完成内容保留"
             if any(e.storyboard_draft.get("quality_optimization", {}).get("status") in {"needs_edit", "paused"}
                    for e in episodes):

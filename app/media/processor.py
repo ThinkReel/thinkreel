@@ -14,6 +14,7 @@ import httpx
 
 from app.domain import Cue, PostProcess, uid
 from app.domain.narration import audio_source, narration_cue, needs_voice, voice_window
+from app.media.ambience import fill_silence
 from app.media.subtitle_layout import document as subtitle_document
 
 
@@ -74,7 +75,7 @@ class MediaProcessor:
         import imageio_ffmpeg
         return imageio_ffmpeg.get_ffmpeg_exe()
 
-    async def run(self, *args):
+    async def run(self, *args, capture=False):
         proc = await asyncio.create_subprocess_exec(
             self.binary(), "-hide_banner", "-nostdin", "-y", *map(str, args),
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
@@ -88,6 +89,8 @@ class MediaProcessor:
             raise
         if proc.returncode:
             raise ValueError("FFmpeg 处理失败：" + error.decode(errors="replace")[-1800:])
+        if capture:
+            return error.decode(errors="replace")
 
     async def probe(self, path):
         proc = await asyncio.create_subprocess_exec(
@@ -124,9 +127,9 @@ class MediaProcessor:
             width, height = height, width
         return width, height
 
-    async def burn_subtitles(self, source, cues):
+    async def burn_subtitles(self, source, cues, *, bilingual=None):
         width, height = await self.video_dimensions(source)
-        contents, config = subtitle_document(cues, width, height)
+        contents, config = subtitle_document(cues, width, height, bilingual=bilingual)
         ass, output = self.new(".ass"), self.new(".mp4")
         try:
             await asyncio.to_thread(ass.write_text, contents, encoding="utf-8")
@@ -279,7 +282,7 @@ class MediaProcessor:
             self.registry.register(path)
         return path
 
-    async def edit(self, episode, brief, subtitle_texts=None):
+    async def edit(self, episode, brief, subtitle_texts=None, *, fill_ambience=True):
         if not episode.shots or [s.order for s in episode.shots] != list(range(1, len(episode.shots) + 1)):
             raise ValueError("合成需要完整、按顺序排列的连续分镜")
         # 先检查全集，再编码；失败不会留下前几个镜头的临时副本。
@@ -287,6 +290,7 @@ class MediaProcessor:
         prepared = []
         cues = []
         timeline = []
+        intentional_silence = []
         offset = 0
         for shot in episode.shots:
             clip = await self.path_async(shot.clip["file"])
@@ -322,14 +326,27 @@ class MediaProcessor:
                 if brief.preserve_original_audio and re.search(r"Stream .*Audio:", await self.probe(clip)):
                     audio = clip
                     source = "original"
+            elif source == "silence" and shot.audio_source == "inherit" and brief.preserve_original_audio:
+                # "No narration" keeps real environment sound; explicit per-shot silence still mutes.
+                if re.search(r"Stream .*Audio:", await self.probe(clip)):
+                    audio = clip
+                    source = "original"
             if source == "voiceover" and audio and audio != clip and brief.preserve_original_audio:
                 if re.search(r"Stream .*Audio:", await self.probe(clip)):
                     source = "original_with_voiceover"
             if brief.delivery.subtitles != "none":
-                if local_cue:
+                if shot.subtitle_cues:
+                    from app.domain.subtitle import validate_subtitle_cues
+                    validate_subtitle_cues(shot)
+                    cues.extend(Cue(start=offset + cue.start, end=offset + cue.end,
+                                    text=(subtitle_texts or {}).get(f"{shot.id}:caption:{i}", cue.text))
+                                for i, cue in enumerate(shot.subtitle_cues))
+                elif local_cue:
                     cues.append(Cue(start=offset + local_cue["start"], end=offset + local_cue["end"],
                                     text=(subtitle_texts or {}).get(shot.id, shot.narration)))
-                if native and not shot.clip.get("subtitle_review"):
+                if shot.subtitle_cues:
+                    pass
+                elif native and not shot.clip.get("subtitle_review"):
                     # 原生混合声不能用静音检测确定对白，更不能用镜头长度伪造对齐。
                     # Silence detection cannot establish dialogue in mixed native audio; shot duration cannot
                     # substitute for real alignment.
@@ -349,8 +366,10 @@ class MediaProcessor:
                     cues.extend(Cue(start=offset + c.start, end=offset + c.end, text=c.text) for c in native_cues)
                 elif shot.narration and not local_cue:
                     raise ValueError(f"镜头 {shot.order} 有台词但没有启用有效声音来源，请检查声音方案")
+            if shot.audio_source == "silence":
+                intentional_silence.append((offset, offset + shot.duration))
             timeline.append({"shot_id": shot.id, "start": offset, "end": offset + shot.duration,
-                             "audio_source": source,
+                             "audio_source": source if audio else "silence",
                              "voice_start": offset + shot.narration_start if local_cue else None,
                              "speech_start": offset + local_cue["start"] if local_cue else None,
                              "speech_end": offset + local_cue["end"] if local_cue else None})
@@ -434,6 +453,11 @@ class MediaProcessor:
                            "-af", final_audio_filters,
                            "-c:a", "aac", "-ar", "48000", "-ac", "2", "-t", offset,
                            "-movflags", "+faststart", output)
+            ambience = {}
+            if fill_ambience and brief.delivery.ambient_audio:
+                output, ambience = await fill_silence(self, output, offset, intentional_silence)
+            if abs(await self.duration(output) - offset) > 0.1:
+                raise ValueError("导出时长检查失败")
         except BaseException:
             output.unlink(missing_ok=True)
             raise
@@ -441,13 +465,12 @@ class MediaProcessor:
             listing.unlink(missing_ok=True)
             for file in normalized:
                 file.unlink(missing_ok=True)
-        if abs(await self.duration(output) - offset) > 0.1:
-            raise ValueError("导出时长检查失败")
         srt = await asyncio.to_thread(self.subtitles, cues) if cues else None
         subtitle_layout = None
         if srt:
             try:
-                burned, subtitle_layout = await self.burn_subtitles(output, cues)
+                burned, subtitle_layout = await self.burn_subtitles(
+                    output, cues, bilingual=brief.delivery.subtitles == "bilingual")
             except BaseException:
                 output.unlink(missing_ok=True)
                 raise
@@ -455,14 +478,78 @@ class MediaProcessor:
             output = burned
         return {**await asyncio.to_thread(self.artifact, output),
                 **({"subtitles": srt.name} if srt else {}), "seconds": offset,
+                "subtitle_cues": [c.model_dump() for c in cues],
                 **({"subtitle_layout": subtitle_layout} if subtitle_layout else {}),
+                **({"ambient_repair": ambience} if ambience else {}),
                 "delivery": brief.delivery.model_dump(), "subtitles_burned": bool(srt),
                 "subtitle_alignment": "measured_audio_and_provided_cues" if any(
                     source == "native_then_voiceover" for _, _, _, source in prepared)
                     else "provided_cues" if all(source == "native" for _, _, _, source in prepared)
                     else "measured_audio",
                 "subtitle_granularity": "utterance", "timeline": timeline,
-                "audio_source": prepared[0][3] if len({p[3] for p in prepared}) == 1 else "mixed"}
+                "audio_source": timeline[0]["audio_source"]
+                if len({entry["audio_source"] for entry in timeline}) == 1 else "mixed"}
+
+    async def prepare_soundtrack(self, request, seconds):
+        if any(t.end > seconds + 0.01 for t in request.tracks) or any(
+                c.end > seconds + 0.01 for c in request.cues):
+            raise ValueError("音轨或字幕超出视频时长")
+        paths = []
+        for index, track in enumerate(request.tracks, 1):
+            path = await self.path_async(track.file)
+            if "Audio:" not in await self.probe(path):
+                raise ValueError(f"音轨 {index} 不是有效音频")
+            if track.offset >= await self.duration(path):
+                raise ValueError(f"音轨 {index} 素材开始位置超出音频时长")
+            paths.append(path)
+        return paths
+
+    async def edit_soundtrack(self, base, request, *, track_paths=None):
+        """Mix authored tracks on an absolute timeline, then burn paired captions."""
+        source = await self.path_async(base["file"])
+        seconds = await self.duration(source)
+        paths = track_paths if track_paths is not None else await self.prepare_soundtrack(request, seconds)
+        args = ["-i", source]
+        filters = [f"[0:a:0]aresample=48000,asetpts=PTS-STARTPTS,volume={request.source_volume}[base]"]
+        labels = ["[base]"]
+        for index, (track, path) in enumerate(zip(request.tracks, paths, strict=True), 1):
+            if track.loop:
+                args += ["-stream_loop", "-1"]
+            args += ["-i", path]
+            window = track.end - track.start
+            fade = min(track.fade, window / 2)
+            chain = (f"[{index}:a:0]aresample=48000,aformat=channel_layouts=stereo,"
+                     f"atrim=start={track.offset},asetpts=PTS-STARTPTS,"
+                     f"apad,atrim=duration={window},volume={track.volume}")
+            if fade:
+                chain += f",afade=t=in:d={fade},afade=t=out:st={window - fade}:d={fade}"
+            label = f"[track{index}]"
+            filters.append(chain + f",adelay={round(track.start * 1000)}:all=1{label}")
+            labels.append(label)
+        filters.append("".join(labels) + f"amix=inputs={len(labels)}:duration=first:normalize=0,"
+                       "alimiter=limit=0.95:level=false:latency=true[mix]")
+        output = self.new(".mp4")
+        try:
+            await self.run(*args, "-filter_complex", ";".join(filters), "-map", "0:v:0",
+                           "-map", "[mix]", "-c:v", "copy", "-c:a", "aac", "-ar", "48000",
+                           "-t", seconds, "-movflags", "+faststart", output)
+            cues = request.cues if request.subtitles == "custom" else []
+            srt = await asyncio.to_thread(self.subtitles, cues) if cues else None
+            layout = None
+            if cues:
+                burned, layout = await self.burn_subtitles(output, cues, bilingual=request.bilingual)
+                output.unlink(missing_ok=True)
+                output = burned
+            if abs(await self.duration(output) - seconds) > 0.1:
+                raise ValueError("编辑后的视频时长检查失败")
+            return {**await asyncio.to_thread(self.artifact, output),
+                    "seconds": seconds, "subtitles_burned": bool(cues),
+                    "subtitle_cues": [c.model_dump() for c in cues],
+                    **({"subtitles": srt.name, "subtitle_layout": layout} if srt else {}),
+                    "audio_source": "postproduction", "base_file": base["file"]}
+        except BaseException:
+            output.unlink(missing_ok=True)
+            raise
 
     async def process(self, request: PostProcess):
         source = await self.path_async(request.input_file)

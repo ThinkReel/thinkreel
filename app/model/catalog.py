@@ -6,6 +6,8 @@
 Model catalog selection and public capability views independent of configuration sources.
 """
 import os
+from app.model.provenance import portrait_image_model
+from app.domain.narration import generated_audio
 
 
 class ModelCatalog:
@@ -52,7 +54,7 @@ class ModelCatalog:
         if kind == "video":
             return min(choices, key=lambda item: (
                 item[0] != self.default_models.get(kind),
-                item[1].price_for_resolution(brief.resolution, brief.native_audio), item[0]))
+                item[1].price_for_resolution(brief.resolution, generated_audio(brief, item[1])), item[0]))
         return self.preferred_choice(choices)
 
     @staticmethod
@@ -71,7 +73,10 @@ class ModelCatalog:
         if self.mode == "real" and (not self.configured(primary) or primary.unit_price <= 0):
             raise ValueError("视频模型未配置密钥或正数价格，请检查模型配置")
         duration = brief.shot_seconds if duration is None else duration
-        price = primary.price_for_resolution(brief.resolution, brief.native_audio)
+        if brief.model_overrides.get("video"):
+            # An explicit choice is a contract, including when the shot cannot fit its capabilities.
+            return [(primary_id, primary)]
+        price = primary.price_for_resolution(brief.resolution, generated_audio(brief, primary))
         alternatives = []
         for key, spec in self.models.items():
             if (key == primary_id or spec.kind != "video" or spec.provider != primary.provider
@@ -81,10 +86,10 @@ class ModelCatalog:
                 continue
             if self.mode == "real" and (not self.configured(spec) or spec.unit_price <= 0):
                 continue
-            if spec.price_for_resolution(brief.resolution, brief.native_audio) <= price:
+            if spec.price_for_resolution(brief.resolution, generated_audio(brief, spec)) <= price:
                 alternatives.append((key, spec))
         return [(primary_id, primary), *sorted(alternatives, key=lambda pair: (
-            pair[1].price_for_resolution(brief.resolution, brief.native_audio), pair[0]))]
+            pair[1].price_for_resolution(brief.resolution, generated_audio(brief, pair[1])), pair[0]))]
 
     def storyboard_video_constraints(self, brief):
         models = self.video_adaptations(brief)
@@ -132,6 +137,7 @@ class ModelCatalog:
                  "silent_unit_prices_by_resolution": v.silent_unit_prices_by_resolution,
                  "default": k == getattr(self, "default_models", {}).get(v.kind),
                  "configured": self.configured(v), "priced": v.unit_price > 0,
+                 "portrait_text_to_image": portrait_image_model(v),
                  "durations": v.durations, "resolutions": v.resolutions,
                  "reference_mode": v.reference_mode, "native_audio": v.native_audio,
                  "aspect_ratios": v.aspect_ratios, "image_sizes": list(v.size_profiles),

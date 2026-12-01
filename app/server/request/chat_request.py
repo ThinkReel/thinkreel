@@ -8,6 +8,8 @@ HTTP DTO supporting both PascalCase and snake_case inputs.
 from app.domain import chat_commands
 from app.server.request.base import ApiRequest
 from pydantic import Field, model_validator
+from typing import Annotated, Literal
+from app.domain.entities import DeliveryOptions
 
 
 class ChatRequest(ApiRequest, chat_commands.ChatRequest):
@@ -39,6 +41,15 @@ class SessionUpdate(ApiRequest):
 
 class ChatAction(ApiRequest, chat_commands.ChatAction):
     pass
+
+
+class ModelPreferences(ApiRequest):
+    model: str = Field(min_length=1, max_length=200)
+    model_overrides: dict[Literal["image", "video", "speech"], Annotated[str, Field(min_length=1, max_length=200)]] = Field(
+        default_factory=dict)
+    resolution: str | None = Field(default=None, min_length=1, max_length=40)
+    voice_id: str | None = Field(default=None, max_length=100)
+    delivery: DeliveryOptions | None = None
 
 
 class ProjectSwitch(ApiRequest):

@@ -15,6 +15,8 @@ import unicodedata
 from app.domain.entities import SpeechLine
 from app.domain.commands import Cue
 from app.domain.narration import audio_source, estimate_narration
+from app.domain.subtitle import SpeechTimelineError, validate_subtitle_cues
+from app.server.service.speech_beat_service import ensure_speech_beats, validate_speech_beats
 from app.server.service.async_io import run_io
 from app.utils.time import now
 
@@ -71,6 +73,11 @@ class SpeechPlanOperations:
         if [(s.id, s.order, s.duration, s.asset_ids, s.asset_variants) for s in revised] != [
                 (s.id, s.order, s.duration, s.asset_ids, s.asset_variants) for s in original]:
             raise ValueError("分镜声音调整改变了镜头标识、时长或素材绑定")
+        for before, after in zip(original, revised, strict=True):
+            if before.subtitle_cues and not after.subtitle_cues:
+                after.subtitle_cues = [cue.model_copy(deep=True) for cue in before.subtitle_cues]
+            if before.subtitle_cues and before.subtitle_cues != after.subtitle_cues:
+                raise SpeechTimelineError(f"镜头 {before.order} 静默字幕原稿被声音修订改动，已保留原稿")
         if native_audio:
             def native(shot):
                 return [(line.text, line.speaker, line.delivery) for line in
@@ -111,7 +118,8 @@ class SpeechPlanOperations:
                 issues.append({"order": shot.order, "kind": "capability",
                                "message": "人物参考数量超出可用视频模型能力，确认后将先自动调整分镜拍法。"})
             try:
-                self.compile_speech_prompt(project, shot, spec, shot.video_prompt)
+                draft = shot.model_copy(deep=True)
+                self.compile_speech_prompt(project, draft, spec, draft.video_prompt)
             except ValueError:
                 # 诊断留在确认/任务日志，公开投影只给可执行的固定提示。
                 # Keep diagnostics in confirmation/task logs; public projections provide only actionable fixed
@@ -127,17 +135,18 @@ class SpeechPlanOperations:
         """
         from app.domain import ShotPlan
         from app.prompt import production as prompts
-        from app.server.service.speech_beat_service import ensure_speech_beats
 
         # Estimated beat segmentation can be rebuilt from the exact confirmed narration locally.
         # Work on a candidate copy; native dialogue and invalid audio windows retain their guards.
         result = result.model_copy(deep=True)
+        def validate_candidate(candidate):
+            self.validate_storyboard_speech(project, episode, candidate.shots)
+
         reason = ""
         try:
-            for shot in result.shots:
-                if not shot.remote and not shot.clip:
-                    ensure_speech_beats(shot)
-            self.validate_storyboard_speech(project, episode, result.shots)
+            validate_candidate(result)
+        except SpeechTimelineError:
+            raise
         except ValueError as error:
             reason = str(error)
             logger.warning("分镜声音校验未通过 project_id=%s episode=%s reason=%s",
@@ -151,9 +160,13 @@ class SpeechPlanOperations:
         self.validate_storyboard_repair(result.shots, revised.shots, project.brief.native_audio)
         revised = await self.ensure_storyboard_plan(project, episode, job, revised, task)
         try:
-            self.validate_storyboard_speech(project, episode, revised.shots)
+            validate_candidate(revised)
             return revised
-        except ValueError:
+        except SpeechTimelineError:
+            raise
+        except ValueError as error:
+            if revised == result:
+                raise ValueError("自动优化未取得有效进展：分镜声音修订未改变冲突字段") from error
             # 第一轮可能只改声音字段、遗漏画面中的对白。逐镜收集完整反馈，
             # The first round may edit only audio fields and miss visual dialogue. Collect complete feedback
             # per shot,
@@ -190,9 +203,13 @@ class SpeechPlanOperations:
             self.validate_storyboard_repair(result.shots, corrected.shots, project.brief.native_audio)
             corrected = await self.ensure_storyboard_plan(project, episode, job, corrected, task)
             try:
-                self.validate_storyboard_speech(project, episode, corrected.shots)
+                validate_candidate(corrected)
                 return corrected
-            except ValueError:
+            except SpeechTimelineError:
+                raise
+            except ValueError as error:
+                if corrected == revised:
+                    raise ValueError("自动优化未取得有效进展：分镜声音修订未改变冲突字段") from error
                 # 仅提交剩余冲突镜头，避免长分镜输出反复遗漏相同字段。
                 # Submit only shots with remaining conflicts to avoid repeatedly missing the same fields in long
                 # outputs.
@@ -218,7 +235,7 @@ class SpeechPlanOperations:
                 replacements = {s.id: s for s in repaired.shots}
                 corrected.shots = [replacements.get(s.id, s) for s in corrected.shots]
                 corrected = await self.ensure_storyboard_plan(project, episode, job, corrected, task)
-                self.validate_storyboard_speech(project, episode, corrected.shots)
+                validate_candidate(corrected)
                 return corrected
 
     async def execute_storyboard_repair(self, project, job):
@@ -230,9 +247,19 @@ class SpeechPlanOperations:
             auto_confirm = job["payload"].get("confirm_after_repair", False)
             if episode.storyboard_draft.get("repair_job_id") == job["id"]:
                 continue
-            if any(s.remote or s.clip or s.voice for s in episode.shots):
+            if any(s.remote or s.clip or (s.voice and not auto_confirm) for s in episode.shots):
                 raise ValueError("已进入视频制作的分镜不能调整声音方案")
             self.validate_plan(project, episode.shots)
+            # Confirmation of an already valid audio contract needs only the
+            # shared technical gate. Preserve early narration and saved drafts.
+            if auto_confirm and self.storyboard_readiness(project, episode)["status"] == "passed":
+                await self.prepare_storyboard_quality(project, episode, job)
+                episode.storyboard_approved = True
+                episode.storyboard_draft["repair_job_id"] = job["id"]
+                await run_io(self.save, project)
+                continue
+            if any(s.voice for s in episode.shots):
+                raise ValueError("该集已有配音，整体修订会改变已制作内容；请使用镜头局部修订或创建新版本")
             task = prompts.storyboard_prompt(project, episode, 1, len(episode.shots),
                                             notes=self.creative_notes(project.id),
                                             video_constraints=self.settings.storyboard_video_constraints(project.brief))
@@ -242,15 +269,23 @@ class SpeechPlanOperations:
                 project, episode, job, result, task, force=not auto_confirm)
             self.validate_storyboard_capabilities(project, result.shots)
             await run_io(self.checkpoint, job, f"第 {number} 集：声音方案调整已通过检查，"
-                         + ("自动完成确认" if auto_confirm else "等待重新确认"))
+                         + ("继续完成生成前技术检查" if auto_confirm else "等待重新确认"))
             for shot in result.shots:
                 shot.video_prompt, shot.request, shot.remote, shot.clip, shot.voice = "", {}, {}, {}, {}
                 shot.dialogue_check, shot.preflight = {}, {}
                 shot.narration_timing = estimate_narration(shot.narration, shot.duration - shot.narration_start)
             episode.shots = result.shots
-            episode.storyboard_approved = auto_confirm
+            episode.storyboard_approved = False
             episode.storyboard_draft = {"repair_job_id": job["id"]}
             await run_io(self.save, project)
+            if auto_confirm:
+                # Mark completion only after the technical gate has passed; a
+                # pending repair must resume here rather than skip confirmation.
+                episode.storyboard_draft.pop("repair_job_id", None)
+                await self.prepare_storyboard_quality(project, episode, job)
+                episode.storyboard_approved = True
+                episode.storyboard_draft["repair_job_id"] = job["id"]
+                await run_io(self.save, project)
 
     def speech_lines(self, project, shot):
         if shot.speech_plan is not None:
@@ -310,36 +345,57 @@ class SpeechPlanOperations:
         return lines
 
     def compile_speech_prompt(self, project, shot, spec, prompt):
-        from app.server.service.speech_beat_service import validate_speech_beats
-        validate_speech_beats(shot)
+        from app.server.service.storyboard_capability_service import image_instruction_text
+
+        if not (shot.voice or shot.remote or shot.clip):
+            ensure_speech_beats(shot)
+        validate_subtitle_cues(shot)
+        try:
+            validate_speech_beats(shot)
+        except ValueError as error:
+            raise ValueError(f"镜头 {shot.order} {error}") from error
         lines = self.validate_speech_plan(project, shot, spec)
         if MARKER in prompt:
             raise ValueError("视频画面提示词不可覆盖系统声音计划")
+        prompt = image_instruction_text(prompt, project.assets)
+        visual = image_instruction_text(shot.visual, project.assets)
         if not lines and shot.speech_plan is None and any(
-                SPEAKING.search(field) for field in (shot.beat, shot.visual, shot.sound)):
+                SPEAKING.search(field) for field in (shot.beat, visual, shot.sound)):
             raise ValueError("剧情描述可能包含未登记对白，请填写 speech_plan 后审阅")
         # 可判定的隐藏对白必须先阻断；未引号的复杂语义仍由技术审稿检查。
         # Block detectable hidden dialogue first; technical review checks complex semantics without
         # quotation marks.
         allowed = {spoken_text(line.text) for line in lines if line.source == "native"}
-        for field in (shot.beat, shot.visual, shot.sound, prompt):
-            if SPEAKING.search(field):
-                quotes = QUOTES.findall(field) + [
-                    text for text in COLON_SPEECH.findall(field)
-                    if not text.lstrip().startswith(("“", "「", "『", '"'))]
-                if any(spoken_text(q) not in allowed for q in quotes):
-                    raise ValueError("画面或提示词包含声音计划之外的对白")
-                if not allowed and SPEAKING.search(field) and not re.search(
-                        r"(?:不要|禁止|无|不生成|避免|不得|no |without ).{0,12}(?:口型|对白|台词|说话|dialogue|speech)", field, re.I):
-                    raise ValueError("后期旁白或无台词镜头不能要求人物说话；请调整画面提示词")
+        # A beat explains the story, including dialogue later shortened into
+        # narration. It is not a video instruction. Missing legacy audio plans
+        # still use the guard above; actual visuals, sound and prompts stay strict.
+        for field in (visual, shot.sound, prompt):
+            self.validate_speech_description(field, allowed)
         names = {a.id: a.name for a in project.assets}
         plan = [{"text": line.text, "speaker": names.get(line.speaker, line.speaker),
                  "speaker_asset_id": line.speaker, "start": line.start, "end": line.end,
                  "delivery": line.delivery} for line in lines if line.source == "native"]
         contract = ("以下为唯一允许的可听台词，按顺序及时间窗逐字说出；不得改写、补词、重复或新增人声。"
                     "画内对白只由指定人物说出并匹配口型，画外音不让其他人物对口型；台词之外留出静默反应。"
-                    if plan else "本镜不生成任何可听人声、对白、旁白或说话口型；只保留约定环境声。")
+                    if plan else "本镜不生成对白、旁白、歌唱或说话口型；"
+                                 "只保留约定环境声与明确要求的非语言呼吸声，不新增台词。")
+        if spec.native_audio:
+            contract += ("环境声已启用：按 sound 中的约定生成声响，不擅自增加配乐。"
+                         if project.brief.delivery.ambient_audio else
+                         "环境声已关闭：不添加背景音乐、环境音或音效。")
         return prompt + MARKER + contract + "\n" + json.dumps(plan, ensure_ascii=False)
+
+    @staticmethod
+    def validate_speech_description(field, allowed):
+        if SPEAKING.search(field):
+            quotes = QUOTES.findall(field) + [
+                text for text in COLON_SPEECH.findall(field)
+                if not text.lstrip().startswith(("“", "「", "『", '"'))]
+            if any(spoken_text(q) not in allowed for q in quotes):
+                raise ValueError("画面或提示词包含声音计划之外的对白")
+            if not allowed and not re.search(
+                    r"(?:不要|禁止|无|不生成|避免|不得|no |without ).{0,12}(?:口型|对白|台词|说话|dialogue|speech)", field, re.I):
+                raise ValueError("后期旁白或无台词镜头不能要求人物说话；请调整画面提示词")
 
     @staticmethod
     def sync_voice_plan(shot):

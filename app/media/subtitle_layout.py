@@ -10,7 +10,7 @@ import math
 import re
 import unicodedata
 
-VERSION = 1
+VERSION = 2
 
 
 def layout(width, height):
@@ -61,11 +61,35 @@ def stamp(seconds):
             f"{centiseconds // 100 % 60:02}.{centiseconds % 100:02}")
 
 
-def document(cues, width, height):
+def bilingual_text(text):
+    """Recognize the Chinese/English blocks produced by subtitle translation."""
+    above, separator, below = text.partition("\n")
+    if separator and re.search(r"[\u3400-\u9fff]", above) and re.search(r"[A-Za-z]", below):
+        return above, below
+    return None
+
+
+def paired_pages(above, below, capacity, english_capacity):
+    """Keep both language blocks on every page, including unequal wrapping lengths."""
+    chinese = wrap(above, capacity)
+    english = wrap(below, english_capacity)
+    if not chinese or not english:
+        raise ValueError("双语字幕的中文和英文都需要可显示的文字")
+    groups = [[lines[i:i + 2] for i in range(0, len(lines), 2)] for lines in (chinese, english)]
+    count = max(len(group) for group in groups)
+    # A shorter language remains visible while the longer translation continues.
+    # Never introduce a Chinese-only or English-only page or discard its text.
+    return [(groups[0][i * len(groups[0]) // count],
+             groups[1][i * len(groups[1]) // count]) for i in range(count)]
+
+
+def document(cues, width, height, *, bilingual=None):
     config = layout(width, height)
     font, mx, my = config["font_size"], config["margin_x"], config["margin_bottom"]
     outline = max(1, round(font * 0.05))
     capacity = (width - 2 * mx - 4 * outline) / font
+    english_font = max(1, round(font * 0.8))
+    english_capacity = (width - 2 * mx - 4 * outline) / english_font
     header = (
         "[Script Info]\nScriptType: v4.00+\n"
         f"PlayResX: {width}\nPlayResY: {height}\n"
@@ -75,6 +99,10 @@ def document(cues, width, height):
         "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
         "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
         f"Style: Default,Arial Unicode MS,{font},&H00FFFFFF,&H00FFFFFF,&H00000000,"
+        f"&H80000000,0,0,0,0,100,100,0,0,1,{outline},0,2,{mx},{mx},{my},1\n"
+        f"Style: Chinese,Arial Unicode MS,{font},&H00FFFFFF,&H00FFFFFF,&H00000000,"
+        f"&H80000000,0,0,0,0,100,100,0,0,1,{outline},0,2,{mx},{mx},{my},1\n"
+        f"Style: English,Arial Unicode MS,{english_font},&H00FFFFFF,&H00FFFFFF,&H00000000,"
         f"&H80000000,0,0,0,0,100,100,0,0,1,{outline},0,2,{mx},{mx},{my},1\n\n"
         "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
@@ -84,6 +112,33 @@ def document(cues, width, height):
         # Prevent ASS from interpreting user text as positioning, font-size or drawing commands.
         text = cue.text.replace("\\", "＼").replace("{", "｛").replace("}", "｝")
         text = "".join(c for c in text if c in "\n\r\t" or unicodedata.category(c) != "Cc")
+        pair = bilingual_text(text) if bilingual is not False else None
+        if bilingual is True and pair is None:
+            # Translation explicitly orders its two fields even when a line is
+            # a name, number or punctuation without detectable Chinese glyphs.
+            above, separator, below = text.partition("\n")
+            pair = (above, below) if separator else None
+        if pair:
+            pages = paired_pages(*pair, capacity, english_capacity)
+            weights = [max(sum(text_width(line) for line in above),
+                           sum(text_width(line) for line in below)) for above, below in pages]
+            total, elapsed = sum(weights), 0
+            for (above, below), weight in zip(pages, weights, strict=True):
+                start = cue.start + (cue.end - cue.start) * elapsed / total
+                elapsed += weight
+                end = cue.start + (cue.end - cue.start) * elapsed / total
+                if stamp(start) == stamp(end):
+                    raise ValueError("字幕文字过长或显示时间过短，请拆分并校准字幕时间轴")
+                gap = max(2, round(font * 0.2))
+                chinese_bottom = height - my - math.ceil(len(below) * english_font * 1.3) - gap
+                for style, lines, bottom in (("Chinese", above, chinese_bottom),
+                                             ("English", below, height - my)):
+                    position = rf"{{\an2\pos({width / 2:g},{bottom})}}"
+                    events.append(f"Dialogue: 0,{stamp(start)},{stamp(end)},{style},,0,0,0,,"
+                                  + position + r"\N".join(lines))
+            config.update(bilingual_order=["zh", "en"], english_font_size=english_font,
+                          max_lines=4, max_lines_per_language=2)
+            continue
         lines = wrap(text, capacity)
         pages = [lines[i:i + 2] for i in range(0, len(lines), 2)]
         if not pages:

@@ -4,11 +4,12 @@
  */
 
 import { t } from "../i18n.js";
+import { productionShots } from "../productionShots.js";
 
 import React from "react";
 
 export function qualityMessage(episode, shot) {
-  return shot.dialogue_check?.issues?.join("；") || shot.narration_timing?.audio_issue?.message ||
+  return shot.remote?.error?.message || shot.dialogue_check?.issues?.join("；") || shot.narration_timing?.audio_issue?.message ||
     shot.preflight?.issues?.join("；") ||
     [...(episode.output?.quality_issues || []), ...(episode.preflight?.export_issue?.issues || [])]
       .filter(issue => issue.shot_id === shot.id).map(issue => issue.message).join("；") ||
@@ -16,10 +17,11 @@ export function qualityMessage(episode, shot) {
       ? t("配音 {0} 秒，超过可用时间", [Number(shot.voice.seconds).toFixed(2)]) : t("本镜声音或字幕待优化"));
 }
 
-export default function QualityRecovery({ project, action, busy, active, jobs = [], pendingAction, onEdit }) {
+export default function QualityRecovery({ project, action, busy, active, jobs = [], pendingAction, onEdit, onRecover }) {
   if (!project) return null;
   const items = project.episodes.flatMap(episode => episode.shots.filter(shot =>
     shot.preflight?.status === "blocked" || shot.voice?.duration_status === "over" ||
+    (!shot.clip?.file && shot.remote?.status === "failed" && shot.remote?.error?.kind === "input_image_rejected") ||
     shot.narration_timing?.preparation_status === "review" ||
     shot.dialogue_check?.status === "review" || shot.narration_timing?.audio_issue ||
     [...(episode.output?.quality_issues || []), ...(episode.preflight?.export_issue?.issues || [])]
@@ -46,6 +48,8 @@ export default function QualityRecovery({ project, action, busy, active, jobs = 
     <div className="quality-cards">{items.map(({ episode, shot }) => {
       const overflow = shot.voice?.duration_status === "over";
       const manual = shot.narration_timing?.automatic_repair?.status === "needs_edit";
+      const reference = shot.preflight?.reference_block || shot.remote?.error?.kind === "input_image_rejected";
+      const rejected = shot.preflight?.rejected_references || shot.remote?.error?.references || [];
       return <article key={shot.id} className="quality-recovery-item">
         <div className="quality-item-heading"><b>{t("第 {0} 集 · 镜头 {1}", [episode.script.number, shot.order])}</b>
           <span>{optimizing || preparing ? t("自动处理中") : manual ? t("需要调整旁白") : t("待优化")}</span></div>
@@ -54,18 +58,24 @@ export default function QualityRecovery({ project, action, busy, active, jobs = 
             <span>{t("可用时间")} <b>{(shot.duration - (shot.narration_start || 0)).toFixed(2)}s</b></span></div>
           <p>{manual ? t("自动修订仍未通过时长验收，可在编辑器中调整关键句后继续。")
             : t("系统将缩短旁白并复测配音，通过后再生成视频。")}</p>
-        </> : <p>{t("检查发现画面、声音或字幕需要调整。")}</p>}
+        </> : reference ? <p>{t("待修复参考图：{0}", [rejected.map(ref => ref.name).filter(Boolean).join("、")
+          || t("请查看检查依据")])}</p> : <p>{t("检查发现画面、声音或字幕需要调整。")}</p>}
         <details><summary>{t("查看检查依据")}</summary>
           <p>{qualityMessage(episode, shot)}</p>
           {shot.narration_timing?.revision_note && <p>{t(shot.narration_timing.revision_note)}</p>}
         </details>
-        {onEdit && <button disabled={busy || active} onClick={() => onEdit(episode, shot)}>
+        {reference && onRecover && <button onClick={() => {
+          const item = productionShots(project, [episode.script.number]).find(value => value.shot.id === shot.id);
+          if (item) onRecover(item);
+        }}>{t("处理被拒参考图")} <span aria-hidden="true">↗</span></button>}
+        {!reference && onEdit && <button disabled={busy || active} onClick={() => onEdit(episode, shot)}>
           {project.brief.voiceover ? t("调整旁白") : t("修改这个镜头")} <span aria-hidden="true">↗</span></button>}
       </article>;
     })}</div>
-    <div className="quality-workspace-footer"><p className="muted">{t("通过检查后继续制作，原稿与已生成片段保留。")}</p>
+    <div className="quality-workspace-footer"><p className="muted">
+      {t("先修复再制作。必要时会生成替代参考图，可能产生模型费用；原图和已完成片段保留。")}</p>
     <button className="primary" disabled={busy || active || needsNarrationEdit || !numbers.length}
-      onClick={() => action("optimize", "", true, "", numbers)}>
+      onClick={() => action("optimize", "", true, "", numbers, { AllowPaidRetry: true })}>
       {pendingAction?.action === "optimize" ? t("正在提交优化…") : optimizing ? t("正在自动优化并继续…")
         : active ? t("制作进行中…") : needsNarrationEdit ? t("请先修改超长旁白")
           : resuming ? t("✦ 继续自动优化") : t("✦ 优化并继续")}</button>

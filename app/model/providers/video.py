@@ -4,6 +4,7 @@
 from app.model.providers.base import BaseProvider
 from app.model.call_logging import logged_model_call
 from app.model.providers.video_error import video_error
+from app.domain.narration import generated_audio
 
 
 class SeedanceProvider(BaseProvider):
@@ -28,7 +29,7 @@ class SeedanceProvider(BaseProvider):
         body = {"model": self.spec.model, "content": content, "duration": duration,
                 "ratio": brief.ratio, "resolution": brief.resolution}
         if self.spec.native_audio:
-            body["generate_audio"] = brief.native_audio
+            body["generate_audio"] = generated_audio(brief, self.spec)
         return body
 
 

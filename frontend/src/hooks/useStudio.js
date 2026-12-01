@@ -9,6 +9,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { reconnectEvents, createClient } from "../api/client";
 import { actionText } from "../productionActions";
 import { SessionState } from "../sessionState";
+import { SessionPreferences } from "../api/sessionPreferences";
 
 const toolLabels = { task: "正在委托制作专家", read_file: "正在读取制作技能",
   create_project: "正在创建制作项目", submit_production: "正在提交制作任务",
@@ -38,6 +39,21 @@ export default function useStudio(token, onError, onUnauthorized) {
   const sessionState = useMemo(() => new SessionState(), [api]);
   const scope = useRef(sessionState);
   scope.current = sessionState;
+  const modelPreferences = useMemo(() => new SessionPreferences(async (id, changes) => {
+    const session = await api.json(`/api/sessions/${encodeURIComponent(id)}/models`, changes,
+      { signal: AbortSignal.timeout(10000) });
+    if (scope.current !== sessionState || sessionState.deleted.has(id)) return;
+    const newest = sessionState.merge(session);
+    setSessions(values => values.map(value => value.id === id ? newest : value));
+    if (currentRef.current === id) setSnapshot(value => value ? { ...value, session: newest } : value);
+    if (currentRef.current === id && newest.project_id) {
+      const data = await api.json(`/api/sessions/${encodeURIComponent(id)}`);
+      if (currentRef.current === id && scope.current === sessionState)
+        setSnapshot(sessionState.snapshot(data));
+    }
+    return newest;
+  }), [api, sessionState]);
+  const saveModels = useCallback((id, choices) => modelPreferences.save(id, choices), [modelPreferences]);
   const listSessions = useCallback(async () => {
     const history = await api.json("/api/sessions/list");
     if (scope.current === sessionState) setSessions(sessionState.list(history));
@@ -170,6 +186,8 @@ export default function useStudio(token, onError, onUnauthorized) {
     setBusy(true);
     setProgress(t("正在读取对话…"));
     try {
+      await modelPreferences.flush(currentRef.current, { requireSaved: false });
+      if (version !== epoch.current || controller.signal.aborted) return;
       const data = await api.json(`/api/sessions/${id}`, undefined, { signal: controller.signal });
       if (version !== epoch.current || controller.signal.aborted || sessionState.deleted.has(id)) return;
       currentRef.current = id;
@@ -182,11 +200,13 @@ export default function useStudio(token, onError, onUnauthorized) {
     } finally {
       if (version === epoch.current && subscription.current === controller) detach();
     }
-  }, [api, detach, restore, onError, sessionState]);
-  const newChat = useCallback(() => {
+  }, [api, detach, restore, onError, sessionState, modelPreferences]);
+  const newChat = useCallback(async () => {
     if (busyRef.current && !subscription.current) return;
-    ++epoch.current;
+    const version = ++epoch.current;
     detach();
+    await modelPreferences.flush(currentRef.current, { requireSaved: false });
+    if (version !== epoch.current) return;
     currentRef.current = null;
     setCurrent(null);
     setSnapshot(null);
@@ -194,13 +214,14 @@ export default function useStudio(token, onError, onUnauthorized) {
     setPendingAction(null);
     setActionFeedback(null);
     sessionStorage.removeItem("thinkreel-session");
-  }, [detach]);
+  }, [detach, modelPreferences]);
   const deleteSession = useCallback(async id => {
     if (sessionState.deleting.has(id)) return sessionState.deleting.get(id);
     if (sessionState.deleted.has(id)) return;
     if (busyRef.current && !subscription.current) throw new Error(t("请等待当前操作完成后再删除。"));
     const request = (async () => {
       try {
+        await modelPreferences.flush(id, { requireSaved: false });
         await api.json(`/api/sessions/${encodeURIComponent(id)}/delete`);
         if (scope.current !== sessionState) return;
         sessionState.deleted.add(id);
@@ -225,7 +246,7 @@ export default function useStudio(token, onError, onUnauthorized) {
     })();
     sessionState.deleting.set(id, request);
     return request;
-  }, [api, detach, onError, sessionState]);
+  }, [api, detach, onError, sessionState, modelPreferences]);
   const updateSession = useCallback(async (id, changes) => {
     const session = await api.json(`/api/sessions/${encodeURIComponent(id)}/update`, changes);
     if (scope.current !== sessionState || sessionState.deleted.has(id)) return;
@@ -304,6 +325,8 @@ export default function useStudio(token, onError, onUnauthorized) {
     onError("");
     try {
       let id = currentRef.current;
+      await modelPreferences.flush(id);
+      if (version !== epoch.current || controller.signal.aborted) return false;
       if (!id) {
         const session = await api.json("/api/sessions", { Model: body.Model }, { signal: controller.signal });
         if (version !== epoch.current) return false;
@@ -311,6 +334,8 @@ export default function useStudio(token, onError, onUnauthorized) {
         currentRef.current = id;
         setCurrent(id);
         sessionStorage.setItem("thinkreel-session", id);
+        await modelPreferences.save(id, { Model: body.Model, ModelOverrides: body.ModelOverrides || {} });
+        if (version !== epoch.current || controller.signal.aborted) return false;
       }
       const messageId = body.MessageId || crypto.randomUUID();
       setMessages(values => [...values, { id: body.RequestId, role: "user", text: body.Message, attachments },
@@ -333,7 +358,7 @@ export default function useStudio(token, onError, onUnauthorized) {
     } finally {
       if (version === epoch.current && subscription.current === controller) detach();
     }
-  }, [api, apply, consume, detach, onError]);
+  }, [api, apply, consume, detach, onError, modelPreferences]);
   const action = useCallback(async (Action, TargetId = "", Approved = true, Feedback = "", EpisodeNumbers = [], options = {}) => {
     if (busyRef.current || !currentRef.current) return { ok: false, error: t("请等待当前操作完成后再保存。") };
     busyRef.current = true;
@@ -347,6 +372,7 @@ export default function useStudio(token, onError, onUnauthorized) {
     uncertainActions.current.set(signature, requestId);
     try {
       const id = currentRef.current;
+      await modelPreferences.flush(id);
       const result = await api.json(`/api/sessions/${id}/actions`, {
         Action, TargetId, Approved, Feedback, EpisodeNumbers, ...options, RequestId: requestId,
       });
@@ -366,7 +392,7 @@ export default function useStudio(token, onError, onUnauthorized) {
       return { ok: false, error: error.message };
     }
     finally { busyRef.current = false; setBusy(false); setPendingAction(null); }
-  }, [api, apply, listSessions, onError, snapshot?.project]);
+  }, [api, apply, listSessions, onError, snapshot?.project, modelPreferences]);
   const updateNarration = useCallback(async (projectId, number, shotId, narration) => {
     if (busyRef.current || !currentRef.current) return { ok: false, error: t("请等待当前操作完成") };
     busyRef.current = true;
@@ -393,6 +419,7 @@ export default function useStudio(token, onError, onUnauthorized) {
     setBusy(true);
     const id = currentRef.current;
     try {
+      await modelPreferences.flush(id);
       const path = `/api/projects/${encodeURIComponent(projectId)}/episodes/${number}/shots/${encodeURIComponent(shotId)}/${operation}`;
       const result = await api.json(path, body, key ? { headers: { "Idempotency-Key": key } } : {});
       const data = await api.json(`/api/sessions/${id}`);
@@ -402,7 +429,7 @@ export default function useStudio(token, onError, onUnauthorized) {
       busyRef.current = false;
       setBusy(false);
     }
-  }, [api, apply]);
+  }, [api, apply, modelPreferences]);
   const switchProject = useCallback(async projectId => {
     if (busyRef.current || !currentRef.current || projectId === snapshot?.project?.id) return;
     const id = currentRef.current, version = ++epoch.current;
@@ -412,6 +439,7 @@ export default function useStudio(token, onError, onUnauthorized) {
     setActionFeedback(null);
     onError("");
     try {
+      await modelPreferences.flush(id, { requireSaved: false });
       const data = await api.json(`/api/sessions/${id}/projects/switch`, { ProjectId: projectId });
       if (version !== epoch.current || currentRef.current !== id) return;
       applySnapshot(data);
@@ -425,7 +453,7 @@ export default function useStudio(token, onError, onUnauthorized) {
         setProgress("");
       }
     }
-  }, [api, applySnapshot, listSessions, onError, snapshot?.project?.id]);
+  }, [api, applySnapshot, listSessions, onError, snapshot?.project?.id, modelPreferences]);
   return { api, ...catalog, skills, sessions, snapshot, messages, current, busy, progress, open, newChat, send,
-    action, updateNarration, recoverShot, switchProject, pendingAction, actionFeedback, deleteSession, updateSession };
+    action, updateNarration, recoverShot, switchProject, pendingAction, actionFeedback, deleteSession, updateSession, saveModels };
 }

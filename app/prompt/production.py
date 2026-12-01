@@ -11,6 +11,7 @@ from typing import Literal
 
 from app.domain import Schema
 from app.domain.entities import SpeechBeat
+from app.domain.commands import Cue
 from app.domain.narration import narration_budget, voice_window
 from pydantic import AliasChoices, ConfigDict, Field, field_validator, model_validator
 from app.prompt.loader import render as render_template
@@ -33,6 +34,13 @@ CAPABILITY_REPAIR_GUIDANCE = (
     "反馈中的 fields/expected/actual 指出被拒绝的修改；当前分镜保留上一版有效内容，\n"
     "按反馈一次修正全部冲突，不重复已被拒绝的修改。\n")
 
+SUBTITLE_GUIDANCE = (
+    "\n\n字幕与声音分别规划：后期画面文字写入 subtitle_cues，每项只含 text/start/end，"
+    "时间须有序、不重叠且位于镜内；这些文字不发声，也不交给视频模型绘制。"
+    "纯字幕、无旁白镜头保持 narration 为空、speech_plan=[]、speech_beats=[]。"
+    "speech_beats 仅用于同步真实旁白，片段须完整拼回 narration 原文。"
+    "不得为通过声音校验而丢弃字幕，或把字幕改成旁白。\n")
+
 
 def genre_guidance():
     return "\n\n" + render_template("production/genres.md")
@@ -49,6 +57,8 @@ def render(name, **values):
     result = result + guidance if guidance and guidance not in result else result
     if name == "production/creative_review.md":
         result += REVIEW_CONCISE_GUIDANCE
+    if name in {"production/storyboard.md", "production/storyboard_speech_repair.md"}:
+        result += SUBTITLE_GUIDANCE
     return result
 
 
@@ -59,6 +69,8 @@ def legacy_prompt_variants(prompt, schema):
     request identities.
     """
     variants = [prompt, prompt.replace(genre_guidance(), "")]
+    if schema.__name__ == "ShotPlan":
+        variants.extend(value.replace(SUBTITLE_GUIDANCE, "") for value in variants[:])
     if schema is NarrationRevision and "上一版具体反馈：无。" in prompt:
         legacy = re.sub(r"^当前配音实测：.*\n上一版具体反馈：.*\n", "", prompt, flags=re.MULTILINE)
         legacy = re.sub(r"(可用时长：\d+)\.0( 秒)", r"\1\2", legacy)
@@ -71,6 +83,12 @@ def legacy_prompt_variants(prompt, schema):
             "保持每镜原生台词原文、说话人物、顺序及声音方案，不跨镜头移动已确认台词，",
             "保持原生台词原文、说话人物、顺序及声音方案；必要时跨相邻镜头分配台词，")
             for value in variants[:])
+    # New optional caption metadata must not invalidate paid requests for
+    # existing shots which have no authored captions.
+    variants.extend(re.sub(r', ?"subtitle_cues": ?\[\]', "", value) for value in variants[:])
+    # A new environment-audio option must not lose the identity of older paid
+    # text requests; actual video submission still rechecks the current settings.
+    variants.extend(re.sub(r', ?"ambient_audio": ?(?:true|false)', "", value) for value in variants[:])
     return list(dict.fromkeys(variants))
 
 
@@ -81,12 +99,21 @@ class Summary(Schema):
     timeline: list[str]
 
 
+class CutConflict(Schema):
+    earlier_shot_id: str
+    later_shot_id: str
+    earlier_quote: str = Field(min_length=4, max_length=220)
+    later_quote: str = Field(min_length=4, max_length=220)
+    kind: Literal["fact_reversal", "presentation_change", "omitted_transition", "uncertain"] = "uncertain"
+
+
 class CreativeIssue(Schema):
     severity: Literal["blocker", "major", "minor"]
     category: Literal["editorial", "timing", "identity", "execution", "continuity"] = "editorial"
     location: str = Field(min_length=1, max_length=160)
     evidence: str = Field(min_length=1, max_length=500)
     fix: str = Field(min_length=1, max_length=500)
+    cut_conflict: CutConflict | None = None
 
     @field_validator("category", mode="before")
     @classmethod
@@ -197,6 +224,7 @@ class ShotVisualPatch(Schema):
     beat: str | None = Field(default=None, min_length=1)
     sound: str | None = None
     speech_beats: list[SpeechBeat] | None = Field(default=None, max_length=200)
+    subtitle_cues: list[Cue] | None = Field(default=None, max_length=200)
     asset_ids: list[str] | None = Field(default=None, min_length=1)
     asset_variants: dict[str, int] | None = None
 
@@ -216,6 +244,7 @@ def context(project):
         "shot_seconds": project.brief.shot_seconds,
         "ratio": project.brief.ratio, "resolution": project.brief.resolution,
         "voiceover": project.brief.voiceover, "native_audio": project.brief.native_audio,
+        "ambient_audio": project.brief.delivery.ambient_audio,
         "creative_direction": {"title": selected.title, "rationale": selected.rationale} if selected else None,
     }, ensure_ascii=False)
 
@@ -295,13 +324,18 @@ def narration_revision_prompt(project, episode, shot, target_seconds=None, *, fe
 
 
 def execution_prompt(project, episode, context_episode=None):
+    from app.server.service.storyboard_capability_service import camera_image_text, image_instruction_text
+
     neighbors = {s.order: s for s in (context_episode or episode).shots}
     def boundary(order):
         shot = neighbors.get(order)
         return shot.model_dump(include={"order", "visual", "camera", "start_state", "end_state", "continuity",
                                         "beat", "narration", "asset_ids"}) if shot else None
-    shots = json.dumps([{'shot_id': s.id, 'duration': s.duration, 'visual': s.visual, 'camera': s.camera,
-                     'start_state': s.start_state, 'end_state': s.end_state, 'continuity': s.continuity,
+    shots = json.dumps([{'shot_id': s.id, 'duration': s.duration,
+                     'visual': image_instruction_text(s.visual, project.assets),
+                     'camera': camera_image_text(s, project.assets),
+                     'start_state': image_instruction_text(s.start_state, project.assets),
+                     'end_state': image_instruction_text(s.end_state, project.assets), 'continuity': s.continuity,
                      'previous_shot': boundary(s.order - 1), 'next_shot': boundary(s.order + 1),
                      'beat': s.beat, 'sound': s.sound, 'narration': s.narration,
                      'speech_plan': [line.model_dump() for line in s.speech_plan] if s.speech_plan is not None else None,

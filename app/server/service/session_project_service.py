@@ -64,10 +64,10 @@ class SessionProjectService:
         if project_id not in {project["id"] for project in projects}:
             raise ValueError("只能切换到当前会话中的项目，请先查看项目列表")
         project = await run_io(self.service.project, project_id)
-        # Sync composer defaults to the chosen project; avoid applying the abandoned project's voice.
+        # Restore project specifications while retaining the conversation's explicit model preferences.
         brief = project.brief
         options = {key: getattr(brief, key) for key in (
-            "model_overrides", "resolution", "shot_seconds", "ratio", "image_size", "voice_id",
+            "resolution", "shot_seconds", "ratio", "image_size", "voice_id",
             "native_audio", "voiceover", "content_language")}
         await self.sessions.update_session(session_id, project_id=project_id,
                                            require_idle=require_idle,

@@ -75,7 +75,7 @@ class ProductionStore:
                     "artifacts", "production_notes") if collection == "projects" else ()
         self.repository.delete_metadata(collection, id, expected, children=children)
 
-    def commit(self, writes):
+    def commit(self, writes, *, expected_reads=()):
         prepared, records, project_writes = [], [], []
         for collection, body, expected in writes:
             body = dict(body)
@@ -120,6 +120,11 @@ class ProductionStore:
                 prepared.append(("index_outbox", task, None))
                 records.extend(blobs)
         with self.metadata.connect() as db:
+            for collection, id, revision in expected_reads:
+                row = self.metadata.get(collection, id, db=db, lock=True)
+                if row["revision"] != revision:
+                    from app.storage.errors import Conflict
+                    raise Conflict("源文档已被修改，请刷新后重试")
             self.contents.blobs.register(db, records)
             for project, expected in project_writes:
                 self.projects.write(db, project, expected)

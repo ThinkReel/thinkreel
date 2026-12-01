@@ -19,6 +19,8 @@ from app.domain.narration import (
 from app.prompt import production as prompts
 from app.server.service.async_io import run_io
 from app.server.service.storyboard_capability_service import ReferenceCapabilityError
+from app.server.service.video_recovery_service import REFERENCE_REPLACEMENT_REQUIRED
+from app.utils.public_errors import DEFAULT_MESSAGE, public_error
 
 logger = logging.getLogger(__name__)
 
@@ -295,14 +297,18 @@ class NarrationOperations:
         job = {**job, "_quality_structural_repair": True}
         for number in numbers:
             episode = self.episode(project, number)
-            self.require_quality_text_results(
-                project, episode, [s for s in episode.shots if not s.clip and not s.remote])
             self.require_narration_text_results(project, episode, episode.shots)
+            targets = [s for s in episode.shots if not s.clip and not s.remote]
+            await self.recover_reference_quality_patch(project, episode, targets, job)
+            self.require_quality_text_results(project, episode, targets)
+        batch_done = []
         for number in numbers:
             episode = self.episode(project, number)
-            needs_preflight_repair = any(s.preflight.get("status") == "blocked"
-                                        and s.preflight.get("issues") for s in episode.shots)
             targets = [s for s in episode.shots if not s.clip and not s.remote]
+            blocked = set(await self.check_preflight_references(project, episode, targets, job))
+            targets = [s for s in targets if s.id not in blocked]
+            needs_preflight_repair = any(s.preflight.get("status") == "blocked"
+                                         and s.preflight.get("issues") for s in targets)
             try:
                 self.validate_storyboard_capabilities(project, targets)
             except ReferenceCapabilityError:
@@ -318,22 +324,24 @@ class NarrationOperations:
                     await self.audit_native_dialogue(project, shot)
                     if previous != shot.dialogue_check:
                         episode.output = {}
-            for shot in episode.shots:
-                if not shot.clip and not shot.remote and shot.request:
+            for shot in targets:
+                if shot.request:
                     await self.prepare_shot_video_model(project, shot, job)
             await run_io(self.save, project)
             if needs_preflight_repair:
-                await self.optimize_episode_preflight(project, episode, job)
+                await self.optimize_episode_preflight(project, episode, job, shot_ids=[s.id for s in targets])
+                batch_done.append(number)
             else:
                 await self.repair_narration_timing(project, episode, targets, job)
                 self.require_narration_repairs_ready(targets)
-                for shot in episode.shots:
+                for shot in targets:
                     if shot.preflight.get("status") == "blocked":
                         shot.preflight = {}
-                episode.preflight = {}
+                if not blocked:
+                    episode.preflight = {}
                 await run_io(self.save, project)
         await self.execute({**job, "stage": "auto", "episode_numbers": numbers,
-                            "_quality_batch_done": numbers})
+                            "_quality_batch_done": batch_done})
         latest = await run_io(self.project, project.id)
         self.require_quality_recovery_finished(latest, job, numbers)
 
@@ -343,29 +351,33 @@ class NarrationOperations:
         Requeue unconverged work automatically; fail explicitly at the limit rather than claiming
         production is complete.
         """
-        from app.domain.errors import Pending
-        pending = []
+        pending, reference_blocked = False, False
+        errors = []
         for number in numbers:
             episode = self.episode(project, number)
             state = episode.storyboard_draft.get("quality_optimization", {})
-            targets = [s for s in episode.shots if not shot_ids or s.id in shot_ids]
-            if (state.get("status") == "needs_edit"
-                    and self.quality_convergence_state(project, episode, state).get("input_key")
-                    == state.get("convergence", {}).get("input_key")
-                    and any(not s.clip and not s.remote and s.preflight.get("status") == "blocked"
-                            for s in targets)):
-                raise ValueError(self.quality_pause_message(state))
-            if not any(not s.clip and not s.remote and s.preflight.get("status") == "blocked"
-                       for s in targets):
-                continue
-            if state.get("status") == "paused" and state.get("job_id") == job["id"]:
+            blocked = [s for s in episode.shots if (not shot_ids or s.id in shot_ids)
+                       and not s.clip and not s.remote and s.preflight.get("status") == "blocked"]
+            reference_blocked |= any(s.preflight.get("reference_block") for s in blocked)
+            targets = [s for s in blocked if not s.preflight.get("reference_block")]
+            stalled = self.quality_stalled_shot_ids(project, episode)
+            if any(s.id in stalled for s in targets):
+                errors.append(self.quality_pause_message(state))
+            elif targets and state.get("status") == "paused" and state.get("job_id") == job["id"]:
                 if state.get("rounds", 0) >= self.QUALITY_REPAIR_TOTAL_ROUNDS:
-                    raise ValueError("自动优化达到本任务轮数上限，未通过的镜头和修复依据已保存；任务尚未完成")
-                if not any(s.preflight.get("technical_issues") for s in targets):
-                    raise ValueError("配音或素材状态尚未满足制作条件；任务尚未完成，现有结果已保留")
-                pending.append(number)
+                    errors.append("自动优化达到本任务轮数上限，未通过的镜头和修复依据已保存；任务尚未完成")
+                elif any(s.preflight.get("technical_issues") for s in targets):
+                    pending = True
+                else:
+                    messages = (public_error(issue) for s in targets for issue in s.preflight.get("issues", []))
+                    errors.append(next((message for message in messages if message != DEFAULT_MESSAGE),
+                                       "生成前问题尚未解决"))
         if pending:
             raise Pending("自动优化正在继续，修复进度已保存，无需再次点击")
+        if reference_blocked:
+            raise ValueError(REFERENCE_REPLACEMENT_REQUIRED)
+        if errors:
+            raise ValueError(errors[0])
 
     def voice_fingerprint(self, project, shot):
         model_id, spec = self.narration_spec(project.brief)

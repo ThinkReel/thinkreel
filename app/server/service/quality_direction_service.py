@@ -13,6 +13,25 @@ import re
 
 class QualityDirectionOperations:
     @staticmethod
+    def normalize_quality_patch_directions(result, allowed, directions):
+        """Repair routing metadata using authoritative scopes, without editing patch content.
+
+        Direction IDs identify review scopes, not proof that an issue is solved.
+        Every applicable direction still needs independent review after the full
+        candidate passes plan, reference, speech and continuity validation.
+        """
+        if not directions:
+            return result
+        patches = []
+        for patch in result.patches:
+            applicable = [d["direction_id"] for d in directions
+                          if patch.shot_id in d["editable_shot_ids"]]
+            if patch.shot_id in allowed and applicable:
+                patch = patch.model_copy(update={"direction_ids": applicable})
+            patches.append(patch)
+        return result.model_copy(update={"patches": patches})
+
+    @staticmethod
     def quality_direction_instruction(direction):
         contract = (
             "修改权限优先于具体建议：只修改 editable_shot_ids，其他镜头和现有旁白、"
@@ -32,9 +51,7 @@ class QualityDirectionOperations:
         return contract + "具体修改要求：" + "；".join(direction["requested_fixes"])
 
     @staticmethod
-    def quality_issue_shot_ids(episode, issue, eligible_ids=None):
-        eligible_ids = set(eligible_ids) if eligible_ids is not None else {s.id for s in episode.shots}
-        location = issue.get("location", "")
+    def quality_location_shot_ids(episode, location):
         prefix = r"(?:shot[_\s]*|镜头\s*|镜\s*)"
         orders = {int(value) for value in re.findall(prefix + r"(\d+)", location, flags=re.IGNORECASE)}
         for start, end in re.findall(
@@ -42,17 +59,57 @@ class QualityDirectionOperations:
                 location, flags=re.IGNORECASE):
             lower, upper = sorted((int(start), int(end)))
             orders.update(s.order for s in episode.shots if lower <= s.order <= upper)
-        matched = {s.id for s in episode.shots if s.order in orders or re.search(
-            r"(?<![\w])" + re.escape(s.id) + r"(?![\w])", location)}
+        return {s.id for s in episode.shots if s.order in orders or re.search(
+            r"(?<![A-Za-z0-9_])" + re.escape(s.id) + r"(?![A-Za-z0-9_])", location)}
+
+    def quality_issue_shot_ids(self, episode, issue, eligible_ids=None):
+        eligible_ids = set(eligible_ids) if eligible_ids is not None else {s.id for s in episode.shots}
+        matched = self.quality_location_shot_ids(episode, issue.get("location", ""))
+        if (conflict := issue.get("cut_conflict")) and issue.get("category") == "continuity":
+            endpoints = {conflict.get("earlier_shot_id"), conflict.get("later_shot_id")}
+            if any({a.id, b.id} == endpoints for a, b in zip(episode.shots, episode.shots[1:], strict=False)):
+                matched = endpoints
         # Unknown locations retain the full scope. A known frozen shot does not
         # make every editable shot responsible for an isolated issue in that shot.
         return matched & eligible_ids if matched else eligible_ids
+
+    def blocking_structural_issue(self, episode, issue):
+        if issue.get("category") != "continuity":
+            return True
+        matched = self.quality_location_shot_ids(episode, issue.get("location", ""))
+        conflict = issue.get("cut_conflict") or {}
+        if conflict:
+            matched.update((conflict.get("earlier_shot_id"), conflict.get("later_shot_id")))
+        elif len(matched) == 1:
+            # A reviewer may put only the editable endpoint in location.
+            matched.update(self.quality_location_shot_ids(episode, issue.get("evidence", "")))
+        pairs = [(earlier, later) for earlier, later in zip(episode.shots, episode.shots[1:], strict=False)
+                 if {earlier.id, later.id} <= matched]
+        if not pairs:
+            return not conflict
+        # Two accurate quotes can still describe compatible shots. Require a
+        # diagnosed reversal of the same story fact, not a framing change.
+        if not conflict:
+            return all(later.continuity == "continue" for _, later in pairs)
+        for earlier, later in pairs:
+            if (earlier.id, later.id) != (conflict.get("earlier_shot_id"), conflict.get("later_shot_id")):
+                continue
+            if later.continuity == "continue":
+                return True
+            first, second = (conflict.get(key, "").strip() for key in ("earlier_quote", "later_quote"))
+            if (conflict.get("kind") == "fact_reversal"
+                    and first and second and first != second and first in earlier.end_state
+                    and second in later.start_state):
+                return True
+        return False
 
     def build_quality_directions(self, episode, issues, eligible_ids):
         eligible_ids = set(eligible_ids)
         directions = []
         seen = {}
         for issue in issues:
+            if not self.blocking_structural_issue(episode, issue):
+                continue
             targets = self.quality_issue_shot_ids(episode, issue)
             fixes = issue.get("requested_fixes") or [issue.get("fix", "修复当前明确的技术冲突")]
             evidences = issue.get("evidences") or [issue.get("evidence", "")]
@@ -62,7 +119,7 @@ class QualityDirectionOperations:
             speech_sync = speech_sync and not any(
                 line.source == "native" for shot in episode.shots if shot.id in targets
                 for line in (shot.speech_plan or []))
-            goal = re.sub(r"\s+", "", instruction)
+            goal = re.sub(r'[\s“”"。；;，、]+', "", instruction)
             if speech_sync:
                 goal = "voiceover_visual_sync"
             elif issue.get("category") == "continuity":
@@ -71,22 +128,12 @@ class QualityDirectionOperations:
             identity = {"category": issue.get("category", ""), "shots": sorted(targets), "goal": goal}
             key = "direction_" + hashlib.sha256(
                 json.dumps(identity, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:20]
-            if key in seen:
-                existing = seen[key]
-                existing["requested_fixes"] = list(dict.fromkeys(existing["requested_fixes"] + fixes))
-                existing["evidences"] = list(dict.fromkeys(existing["evidences"] + evidences))
-                existing["evidence"] = "；".join(filter(None, existing["evidences"]))
-                existing["instruction"] = self.quality_direction_instruction(existing)
-                feedback = issue.get("direction_feedback", "")
-                if feedback and feedback not in seen[key]["feedback"]:
-                    seen[key]["feedback"] = "；".join(filter(None, [seen[key]["feedback"], feedback]))
-                continue
             neighbors = set(targets)
             for index, shot in enumerate(episode.shots):
                 if shot.id in targets:
                     neighbors.update(s.id for s in episode.shots[max(0, index - 1):index + 2])
             editable = targets & eligible_ids
-            if issue.get("category") == "continuity" or not editable:
+            if not issue.get("cut_conflict") and (issue.get("category") == "continuity" or not editable):
                 editable = neighbors & eligible_ids
             # Any edit to an endpoint can affect a continuing neighbor, even when
             # the review labels the original issue as timing or execution.
@@ -98,6 +145,47 @@ class QualityDirectionOperations:
                         editable.update({previous.id, shot.id} & eligible_ids)
                 if editable == previous_editable:
                     break
+            original_fixes = issue.get("original_requested_fixes", fixes)
+            requested = self.quality_location_shot_ids(episode, "；".join(original_fixes))
+            scope_corrected = bool(requested - eligible_ids and editable)
+            boundary_contract = []
+            if scope_corrected:
+                for previous, shot in zip(episode.shots, episode.shots[1:], strict=False):
+                    if previous.id in editable and shot.id not in eligible_ids:
+                        boundary_contract.append({
+                            "editable_shot_id": previous.id, "editable_endpoint": "end_state",
+                            "fixed_shot_id": shot.id, "fixed_endpoint": "start_state",
+                            "fixed_state": shot.start_state, "fixed_visual": shot.visual,
+                            "fixed_camera": shot.camera, "continuity": shot.continuity})
+                    elif shot.id in editable and previous.id not in eligible_ids:
+                        boundary_contract.append({
+                            "editable_shot_id": shot.id, "editable_endpoint": "start_state",
+                            "fixed_shot_id": previous.id, "fixed_endpoint": "end_state",
+                            "fixed_state": previous.end_state, "fixed_visual": previous.visual,
+                            "fixed_camera": previous.camera, "continuity": shot.continuity})
+                fixes = [
+                    "原建议要求修改已提交镜头，无法执行，不能照抄。仅调整可修改镜头 "
+                    + "、".join(sorted(editable))
+                    + " 的画面、运镜与起止状态，解决 evidence 中的真实边界冲突；"
+                    "以 fixed_boundary_contract 的原值为边界，保留固定端的事实与剧情结果。"
+                    "普通 cut 可改变景别和可见性，也可省略有依据的中间动作；"
+                    "固定镜头内部的重复措辞仅作为存档建议，不要求本轮修改。"]
+            if key in seen:
+                existing = seen[key]
+                existing["original_requested_fixes"] = list(dict.fromkeys(
+                    existing["original_requested_fixes"] + original_fixes))
+                if scope_corrected and not existing["scope_corrected"]:
+                    existing.update(scope_corrected=True, fixed_boundary_contract=boundary_contract,
+                                    requested_fixes=fixes, feedback="")
+                elif scope_corrected == existing["scope_corrected"]:
+                    existing["requested_fixes"] = list(dict.fromkeys(existing["requested_fixes"] + fixes))
+                existing["evidences"] = list(dict.fromkeys(existing["evidences"] + evidences))
+                existing["evidence"] = "；".join(filter(None, existing["evidences"]))
+                existing["instruction"] = self.quality_direction_instruction(existing)
+                feedback = issue.get("direction_feedback", "")
+                if not existing["scope_corrected"] and feedback and feedback not in existing["feedback"]:
+                    existing["feedback"] = "；".join(filter(None, [existing["feedback"], feedback]))
+                continue
             directions.append({
                 "direction_id": key, "category": issue.get("category", "execution"),
                 "location": issue.get("location", ""), "evidence": issue.get("evidence", ""),
@@ -107,7 +195,13 @@ class QualityDirectionOperations:
                 "target_shot_ids": [s.id for s in episode.shots if s.id in targets],
                 "context_shot_ids": [s.id for s in episode.shots if s.id in neighbors],
                 "editable_shot_ids": [s.id for s in episode.shots if s.id in editable],
-                "feedback": issue.get("direction_feedback", ""), "applied_changes": {},
+                "feedback": ("旧复查要求修改固定端，已按当前权限重新编译；请只复查可修改端与固定边界是否兼容。"
+                             if scope_corrected else issue.get("direction_feedback", "")),
+                "scope_corrected": scope_corrected,
+                "original_requested_fixes": original_fixes,
+                "fixed_boundary_contract": boundary_contract,
+                "applied_changes": {},
+                **({"cut_conflict": issue["cut_conflict"]} if issue.get("cut_conflict") else {}),
             })
             seen[key] = directions[-1]
             directions[-1]["instruction"] = self.quality_direction_instruction(directions[-1])
@@ -123,8 +217,8 @@ class QualityDirectionOperations:
             # rechecks.
             for old in directions:
                 single = self.build_quality_directions(episode, [
-                    {**old, "fix": old.get("instruction", "")}], eligible_ids)[0]
-                if single["direction_id"] == direction["direction_id"]:
+                    {**old, "fix": old.get("instruction", "")}], eligible_ids)
+                if single and single[0]["direction_id"] == direction["direction_id"]:
                     direction["applied_changes"].update(old.get("applied_changes", {}))
         return normalized
 
@@ -155,6 +249,9 @@ class QualityDirectionOperations:
                     "evidence": direction["evidence"], "fix": direction["instruction"],
                     "requested_fixes": direction.get("requested_fixes", [direction["instruction"]]),
                     "evidences": direction.get("evidences", [direction["evidence"]]),
+                    "original_requested_fixes": direction.get("original_requested_fixes",
+                                                             direction.get("requested_fixes", [])),
                     "direction_feedback": reason + ("；复查建议：" + check.fix if check and check.fix else ""),
+                    **({"cut_conflict": direction["cut_conflict"]} if direction.get("cut_conflict") else {}),
                 })
         return results, unresolved

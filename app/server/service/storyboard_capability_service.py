@@ -31,19 +31,138 @@ def character_names(name):
     return [part.strip() for part in re.split(r"[（）()]", name) if part.strip()]
 
 
+def image_instruction_text(text, assets):
+    """Exclude explicit post-production text notes from image execution, retaining the source."""
+    quote = r'(?:「[^」\n]*」|“[^”\n]*”|『[^』\n]*』|"[^"\n]*")'
+    names = [re.escape(name) for asset in assets if asset.kind == "character"
+             for name in character_names(asset.name)]
+    source = ""
+    if names:
+        person = "(?:" + "|".join(sorted(names, key=len, reverse=True)) + ")"
+        count = r"[一二两三四五六七八九十\d]+句"
+        source = (r"(?:" + person + r"(?:的)?(?:台词|原话)(?:" + count + r")?"
+                  r"|" + person + count + r")"
+                  r"(?:与" + person + r"(?:的)?(?:" + count + "|" + quote + r"))?")
+        source = "(?:" + source + r"(?:的)?)?"
+    narration = r"(?:旁白(?:引述)?(?:文本|原文|台词)?(?:的)?)"
+    source = "(?:" + source + "|" + narration + ")" if source else "(?:" + narration + ")?"
+    label = r"(?:双语|中英双语|中文|英文)?字幕"
+    # Require a complete, narrowly defined text annotation. A face/avatar
+    # composited in post, or a real action after this clause, stays visible.
+    boundary = r"(?=\s*(?:[，,。！？!?；;：:\n]|$))"
+    text = re.sub(
+        r"后期\s*(?:分别|只|仅)?(?:叠加|添加|加入)\s*" + source + label
+        + r"(?:\s*" + quote + r")?"
+        + r"(?:[，,]\s*不(?:标|标注|显示)(?:说话人|说话人物|台词说话人))?"
+        + boundary, "", text)
+    text = re.sub(
+        r"(?:画面)?(?:左上角|右上角|左下角|右下角|顶部|底部)?后期"
+        + r"(?:字幕|标题|文字)\s*" + quote + boundary, "", text)
+    if names:
+        text = re.sub(
+            r"(?:不|无需|勿)\s*(?:再|另|另外)?(?:叠加|叠|添加|加入|显示)\s*"
+            + person + r"(?:的)?(?:原话|台词|引述文本)"
+            + r"(?:的?(?:双语|中英双语|中文|英文)?字幕)?"
+            + r"(?:\s*" + quote + r")?" + boundary, "", text)
+    return text
+
+
+def camera_image_text(shot, assets):
+    """Project speech-timed camera instructions into image instructions."""
+    camera = image_instruction_text(shot.camera, assets)
+    names = [name for asset in assets if asset.kind == "character"
+             for name in character_names(asset.name)]
+    # In camera instructions a quoted speech event can be a clock for moving
+    # toward a different subject. It does not describe an image of the speaker.
+    # Remove only that event; other mentions of the speaker remain evidence.
+    for name in names:
+        other_subjects = [re.escape(other) for other in names if other != name]
+        if not other_subjects:
+            continue
+        target = "(?:" + "|".join(other_subjects) + ")"
+        camera = re.sub(
+            re.escape(name) + r"(?:说到|说完|说出|念到|念完)\s*"
+            r"[「“『\"]([^」”』\"\n]+)[」”』\"]\s*时"
+            r"(?=[^，,。！？!?；;\n]{0,30}(?:推近|推向|拉近|切向|移向|对准)\s*" + target + r")",
+            "该时刻", camera)
+        camera = re.sub(
+            r"(?:when|as)\s+" + re.escape(name) + r"\s+(?:says|finishes saying)\s*"
+            r"[\"“]([^\"”\n]+)[\"”]\s*,?"
+            r"(?=[^.?!;\n]{0,50}(?:push(?:es)? toward|move(?:s)? toward|focus(?:es)? on)\s+" + target + r")",
+            "at that moment", camera, flags=re.I)
+    return camera
+
+
 def visible_character_text(shot, assets):
     """视线、画外声音及下一镜准备说明不表示当前出镜。
 
     Gaze, off-screen voices and explicit preparation notes for a later shot are not appearances.
     """
-    visible = "\n".join((shot.visual, shot.camera, shot.start_state, shot.end_state))
+    visible = "\n".join((image_instruction_text(shot.visual, assets), camera_image_text(shot, assets),
+                         image_instruction_text(shot.start_state, assets),
+                         image_instruction_text(shot.end_state, assets)))
+    # Consume only complete sound descriptions, never the rest of a sentence.
+    # A speaker may also enter the frame in the next clause (or in another field).
+    boundary = r"(?=\s*(?:[，,。！？!?；;：:\n]|$))"
+    audio_tail = (r"(?:\s*(?:持续|继续|传来|响起|响着|回荡|响彻|渐弱|渐强|消失|停止|"
+                  r"低沉|清晰|模糊|急促|颤抖|平静|从画外传来|从屏幕外传来|在画外响起))*")
+    # A complete off-screen sound clause may include transmission, timbre,
+    # delivery and quoted words. Mask only its named source. Never consume a
+    # neighbouring clause or hide a body, screen image or visible action.
+    quote = r'(?:「[^」\n]*」|“[^”\n]*”|『[^』\n]*』|"[^"\n]*")'
+    offscreen = r"(?:画外|画外音|画外声音|旁白|off[- ]screen|voice[- ]over)"
+    image_evidence = re.compile(
+        r"入画|出镜|画内|画面|屏幕|身影|人影|剪影|倒影|影像|头像|肖像|照片|"
+        r"轮廓|面孔|面容|面部|脸|嘴|唇|手|脚|腿|肩|身体|站|坐|走|跑|抬|"
+        r"转头|回头|伸|握|扶|抓|"
+        r"\b(?:face|body|hands?|silhouette|portrait|image|reflection|avatar|"
+        r"enters?|walks?|stands?|sits?|on[- ]screen)\b", re.I)
+    sound = r"(?:指令声|说话声|呼喊声|喊声|笑声|呼吸声|声音|画外音|旁白|配音|voice)"
     for asset in assets:
         if asset.kind == "character":
             for name in character_names(asset.name):
+                escaped = re.escape(name)
+                pattern = (
+                    r"(?P<prefix>" + offscreen + r"[^，,。！？!?；;：:\n]{0,40}?)"
+                    + r"(?P<name>" + escaped + r")"
+                    + r"(?P<description>[^，,。！？!?；;：:「“『\"\n]{0,60}?"
+                    + sound + r"[^，,。！？!?；;：:「“『\"\n]{0,30}(?:\s*[：:]?\s*" + quote + r")?)"
+                    + boundary)
+
+                def mask_sound_source(match):
+                    description = re.sub(quote, "", match["description"])
+                    if image_evidence.search(match["prefix"] + description):
+                        return match[0]
+                    return match["prefix"] + description
+
+                visible = re.sub(pattern, mask_sound_source, visible, flags=re.I)
+                # Ownership of a detached prop is not an image of its owner.
+                # Body parts and portraits remain evidence of an appearance.
+                visible = re.sub(
+                    r"(?P<prefix>)(?P<name>" + escaped + r")"
+                    + r"(?P<description>的(?:安全帽|对讲机|记录仪|耳机|文件|笔记本)"
+                    + r"[^，,。！？!?；;：:\n]{0,40})" + boundary,
+                    mask_sound_source, visible)
                 visible = re.sub(r"[（(]\s*" + re.escape(name) + r"方向\s*[）)]", "", visible)
                 visible = re.sub(
-                    r"画外(?:传来|响起)\s*" + re.escape(name) + r"(?:的)?(?:声音|说话声|喊声|笑声)",
+                    escaped + r"\s*(?:的)?(?:(?:低沉|清晰|模糊|急促|颤抖|平静)(?:的)?)?"
+                    + r"(?:声音|说话声|喊声|笑声|旁白|画外音|配音)"
+                    + audio_tail + boundary,
                     "", visible)
+                visible = re.sub(
+                    escaped + r"\s*(?:在|从)画外(?:继续|持续)?(?:说话|说着|喊话|发声)"
+                    + audio_tail + boundary, "", visible)
+                visible = re.sub(
+                    r"(?:画外音|画外声音|旁白|声音)\s*(?:来自|由)\s*" + escaped
+                    + r"(?:提供|说出)?" + audio_tail + boundary, "", visible)
+                visible = re.sub(
+                    escaped + r"(?:['’]s)?\s+(?:voice(?:[- ]over)?|off[- ]screen voice)"
+                    + r"(?:\s+(?:continues|persists|echoes|fades|is heard|off[- ]screen))*"
+                    + boundary, "", visible, flags=re.I)
+                visible = re.sub(
+                    r"(?:off[- ]screen voice|voice[- ]over)\s+(?:of|from|by)\s+" + escaped
+                    + r"(?:\s+(?:continues|persists|echoes|fades))*" + boundary,
+                    "", visible, flags=re.I)
                 # Mask only the name within a bounded editorial purpose clause. Do not remove
                 # the whole sentence: a later clause may show this same character on screen.
                 # “为下一镜老周连线留出基准” describes a future shot, not another subject
@@ -82,6 +201,24 @@ def redundant_character_references(project, before, after):
 
 
 class StoryboardCapabilityOperations:
+    def complete_character_bindings(self, project, shot):
+        """Fill unambiguous approved references only when the resulting request is supported."""
+        if shot.remote or shot.clip:
+            return shot
+        visible = visible_character_text(shot, project.assets)
+        missing = [a for a in project.assets if a.kind == "character"
+                   and a.id not in shot.asset_ids
+                   and any(name in visible for name in character_names(a.name))]
+        if not missing or any(not a.approved or a.reference.get("status") != "ready" for a in missing):
+            return shot
+        candidate = shot.model_copy(deep=True)
+        candidate.asset_ids = [*shot.asset_ids, *(a.id for a in missing)]
+        try:
+            self.choose_shot_video_model(project, candidate)
+        except ValueError:
+            return shot
+        return candidate
+
     def cached_capability_repair(self, project, episode, original, shot_ids):
         """Reuse a completed repair of this exact shot batch after validating all current guards."""
         model_id, spec = self.settings.choose("text", project.brief)
@@ -153,7 +290,13 @@ class StoryboardCapabilityOperations:
         return issues
 
     def choose_shot_video_model(self, project, shot, preferred=None):
-        preferred = preferred or shot.request.get("_model_id")
+        if shot.clip or (shot.remote and shot.remote.get("status") != "failed"):
+            original = shot.remote.get("model_id") or shot.request.get("_model_id")
+            if original:
+                if original not in self.settings.models:
+                    raise ValueError("原视频模型配置已移除，无法查询原任务")
+                return original, self.settings.models[original]
+        preferred = project.brief.model_overrides.get("video") or preferred or shot.request.get("_model_id")
         models = self.settings.video_adaptations(project.brief, preferred, duration=shot.duration)
         characters = sum(self.asset(project, aid).kind == "character" for aid in shot.asset_ids)
         if not shot.asset_ids:
@@ -162,8 +305,24 @@ class StoryboardCapabilityOperations:
         missing = [a.name for a in project.assets if a.kind == "character"
                    and a.id not in shot.asset_ids and any(name in visible for name in character_names(a.name))]
         if missing:
+            compatible = [spec for _, spec in models
+                          if shot.duration in spec.durations and project.brief.ratio in spec.aspect_ratios
+                          and project.brief.resolution in spec.resolutions
+                          and (not project.brief.native_audio or spec.native_audio)]
+            capacity = max((self.settings.reference_capacity(spec) for spec in compatible), default=0)
+            fields = [field for field in ("visual", "camera", "start_state", "end_state")
+                      if any(name in getattr(shot, field)
+                             for asset in project.assets if asset.name in missing
+                             for name in character_names(asset.name))]
+            required = characters + len(missing)
             raise ReferenceCapabilityError(f"镜头 {shot.order} 画面出现未绑定的人物："
-                                           + "、".join(missing) + "；不能只删除人物参考而保留原多人画面")
+                                           + "、".join(missing) + "；不能只删除人物参考而保留原多人画面。"
+                                           + f"冲突字段：{'、'.join(fields)}；当前绑定 {characters} 个人物，"
+                                           + f"补全后需 {required} 个人物参考；兼容 {shot.duration} 秒、"
+                                           + f"{project.brief.resolution}、{project.brief.ratio} 的模型"
+                                           + f"最多支持 {capacity} 个人物参考。"
+                                           + ("须改为现有参考可支持的单主体拍法，其他人物的手、脸或屏幕影像也算出镜。"
+                                              if required > capacity else "须补全已确认的人物参考。"))
         _, primary = models[0]
         if project.brief.native_audio and not primary.native_audio:
             raise ValueError("原生对白要求视频模型支持原生声音")
@@ -227,6 +386,15 @@ class StoryboardCapabilityOperations:
                 constraints=json.dumps(self.settings.storyboard_video_constraints(project.brief), ensure_ascii=False),
                 content=result.model_dump_json(), issues=json.dumps(issues, ensure_ascii=False))
             revised = await self.text(project, prompt, ShotPlan, result.model_dump())
+            def effective_content(plan):
+                value = plan.model_dump()
+                for shot in value["shots"]:
+                    shot["asset_ids"] = sorted(shot["asset_ids"])
+                return value
+
+            if effective_content(revised) == effective_content(result):
+                raise ValueError("分镜模型能力自动调整未产生有效修改，已停止重复请求，原分镜已保留："
+                                 + issues[0]["reason"])
             feedback = self.capability_repair_issues(project, original, revised, shot_ids)
             if feedback:
                 continue
@@ -246,12 +414,24 @@ class StoryboardCapabilityOperations:
 
         Recover old unsubmitted prompt requests without changing produced shots or calling providers.
         """
-        preferred = shot.request["_model_id"]
+        preferred = shot.request.get("_model_id")
         model_id, spec = self.choose_shot_video_model(project, shot, preferred)
-        if model_id != preferred:
-            await run_io(self.checkpoint, job, f"镜头 {shot.order}：参考容量自动适配 "
-                         f"{preferred} → {model_id}，单价不增加")
+        if shot.clip or (shot.remote and shot.remote.get("status") != "failed"):
+            return model_id, spec
+        stale = (model_id != preferred or shot.request.get("model") != spec.model
+                 or shot.request.get("_generation_settings") != {
+                     "duration": shot.duration, "resolution": project.brief.resolution,
+                     "ratio": project.brief.ratio, "native_audio": project.brief.native_audio,
+                     "ambient_audio": project.brief.delivery.ambient_audio})
+        if stale:
+            if job:
+                await run_io(self.checkpoint, job, f"镜头 {shot.order}：按当前选择重新准备视频请求 "
+                             f"{preferred or '未指定'} → {model_id}"
+                             + ("，同供应商适配，单价不增加" if not project.brief.model_overrides.get("video")
+                                and model_id != preferred else ""))
             request = await self.build_shot_video(project, shot, model_id=model_id)
+            if shot.remote and preferred:
+                shot.remote.setdefault("model_id", preferred)
             shot.request = {**request, "_model_id": model_id}
             shot.preflight = {}
             await run_io(self.save, project)
@@ -303,6 +483,9 @@ class StoryboardCapabilityOperations:
                     setattr(shot, field, getattr(replacement, field))
             await run_io(self.save, project)
         missing = [s for s in targets if not s.request and not s.remote and not s.clip]
+        await self.restore_video_requests(project, missing)
+        missing = [s for s in missing if not s.request]
+        from app.server.service.speech_beat_service import canonical_video_prompt
         while missing:
             current = missing[:20]
             await run_io(self.checkpoint, job, f"第 {episode.script.number} 集：正在重新准备镜头 "
@@ -311,7 +494,6 @@ class StoryboardCapabilityOperations:
             mock = {"prompts": [{"shot_id": s.id, "prompt": f"{s.visual}，{s.camera}，{project.brief.style}"}
                                 for s in current]}
             if job.get("_quality_structural_repair"):
-                from app.server.service.speech_beat_service import canonical_video_prompt
                 result = prompts.PromptResult(prompts=[
                     prompts.PromptItem(shot_id=s.id, prompt=canonical_video_prompt(project, s)) for s in current])
             else:
@@ -329,3 +511,20 @@ class StoryboardCapabilityOperations:
                 shot.request = {**request, "_model_id": model_id}
             await run_io(self.save, project)
             missing = missing[20:]
+
+    async def restore_video_requests(self, project, shots):
+        """Compile saved deterministic execution drafts without another paid text request."""
+        from app.server.service.speech_beat_service import canonical_video_prompt
+
+        changed = False
+        for shot in shots:
+            if shot.request or shot.remote or shot.clip or not shot.video_prompt:
+                continue
+            if shot.video_prompt != canonical_video_prompt(project, shot):
+                continue
+            model_id, _ = self.choose_shot_video_model(project, shot)
+            request = await self.build_shot_video(project, shot, model_id=model_id)
+            shot.request = {**request, "_model_id": model_id}
+            changed = True
+        if changed:
+            await run_io(self.save, project)

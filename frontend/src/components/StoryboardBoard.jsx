@@ -99,6 +99,8 @@ export default function StoryboardBoard({ snapshot, boardRef, target, confirm, b
         <h4>{shot.beat}</h4>
         <dl className="storyboard-fields">
           {[[t("画面与动作"), shot.visual], [t("景别与运镜"), shot.camera], [t("对白 / 旁白"), shot.narration || t("无对白 / 旁白")],
+            ...(shot.subtitle_cues?.length ? [[t("画面字幕（不发声）"),
+              shot.subtitle_cues.map(cue => `${cue.start}–${cue.end}${t("秒")}：${cue.text}`).join("\n")]] : []),
             [t("声音设计"), shot.sound || t("未指定")],
             [t("参考素材"), (shot.asset_ids || []).map(id => project.assets.find(asset => asset.id === id)?.name || id).join(" · ") || t("未指定")]]
             .map(([name, value]) => <div key={name}><dt>{t(name)}</dt><dd>{value}</dd></div>)}

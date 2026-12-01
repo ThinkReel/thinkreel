@@ -23,8 +23,9 @@ export function selectModel(models, mode, kind, selection, options = {}) {
     return true;
   });
   const price = model => kind === "video" ? (
-    (options.audio !== "native" && model.silent_unit_prices_by_resolution?.[options.resolution])
-    || model.unit_prices_by_resolution?.[options.resolution] || model.unit_price) : model.unit_price;
+    (!(model.native_audio && (options.audio === "native" || options.ambientAudio !== false))
+      ? model.silent_unit_prices_by_resolution?.[options.resolution] : undefined)
+    ?? model.unit_prices_by_resolution?.[options.resolution] ?? model.unit_price) : model.unit_price;
   return candidates.sort((a, b) => Number(!!b.default) - Number(!!a.default)
     || price(a) - price(b) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))[0];
 }
@@ -32,6 +33,7 @@ export function selectModel(models, mode, kind, selection, options = {}) {
 export function initialChoices(models, mode, session) {
   const options = session ? { ratio: session.ratio, resolution: session.resolution,
     seconds: session.shot_seconds, imageSize: session.image_size, voice: session.voice_id,
+    ambientAudio: session.delivery?.ambient_audio ?? true,
     audio: session.native_audio ? "native" : session.voiceover === false ? "silent" : "voiceover" } : {};
   return Object.fromEntries(modelKinds.map(kind => {
     // 聊天选择由 model_code 决定，model_overrides.text 是服务端记录的实际执行模型。

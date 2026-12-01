@@ -138,7 +138,7 @@ export default function App() {
       {unread && <button className="latest-reply" onClick={showLatest}>{t("↓ 查看最新回复")}</button>}
       <Composer api={studio.api} models={studio.models} skills={studio.skills} mode={studio.mode}
         projectLanguage={studio.snapshot?.project?.brief?.content_language}
-        session={studio.snapshot?.session} send={studio.send} busy={studio.busy} onError={onError}
+        session={studio.snapshot?.session} send={studio.send} saveModels={studio.saveModels} busy={studio.busy} onError={onError}
         draft={draft} setDraft={setDraft} />
       </section>
       {hasProject && <section className="production-pane" aria-label={t("制作项目")}>
@@ -148,7 +148,8 @@ export default function App() {
           busy={studio.busy} onSwitch={studio.switchProject} />
         <div className="production-workspace" ref={production}><div className="inner">
           <ProductionResults key={studio.snapshot.project.id} snapshot={studio.snapshot}
-            api={studio.api} action={studio.action} updateNarration={studio.updateNarration}
+            api={studio.api} action={studio.action} updateNarration={studio.updateNarration} models={studio.models}
+            onSwitchProject={studio.switchProject}
             onQualityEdit={(episode, shot) => {
               setDraft(t("请优化第 {0} 集镜头 {1}：{2}。", [episode.script.number, shot.order, qualityMessage(episode, shot)]));
               setPanel("chat");

@@ -6,11 +6,24 @@
 import { t } from "./i18n.js";
 
 const safeMessages = new Set([
+  "旧参考图优化方案已停用，已保存图片保留。请在镜头处理面板点击按项目风格重新优化；本次未提交新的生成请求。",
+  "写实人像优化支持同账号的 Seedream 5.0 Flash 或 Pro 文生图模型。请在制作设置中选择已配置的图片模型；ep-* 接入点须声明正确的底层版本。也可导入当前视频账号可用的人像资产；本次未调用模型。",
+  "自动优化可能产生模型费用，请确认后处理本镜头全部问题参考图；原图和已完成内容保留。",
+  "参考图仍是已拒绝的版本，本次未重新提交。请在镜头处理面板替换该参考图，再继续制作。",
+  "参考图自动修复已停止：当前输入没有可用的新替代图，请在镜头处理面板更换参考图；已完成内容保留。",
+  "视频参考图因真人信息检查被拒绝，没有创建视频任务。请在镜头处理面板查看并替换该参考图，再继续制作。",
+  "参考素材的描述或图片未通过内容检查，请调整素材描述或导入参考图片后继续。",
+  "视频参考图被识别为可能包含真人，供应商已拒绝提交。请在素材区更换对应参考图后再试；已完成内容会保留。",
+  "参考素材的描述或图片未通过内容检查，请调整素材描述或导入参考图片后继续。",
+  "音轨或字幕超出本集时长，请调整开始和结束时间；原成片已保留。",
+  "镜头缺少可复用的配音。请先完成配音，或将基础声音改为原视频片段声音或静音后再合成；原成片已保留。",
+  "镜头的旁白或字幕时间轴未通过检查，请检查对应镜头的文字与起止时间；原稿和已完成内容已保留。",
   "上次分镜优化的文本请求未收到完整结果，本次已停止，未重复调用审稿或生成视频。请核实原请求；确认可能再次计费后才能重试。",
   "视频服务无法读取参考图片。请恢复图片访问后再重试，已生成的内容会保留。",
   "镜头内容更新后需要重新检查，系统会重新校验后继续制作。",
   "生成前问题尚未解决，原任务已保留，本次未重新生成；请查看镜头的优化建议。",
   "自动优化已达到本次处理上限，请查看保存的镜头问题并调整制作方案。",
+  "镜头自动修订未通过检查，系统已停止重复请求。请查看对应镜头的具体问题；已完成内容会保留。",
   "参考图片自动适配未完成，请调整该素材描述或导入参考图后继续；已完成素材会保留。",
   "分镜参考与当前视频模型不兼容，请在分镜工作台调整拍法或模型后继续。",
   "剧本修改范围经自动纠正仍不符合要求，请缩小修改范围后重试；原稿和已完成分集已保留。",
@@ -43,17 +56,35 @@ const safeMessages = new Set([
 ]);
 
 export function userError(text) {
+  const track = typeof text === "string" && text.match(/^音轨 (\d{1,2}) (无法读取声音，请重新上传有效的 MP3、WAV 或 M4A 文件|的素材开始位置超出音频时长，请减小素材开始秒数)；原成片已保留。$/);
+  if (track) return track[2].startsWith("无法")
+    ? t("音轨 {0} 无法读取声音，请重新上传有效的 MP3、WAV 或 M4A 文件；原成片已保留。", [track[1]])
+    : t("音轨 {0} 的素材开始位置超出音频时长，请减小素材开始秒数；原成片已保留。", [track[1]]);
   // #region debug-point C:error-allowlist
   if (typeof window !== "undefined" && new URLSearchParams(window.location.search).has("debugStoryboard")) fetch("http://127.0.0.1:7777/event", { method: "POST", body: JSON.stringify({ sessionId: "storyboard-confirmation-block", runId: new URLSearchParams(window.location.search).get("debugRun") || "pre-fix", hypothesisId: "C", location: "publicErrors:userError", msg: "[DEBUG] error allowlist", data: { allowed: safeMessages.has(text), speechMismatch: text === "分镜对白与当前声音方案不匹配，请在分镜工作台调整声音方案后重新确认。" } }) }).catch(() => {});
   // #endregion
+  const timeline = typeof text === "string" && text.match(/^镜头 (\d{1,5}) 的旁白或字幕时间轴未通过检查。请核对该镜头的文字与起止时间；原稿和已完成内容已保留。$/);
+  if (timeline) return t("镜头 {0} 的旁白或字幕时间轴未通过检查。请核对该镜头的文字与起止时间；原稿和已完成内容已保留。", [timeline[1]]);
   const duration = /^配音实测 \d{1,5}(?:\.\d{1,3})? 秒，超过镜头可用的 \d{1,5}(?:\.\d{1,3})? 秒。请缩短旁白或调整镜头时长。$/;
   const measured = typeof text === "string" && duration.test(text)
     ? text.match(/[\d.]+/g) : null;
   if (measured) return t("配音实测 {0} 秒，超过镜头可用的 {1} 秒。请缩短旁白或调整镜头时长。", measured);
   const narration = typeof text === "string" && text.match(/^镜头 (\d{1,5}(?:、\d{1,5})*) 的旁白仍超时，自动压缩未通过验收。请修改这些镜头的旁白后继续；已完成内容会保留。$/);
   if (narration) return t("镜头 {0} 的旁白仍超时，自动压缩未通过验收。请修改这些镜头的旁白后继续；已完成内容会保留。", [narration[1]]);
+  const binding = typeof text === "string" && text.match(/^镜头 (\d{1,5}) 的画面人物未绑定参考。请检查该镜头的画面、机位及起止状态，为出镜人物绑定参考，或改为符合模型参考容量的拍法；原分镜和已完成内容已保留。$/);
+  if (binding) return t("镜头 {0} 的画面人物未绑定参考。请检查该镜头的画面、机位及起止状态，为出镜人物绑定参考，或改为符合模型参考容量的拍法；原分镜和已完成内容已保留。", [binding[1]]);
+  const capacity = typeof text === "string" && text.match(/^镜头 (\d{1,5}) 绑定了 (\d{1,5}) 个人物参考，当前可用模型最多支持 (\d{1,5}) 张参考。请减少同镜出镜人物或选择支持更多参考的模型；原分镜和已完成内容已保留。$/);
+  if (capacity) return t("镜头 {0} 绑定了 {1} 个人物参考，当前可用模型最多支持 {2} 张参考。请减少同镜出镜人物或选择支持更多参考的模型；原分镜和已完成内容已保留。", capacity.slice(1));
   // Classify legacy failures into fixed messages without exposing provider text.
   if (typeof text === "string" && !safeMessages.has(text)) {
+    if (/写实人像优化需要同账号/.test(text))
+      return t("写实人像优化支持同账号的 Seedream 5.0 Flash 或 Pro 文生图模型。请在制作设置中选择已配置的图片模型；ep-* 接入点须声明正确的底层版本。也可导入当前视频账号可用的人像资产；本次未调用模型。");
+    if (/参考图仍是已拒绝版本/.test(text))
+      return t("参考图仍是已拒绝的版本，本次未重新提交。请在镜头处理面板替换该参考图，再继续制作。");
+    if (/InputImageSensitiveContentDetected\.PrivacyInformation|input image.*real person/i.test(text))
+      return t("视频参考图因真人信息检查被拒绝，没有创建视频任务。请在镜头处理面板查看并替换该参考图，再继续制作。");
+    if (/^自动优化未取得有效进展[，,]/.test(text))
+      return t("镜头自动修订未通过检查，系统已停止重复请求。请查看对应镜头的具体问题；已完成内容会保留。");
     if (/余额不足|insufficient[ _-]?(?:balance|credit|quota)|not enough (?:balance|credit)|Arrearage/i.test(text))
       return t("模型账户余额不足，请补足余额后继续；已完成的内容会保留。");
     if (/预算不足|预算不能低于/.test(text))

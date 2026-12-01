@@ -9,7 +9,8 @@ import React, { useEffect, useRef, useState } from "react";
 import { MediaPreview } from "./MediaPreview";
 import { productionShots } from "../productionShots";
 
-export default function ProductionShots({ project, episodeNumbers, api, onError, onRecover, compact = false }) {
+export default function ProductionShots({ project, episodeNumbers, api, onError, onRecover,
+  onRemake, busy = false, compact = false }) {
   const [selected, setSelected] = useState(null);
   const container = useRef(null);
   useEffect(() => {
@@ -47,7 +48,13 @@ export default function ProductionShots({ project, episodeNumbers, api, onError,
       </div>
       <MediaPreview key={`${current.key}:${current.shot.clip.file || current.shot.clip.filename}`}
         artifact={current.shot.clip} kind="video" api={api} onError={onError} />
+      {(current.shot.clip.has_audio === false || (current.shot.clip.has_audio !== true
+        && current.shot.request?.generate_audio === false))
+        && <p className="shot-list-note">{t("此原片没有生成声音。可添加后期音轨，或开启环境声后确认费用并重做片段；原片保留。")}</p>}
+      {current.shot.clip.audio_warning && <p className="shot-list-note">{t(current.shot.clip.audio_warning)}</p>}
       <p>{current.shot.beat}</p>
+      {onRemake && <button disabled={busy} onClick={() => onRemake(current)}>
+        {t("按当前模型重做片段")}</button>}
     </div>}
   </section>;
 }

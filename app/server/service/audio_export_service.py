@@ -15,6 +15,8 @@ from app.domain.commands import Cue
 class AudioExportOperations:
     @staticmethod
     def export_fingerprint(project, episode):
+        from app.media.subtitle_layout import VERSION
+
         def normalize(value):
             # JSON 组件存储复用 Python 相等的 7 与 7.0；它们必须得到同一输入指纹。
             # JSON component storage treats Python-equal 7 and 7.0 alike; they must have the same input
@@ -26,20 +28,24 @@ class AudioExportOperations:
             if isinstance(value, list):
                 return [normalize(item) for item in value]
             return value
-        content = {"audio_mix_version": 2, "brief": project.brief.model_dump(), "shots": [
-            shot.model_dump(include={"id", "duration", "narration", "narration_start", "audio_source",
-                                     "speech_plan", "clip", "voice", "dialogue_check"})
+        content = {"audio_mix_version": 3, "brief": project.brief.model_dump(),
+                   "postproduction": episode.postproduction, "shots": [
+            {**shot.model_dump(include={"id", "duration", "narration", "narration_start", "audio_source",
+                                       "speech_plan", "clip", "voice", "dialogue_check"}),
+             **({"subtitle_cues": [c.model_dump() for c in shot.subtitle_cues]} if shot.subtitle_cues else {})}
             for shot in episode.shots]}
+        if project.brief.delivery.subtitles == "bilingual":
+            content["subtitle_layout_version"] = VERSION
         return hashlib.sha256(json.dumps(normalize(content), ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
     async def prepare_export_audio(self, project, episode):
         issues = []
         if any(audio_source(shot, project.brief) == "voiceover" for shot in episode.shots) \
-                and not any(shot.narration.strip() for shot in episode.shots):
+                and not any(shot.narration.strip() or shot.subtitle_cues for shot in episode.shots):
             issues.append({
                 "kind": "narration", "blocking": False,
-                "message": "本集开启了后期配音，但所有镜头的旁白文本为空；本次仅保留原片已有声音，"
-                           "不会自动创作旁白或生成环境音、音乐。请先填写镜头旁白后重新合成"
+                "message": "本集开启了后期配音，但所有镜头的旁白文本为空。"
+                           "如需旁白，请填写镜头旁白后重新合成"
                            + ("；当前也没有旁白字幕可生成" if project.brief.delivery.subtitles != "none" else ""),
             })
         for shot in episode.shots:
@@ -59,7 +65,7 @@ class AudioExportOperations:
                                    "message": self.failure_message(project, error, shot_id=shot.id, stage="voice"), "blocking": True})
                     continue
             if audio_source(shot, project.brief) not in {"native", "native_then_voiceover"} \
-                    or project.brief.delivery.subtitles == "none":
+                    or project.brief.delivery.subtitles == "none" or shot.subtitle_cues:
                 continue
             try:
                 if project.brief.delivery.subtitles != "zh":

@@ -12,6 +12,7 @@ from pydantic import Field
 
 from app import domain
 from app.server.request.base import ApiRequest
+from app.domain.editing import EpisodeEdit as Editing, AudioTrack as Track, EditGeneration as Generation
 
 
 class Brief(domain.Brief, ApiRequest):
@@ -28,6 +29,17 @@ class Decision(domain.Decision, ApiRequest):
 
 class ImportReference(domain.ImportReference, ApiRequest):
     pass
+
+
+class VideoReference(ImportReference):
+    reference_key: str | None = Field(default=None, min_length=1, max_length=250)
+
+
+class ReferenceOptimization(ApiRequest):
+    allow_paid_retry: bool = False
+    resume_video: bool = True
+    restore_style: bool = False
+    reference_key: str | None = Field(default=None, min_length=1, max_length=250)
 
 
 class NarrationUpdate(domain.NarrationUpdate, ApiRequest):
@@ -81,16 +93,18 @@ class SpeechLine(domain.SpeechLine, ApiRequest):
         description="台词形式 on_screen/off_screen/narration")
 
 
+class Cue(domain.Cue, ApiRequest):
+    pass
+
+
 class Shot(domain.Shot, ApiRequest):
     speech_plan: list[SpeechLine] | None = None
+    subtitle_cues: list[Cue] = Field(default_factory=list, max_length=200,
+                                    description="独立画面字幕，每项 Start/End 为镜内秒数，Text 不参与配音")
 
 
 class ShotPlan(domain.ShotPlan, ApiRequest):
     shots: list[Shot] = Field(min_length=1, max_length=360, description="按 Order 排序的完整分镜列表")
-
-
-class Cue(domain.Cue, ApiRequest):
-    pass
 
 
 class DialogueReview(domain.DialogueReview, ApiRequest):
@@ -99,6 +113,19 @@ class DialogueReview(domain.DialogueReview, ApiRequest):
 
 class PostProcess(domain.PostProcess, ApiRequest):
     cues: list[Cue] = Field(default_factory=list, max_length=10000, description="字幕开始、结束秒数及正文")
+
+
+class AudioTrack(Track, ApiRequest):
+    pass
+
+
+class EpisodeEdit(Editing, ApiRequest):
+    tracks: list[AudioTrack] = Field(default_factory=list, max_length=16)
+    cues: list[Cue] = Field(default_factory=list, max_length=2000)
+
+
+class EditGeneration(Generation, ApiRequest):
+    pass
 
 
 class ProductionNote(ApiRequest):

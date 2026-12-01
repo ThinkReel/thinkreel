@@ -3,7 +3,7 @@
 
 from app.server.request.production_request import (
     Brief, BudgetUpdate, Decision, ImportReference, NarrationUpdate, EpisodeNarrationUpdate, NarrationVoiceUpdate, PostProcess,
-    Recovery, Retry, CheckVideo, ScriptCandidate, SelectScript, ScriptRevision, ShotPlan, Submit, ProductionNote, DialogueReview,
+    Recovery, Retry, CheckVideo, ScriptCandidate, SelectScript, ScriptRevision, ShotPlan, Submit, ProductionNote, DialogueReview, EpisodeEdit, EditGeneration, VideoReference, ReferenceOptimization,
 )
 from app.server.routes.parameters import ResourceId, AssetId, EpisodeNumber, ShotId, IdempotencyKey
 from fastapi.responses import JSONResponse
@@ -11,6 +11,17 @@ from app.domain import uid
 
 
 def register(router, service, runtime):
+    @router.post("/api/projects/{id}/episodes/{number}/editing/generate", status_code=202,
+                 summary="按要求生成配音与字幕草稿",
+                 description="使用已配置模型生成可试听、可编辑的草稿；不改动原镜头或成片，需幂等键。")
+    def generate_edit(id: ResourceId, number: EpisodeNumber, body: EditGeneration, idempotency_key: IdempotencyKey):
+        return service.submit_edit_generation(id, number, body, idempotency_key)
+
+    @router.post("/api/projects/{id}/episodes/{number}/editing", status_code=202,
+                 summary="编辑成片声音与字幕", description="复用原镜头本地混音与字幕烧录，不调用模型，保留历史成片。")
+    def editing(id: ResourceId, number: EpisodeNumber, body: EpisodeEdit, idempotency_key: IdempotencyKey):
+        return service.submit_episode_edit(id, number, body, idempotency_key)
+
     @router.post("/api/projects/{id}/scripts/revise", status_code=202,
                  summary="按要求修订候选剧本", description="后台逐集修改指定方案，完整提交后保留上一版；需幂等键。")
     def revise_script(id: ResourceId, body: ScriptRevision, idempotency_key: IdempotencyKey):
@@ -38,6 +49,19 @@ def register(router, service, runtime):
                     idempotency_key: IdempotencyKey):
         return service.retry_video(id, number, shot_id, body.allow_paid_retry, idempotency_key,
                                    allow_unconfirmed_retry=body.allow_unconfirmed_retry)
+
+    @router.post("/api/projects/{id}/episodes/{number}/shots/{shot_id}/reference",
+                 summary="替换镜头被拒绝的参考图",
+                 description="导入符合模型要求的图片，仅替换此镜头的对应参考；保留原图、任务与其他产物，不调用模型。")
+    async def replace_video_reference(id: ResourceId, number: EpisodeNumber, shot_id: ShotId, body: VideoReference):
+        return await service.replace_video_reference(id, number, shot_id, body.url, body.reference_key)
+
+    @router.post("/api/projects/{id}/episodes/{number}/shots/{shot_id}/optimize-reference", status_code=202,
+                 summary="自动优化被拒绝的参考图",
+                 description="仅重新创作被拒图片，保留原图与其他产物；可继续制作当前镜头。需模型费用授权和幂等键。")
+    def optimize_video_reference(id: ResourceId, number: EpisodeNumber, shot_id: ShotId,
+                                 body: ReferenceOptimization, idempotency_key: IdempotencyKey):
+        return service.optimize_video_reference(id, number, shot_id, body, idempotency_key)
 
     @router.post(
         "/api/projects",

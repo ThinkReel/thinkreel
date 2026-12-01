@@ -78,6 +78,10 @@ class ProjectStorageService:
                 project["script_draft"] = value
             elif kind == "script_revisions":
                 project["script_revisions"] = value
+            elif kind == "video_remake":
+                project["video_remake"] = value
+            elif kind == "video_reference_rejections":
+                project["video_reference_rejections"] = value
             elif kind == "asset":
                 value["reference"], value["variants"] = {}, [{} for _ in range(value.pop("_variant_count"))]
                 project["assets"].append(value)
@@ -187,6 +191,10 @@ class ProjectStorageService:
             component("script_draft", "current", body["script_draft"])
         if body.get("script_revisions"):
             component("script_revisions", "history", body["script_revisions"])
+        if body.get("video_remake"):
+            component("video_remake", "current", body["video_remake"])
+        if body.get("video_reference_rejections"):
+            component("video_reference_rejections", "history", body["video_reference_rejections"])
         for index, asset in enumerate(body["assets"]):
             value = dict(asset)
             reference, variants = value.pop("reference"), value.pop("variants")

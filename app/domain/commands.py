@@ -18,6 +18,7 @@ class Submit(Schema):
     storyboard_operation: Literal["repair"] | None = None
     confirm_after_repair: bool = False
     reexport: Literal[True] | None = None
+    repair_rejected_references: Literal[True] | None = None
 
     @model_validator(mode="after")
     def storyboard_only(self):
@@ -27,6 +28,8 @@ class Submit(Schema):
             raise ValueError("素材 ID 不能重复")
         if self.reexport and self.stage != Stage.EDIT:
             raise ValueError("重新合成仅适用于剪辑导出阶段")
+        if self.repair_rejected_references and self.stage not in {Stage.AUTO, Stage.OPTIMIZE, Stage.VIDEO}:
+            raise ValueError("自动修复被拒绝的参考图仅适用于视频制作和质检优化")
         if self.storyboard_operation and self.stage != Stage.STORYBOARD:
             raise ValueError("分镜调整仅适用于分镜阶段")
         if self.confirm_after_repair and self.storyboard_operation != "repair":

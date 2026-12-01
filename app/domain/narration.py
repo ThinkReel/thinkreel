@@ -14,6 +14,11 @@ TOKENS = re.compile(r"[\u3400-\u9fff\uF900-\uFAFF]|[A-Za-z]+(?:['’-][A-Za-z]+)
 PAUSES = re.compile(r"[，,、；;：:。.!！?？…]+")
 
 
+def generated_audio(brief, spec):
+    """Only capable video models generate audio; narration remains a separate track."""
+    return bool(spec.native_audio and (brief.native_audio or brief.delivery.ambient_audio))
+
+
 def audio_source(shot, brief):
     if shot.audio_source != "inherit":
         return shot.audio_source

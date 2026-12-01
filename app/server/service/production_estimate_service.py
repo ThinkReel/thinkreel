@@ -4,7 +4,7 @@
 """Estimate the whole production from recorded costs and work still to submit."""
 import math
 
-from app.domain.narration import needs_voice
+from app.domain.narration import needs_voice, generated_audio
 from app.server.service.budget_service import budget_totals
 from app.model.text_tasks import storyboard_batch_size
 
@@ -30,7 +30,7 @@ def production_estimate(project, catalog):
                 spec = catalog.models[model_id]
             else:
                 _, spec = catalog.choose(kind, brief)
-            price = (spec.price_for_resolution(brief.resolution, brief.native_audio)
+            price = (spec.price_for_resolution(brief.resolution, generated_audio(brief, spec))
                      if kind == "video" else spec.unit_price)
             if price <= 0:
                 unknown.add(kind)

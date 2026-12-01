@@ -7,14 +7,17 @@ import { t } from "../i18n.js";
 
 import React from "react";
 import { completedJobResult, isActiveJob, latestStep, stageLabels, jobStage } from "../productionProgress";
-import { orderedJobs, failureSummary, historicalShots, openHistoricalShots } from "../productionJobs";
+import { blockedReferenceShots, orderedJobs, failureSummary, historicalShots, openHistoricalShots } from "../productionJobs";
 import { MediaPreview } from "./MediaPreview";
 
 const statuses = { succeeded: "本轮已完成", failed: "制作失败", cancelled: "已取消" };
 
 function JobResult({ job, project, api, onError, onRecover, latest = false }) {
   const at = job.updated_at || job.created_at;
-  const shots = jobStage(job) === "video" ? historicalShots(project, job) : [];
+  const scoped = historicalShots(project, job);
+  const referenceFailures = job.status === "failed" && ["auto", "optimize", "video"].includes(job.stage)
+    ? blockedReferenceShots(scoped) : [];
+  const shots = jobStage(job) === "video" ? scoped : [];
   const completed = latest && job.status === "succeeded" ? completedJobResult(job, project) : null;
   return <article className={`job${latest ? " latest-job" : ""} ${job.status}`} aria-label={latest ? t("最新任务结果") : t("历史任务结果")}>
     <div className="job-result-head">
@@ -26,8 +29,10 @@ function JobResult({ job, project, api, onError, onRecover, latest = false }) {
     {job.status === "succeeded" && <p className="job-step">{latestStep(job, latest ? project : undefined)}</p>}
     {job.status === "failed" && <p className="error">{failureSummary(job, project)}</p>}
     {job.error_id && <p className="muted">{t("问题编号：")}{job.error_id}</p>}
-    {onRecover && shots.length > 0 && <div className="actions">
-      <button onClick={() => openHistoricalShots(shots, onRecover)}>{t("处理这次任务的镜头")}</button>
+    {onRecover && (referenceFailures.length > 0 || shots.length > 0) && <div className="actions">
+      {referenceFailures.length > 0
+        ? <button onClick={() => openHistoricalShots(referenceFailures, onRecover)}>{t("处理被拒参考图")}</button>
+        : <button onClick={() => openHistoricalShots(shots, onRecover)}>{t("处理这次任务的镜头")}</button>}
     </div>}
     <MediaPreview artifact={job.output} api={api} onError={onError} />
   </article>;

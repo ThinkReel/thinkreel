@@ -7,7 +7,7 @@ import { t, getLanguage } from "../i18n.js";
 
 import React, { useEffect, useRef, useState } from "react";
 import { modelAvailable, modelLabel, selectModel } from "../api/modelSelection";
-import { browserSettingsStorage, compatibleSettings, restoreSettings, saveSettings } from "../api/composerSettings";
+import { browserSettingsStorage, compatibleSettings, modelPreferences, restoreSettings, saveSettings } from "../api/composerSettings";
 
 const skillNames = { "video-production": "视频制作", storyboard: "分镜设计", "audio-subtitles": "音频与字幕",
   "seedance-generation": "Seedance 视频生成", "content-strategy": "内容策划", "web-research": "联网搜索",
@@ -26,16 +26,29 @@ function ModelIcon({ kind }) {
   return <svg className="model-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor"
     strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{t(paths[kind])}</svg>;
 }
-export default function Composer({ api, models, skills, mode, session, projectLanguage, send, busy, onError, draft, setDraft }) {
+export default function Composer({ api, models, skills, mode, session, projectLanguage, send, saveModels, busy, onError, draft, setDraft }) {
   const [settings, setSettings] = useState(() => restoreSettings(models, mode, session, browserSettingsStorage()));
-  const { choices, resolution, seconds, ratio, imageSize, voice, audio, subtitles, contentLanguageChoice } = settings;
+  const { choices, resolution, seconds, ratio, imageSize, voice, audio, ambientAudio, subtitles, contentLanguageChoice } = settings;
   const settingsRef = useRef(settings);
+  const [preferenceStatus, setPreferenceStatus] = useState("");
+  const preferenceRequest = useRef(0);
   function updateSettings(changes) {
     const next = compatibleSettings({ ...settingsRef.current, ...changes }, models, mode, session);
     settingsRef.current = next;
     setSettings(next);
     if (!saveSettings(next, mode, session, browserSettingsStorage())) {
       onError(t("浏览器无法保存制作设置，请检查浏览器存储权限；当前选择仍可用于发送消息。"));
+    }
+    if ((changes.choices || "resolution" in changes || "voice" in changes || "ambientAudio" in changes) && session?.id) {
+      const request = ++preferenceRequest.current;
+      setPreferenceStatus("saving");
+      saveModels(session.id, modelPreferences(next.choices, next)).then(() => {
+        if (request === preferenceRequest.current) setPreferenceStatus("saved");
+      }).catch(() => {
+        if (request !== preferenceRequest.current) return;
+        setPreferenceStatus("failed");
+        onError(t("模型选择已保存在当前浏览器，但服务端未保存成功。请确认后端已更新，稍后重新选择以保存。"));
+      });
     }
   }
   const setChoices = change => updateSettings({ choices: change(settingsRef.current.choices) });
@@ -55,7 +68,7 @@ export default function Composer({ api, models, skills, mode, session, projectLa
     : contentLanguageChoice || session?.content_language || getLanguage();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const input = useRef();
-  const options = { ratio, resolution, seconds, audio, imageSize, voice };
+  const options = { ratio, resolution, seconds, audio, ambientAudio, imageSize, voice };
   const effective = Object.fromEntries(["text", "image", "video", "speech"].map(kind => [kind,
     selectModel(models, mode, kind, choices[kind], options)]));
   // 没有匹配规格时，用已选模型的能力引导修正新项目参数。
@@ -88,7 +101,11 @@ export default function Composer({ api, models, skills, mode, session, projectLa
     settingsRef.current = next;
     setSettings(next);
   }, [session?.id, session?.project_id, models, mode]);
-  useEffect(() => { setFiles([]); }, [session?.id]);
+  useEffect(() => {
+    setFiles([]);
+    ++preferenceRequest.current;
+    setPreferenceStatus("");
+  }, [session?.id]);
   async function submit(event) {
     event?.preventDefault();
     if (!draft.trim() || busy || uploading) return;
@@ -96,7 +113,8 @@ export default function Composer({ api, models, skills, mode, session, projectLa
       ...(!session?.project_id ? { ContentLanguage: contentLanguage } : {}),
       RequestId: crypto.randomUUID(), Model: choices.text || "auto",
       ModelOverrides: Object.fromEntries(Object.entries(choices).filter(([kind, value]) => kind !== "text" && value)),
-      Skill: skill || null, Attachments: files.map(file => file.filename), Delivery: { subtitles },
+      Skill: skill || null, Attachments: files.map(file => file.filename),
+      Delivery: { subtitles, ambient_audio: ambientAudio },
       ...(valid ? { Resolution: resolution, ShotSeconds: Number(seconds), Ratio: ratio,
         ImageSize: imageSize, VoiceId: voice, NativeAudio: audio === "native",
         Voiceover: audio === "voiceover" } : {}) };
@@ -189,6 +207,14 @@ export default function Composer({ api, models, skills, mode, session, projectLa
         <option value="native" disabled={!videos.some(value => value.native_audio)}>{t("原生声音")}</option>
         <option value="silent">{t("保留原声 · 不配音")}</option>
       </select>
+      <select aria-label={t("环境声音")} disabled={busy || !video?.native_audio}
+        value={video?.native_audio ? (ambientAudio ? "generate" : "none") : "unavailable"}
+        onChange={e => updateSettings({ ambientAudio: e.target.value === "generate" })}>
+        {video?.native_audio ? <>
+          <option value="generate">{t("环境声 · 自动生成")}</option>
+          <option value="none">{t("环境声 · 不生成")}</option>
+        </> : <option value="unavailable">{t("环境声 · 需后期添加")}</option>}
+      </select>
       <select aria-label={t("创作语言")} title={t("创作语言")} disabled={busy || !!session?.project_id}
         value={contentLanguage} onChange={e => setContentLanguage(e.target.value)}>
         <option value="zh">{t("中文创作")}</option><option value="en">{t("英文创作")}</option>
@@ -216,7 +242,11 @@ export default function Composer({ api, models, skills, mode, session, projectLa
         {skills.map(skill => <option key={skill.id} value={skill.id}>{skillNames[skill.id] || skill.name}</option>)}
       </select></div>
       </div>
-    </div></form><div className="note">{!valid ? t("可继续文本对话；开始制作前请配置支持当前规格的模型。") : mode === "mock"
+    </div></form>
+    {preferenceStatus && <div className="note" role="status">{t(preferenceStatus === "saving"
+      ? "正在保存模型选择…" : preferenceStatus === "saved" ? "模型选择已保存"
+        : "模型选择仅保存在当前浏览器，服务端保存未完成。")}</div>}
+    <div className="note">{!valid ? t("可继续文本对话；开始制作前请配置支持当前规格的模型。") : mode === "mock"
       ? t("当前为离线预演，尚未调用模型 API。")
       : t("剧本、参考素材与分镜需确认 · 制作任务支持按集提交")}</div></div>;
 }

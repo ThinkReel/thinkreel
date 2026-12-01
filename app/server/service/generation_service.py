@@ -20,9 +20,14 @@ from app.model.call_logging import diagnostic_context, log_call
 from app.utils.diagnostics import DiagnosticError, exception_details, failure_reason, safe_reason
 from app.model.providers.text_output import TextOutputError, validate_text_output
 from app.model.providers.text import response_sink
-from app.model.providers.video_error import video_error, video_error_text, confirmed_video_rejection
+from app.model.providers.video_error import (
+    video_error, video_error_text, confirmed_video_rejection, video_rejection_kind, rejected_reference,
+    rejected_references,
+)
 from app.model.providers.image_error import image_error_kind
 from app.model.text_tasks import current_text_task, text_task_spec
+from app.model.provenance import account_signature, original_image_provenance
+from app.domain.narration import generated_audio
 from app.utils.public_errors import log_failure, public_error
 from app.server.service.budget_service import price_snapshot, settle
 
@@ -88,17 +93,22 @@ class GenerationOperations:
         return None
 
     def reserve(self, project, model_id, spec, units, purpose):
-        price = spec.price_for_resolution(project.brief.resolution, project.brief.native_audio) if spec.kind == "video" else spec.unit_price
+        with_audio = generated_audio(project.brief, spec) if spec.kind == "video" else False
+        price = spec.price_for_resolution(project.brief.resolution, with_audio) if spec.kind == "video" else spec.unit_price
         amount = 0 if self.settings.mode == "mock" else round(units * price, 6)
         project.reserved_cny = round(project.reserved_cny + amount, 6)
         project.ledger.append({"at": now(), "model": model_id, "purpose": purpose,
                                "units": units, "reserved_cny": amount, "mock": self.settings.mode == "mock"})
         return {"entry_index": len(project.ledger) - 1,
-                **price_snapshot(spec, project.brief.resolution, project.brief.native_audio)}
+                **price_snapshot(spec, project.brief.resolution, with_audio)}
 
-    async def text(self, project, prompt, schema, mock_value):
+    async def text(self, project, prompt, schema, mock_value, *, model_code=None):
         input_key = hashlib.sha256((prompt + schema.__name__).encode()).hexdigest()
         spec, profile = None, None
+        if model_code is not None:
+            brief = project.brief.model_copy(deep=True)
+            brief.model_overrides["text"] = model_code
+            model_id, spec = self.settings.choose("text", brief)
         if schema.__name__ in {"ScriptResult", "ShotPlan"} or current_text_task.get() == "script":
             model_id, original_spec = self.settings.choose("text", project.brief)
             spec, profile = text_task_spec(original_spec, schema)
@@ -284,11 +294,14 @@ class GenerationOperations:
                     await run_io(self.save, project)
                 raise
             async with lock:
-                record.update(url=url, status="generated")
+                record.update(url=url, status="generated", provenance=original_image_provenance(spec, references))
+                record["provenance"]["original_url"] = url
                 await run_io(self.save, project)
         downloaded = await self.media.download(record["url"], ".png")
         async with lock:
             record.update(downloaded, status="ready", prompt=prompt)
+            if record.get("provenance"):
+                record["provenance"]["original_sha256"] = record.get("sha256")
             await run_io(self.save, project)
         logger.info("模型素材就绪 project_id=%s kind=image purpose=%s", project.id, purpose)
 
@@ -313,9 +326,11 @@ class GenerationOperations:
             await self.audit_native_dialogue(project, shot)
             logger.info("模型缓存命中 project_id=%s kind=video shot_id=%s", project.id, shot.id)
             return
-        model_id = shot.request["_model_id"]
+        if not shot.remote and not check_only:
+            await self.prepare_shot_video_model(project, shot, None)
+        model_id = shot.remote.get("model_id") or shot.request["_model_id"]
         spec = self.settings.models[model_id]
-        if shot.request["model"] != spec.model:
+        if not shot.remote and shot.request["model"] != spec.model:
             raise ValueError("模型配置已变更，请恢复原配置后续跑")
         if check_only and not shot.remote.get("task_id"):
             raise ValueError("请先补录供应商任务编号")
@@ -340,21 +355,52 @@ class GenerationOperations:
                 raise Pending("已达到视频并发上限，先等待已有任务完成")
             # 检查和重签均在费用预留、submitting 存档之前完成。
             # Complete checks and resigning before reserving fees or archiving submitting state.
-            body = await self.build_shot_video(project, shot, continuity_frame=True, submission=True)
+            reference_inputs = []
+            body = await self.build_shot_video(project, shot, continuity_frame=True, submission=True,
+                                               reference_inputs=reference_inputs)
+            # #region debug-point A-B:reference-inputs
+            if os.getenv("THINKREEL_DEBUG_VIDEO"):
+                try:
+                    import urllib.request
+                    urllib.request.urlopen(urllib.request.Request(os.environ["THINKREEL_DEBUG_VIDEO"], data=json.dumps({"sessionId": "video-reference-rejection", "runId": os.getenv("THINKREEL_DEBUG_RUN", "pre-fix"), "hypothesisId": "A-B", "location": "generation:submission", "msg": "[DEBUG] Ordered reference inputs", "data": {"shot": shot.id, "assets": shot.asset_ids, "variants": shot.asset_variants, "types": [c.get("type") for c in body.get("content", [])]}}).encode(), headers={"Content-Type": "application/json"}), timeout=1).close()
+                except Exception:
+                    pass
+            # #endregion
             billing = self.reserve(project, model_id, spec, shot.duration, "video:" + shot.id)
-            shot.remote = {"status": "submitting", "model_id": model_id, "billing": billing}
+            shot.remote = {"status": "submitting", "model_id": model_id, "billing": billing,
+                           "reference_inputs": reference_inputs, "account_signature": account_signature(spec)}
             await run_io(self.save, project)
             try:
                 task_id = await Provider(spec).video(body)
             except Exception as error:
                 fields = getattr(error, "diagnostic_fields", {})
+                # #region debug-point A:rejection
+                if os.getenv("THINKREEL_DEBUG_VIDEO"):
+                    try:
+                        import urllib.request
+                        urllib.request.urlopen(urllib.request.Request(os.environ["THINKREEL_DEBUG_VIDEO"], data=json.dumps({"sessionId": "video-reference-rejection", "runId": os.getenv("THINKREEL_DEBUG_RUN", "pre-fix"), "hypothesisId": "A", "location": "generation:rejection", "msg": "[DEBUG] Provider rejection", "data": {"shot": shot.id, "code": fields.get("error_code"), "message": public_error(error), "status": fields.get("http_status")}}).encode(), headers={"Content-Type": "application/json"}), timeout=1).close()
+                    except Exception:
+                        pass
+                # #endregion
                 rejected = confirmed_video_rejection(fields)
+                failure = {**video_error({"code": fields.get("error_code")}),
+                           "message": public_error(error)}
+                if fields.get("http_status") is not None:
+                    failure["http_status"] = fields["http_status"]
+                kind = video_rejection_kind(fields) if rejected else None
+                if kind:
+                    failure["kind"] = kind
+                    failure["references"] = rejected_references(fields, reference_inputs)
+                    reference = rejected_reference(fields, reference_inputs)
+                    if reference:
+                        failure["reference"] = reference
                 shot.remote.update(
                     status="failed" if rejected else "submitting",
                     submission_state="rejected" if rejected else "unknown",
-                    error={"message": public_error(error)})
+                    error=failure)
                 if rejected:
                     shot.remote["checked_at"] = now()
+                    self.remember_video_reference_rejection(project, shot, spec)
                     if billing["rates"].get("free_failed_video"):
                         settle(project, billing, actual=0)
                 await run_io(self.save, project)
@@ -369,12 +415,29 @@ class GenerationOperations:
         # If download is incomplete, query the original task_id for the current provider URL without
         # regenerating.
         if shot.remote.get("task_id"):
+            # #region debug-point D:poll
+            if os.getenv("THINKREEL_DEBUG_VIDEO"):
+                try:
+                    import urllib.request
+                    urllib.request.urlopen(urllib.request.Request(os.environ["THINKREEL_DEBUG_VIDEO"], data=json.dumps({"sessionId": "video-reference-rejection", "runId": os.getenv("THINKREEL_DEBUG_RUN", "pre-fix"), "hypothesisId": "D", "location": "generation:poll", "msg": "[DEBUG] Query accepted task", "data": {"shot": shot.id, "status": shot.remote.get("status")}}).encode(), headers={"Content-Type": "application/json"}), timeout=1).close()
+                except Exception:
+                    pass
+            # #endregion
             result = await Provider(spec).poll(shot.remote["task_id"])
             shot.remote["checked_at"] = now()
             status = result.get("status")
             if status in {"failed", "cancelled", "expired"}:
-                shot.remote["status"] = "failed"
+                shot.remote.update(status="failed", terminal_status=status)
                 shot.remote["error"] = video_error(result.get("error"))
+                kind = video_rejection_kind(shot.remote["error"])
+                if kind:
+                    shot.remote["error"]["kind"] = kind
+                    shot.remote["error"]["references"] = rejected_references(
+                        shot.remote["error"], shot.remote.get("reference_inputs", []))
+                    reference = rejected_reference(shot.remote["error"], shot.remote.get("reference_inputs", []))
+                    if reference:
+                        shot.remote["error"]["reference"] = reference
+                    self.remember_video_reference_rejection(project, shot, spec)
                 billing = shot.remote.get("billing")
                 if billing and billing["rates"].get("free_failed_video"):
                     settle(project, billing, actual=0)
@@ -404,6 +467,19 @@ class GenerationOperations:
             shot.remote.pop("error", None)
             await run_io(self.save, project)
         shot.clip = await self.media.download(shot.remote["url"], ".mp4")
+        # Archive the paid result before optional local audio inspection.
+        await run_io(self.save, project)
+        if shot.clip.get("file"):
+            path = await self.media.path_async(shot.clip["file"])
+            if path.is_file():
+                import re
+                try:
+                    probe = await self.media.probe(path)
+                    shot.clip["has_audio"] = bool(re.search(r"Stream .*Audio:", probe))
+                    if shot.request.get("generate_audio") and not shot.clip["has_audio"]:
+                        shot.clip["audio_warning"] = "供应商返回的片段没有音轨；原片已保留，请补充后期音轨或确认费用后重做有声片段。"
+                except (OSError, ValueError):
+                    shot.clip["audio_warning"] = "片段已保存，音轨检查暂未完成，请试听原片。"
         await run_io(self.save, project)
         await self.audit_native_dialogue(project, shot)
         logger.info("模型素材就绪 project_id=%s kind=video shot_id=%s task_id=%s",
@@ -421,8 +497,10 @@ class GenerationOperations:
     @staticmethod
     def video_failure(project, shot):
         number = next((e.script.number for e in project.episodes if any(s.id == shot.id for s in e.shots)), None)
-        error = video_error(shot.remote.get("error"))
         location = f"第 {number} 集镜头 {shot.order}" if number is not None else f"镜头 {shot.order}"
+        if shot.remote.get("task_id") and (shot.remote.get("error") or {}).get("kind") == "input_image_rejected":
+            return f"{location}：原视频任务已终止，参考图未通过供应商检查"
+        error = video_error(shot.remote.get("error"))
         code = f"（错误码 {error['code']}）" if error.get("code") else ""
         return f"{location}视频生成失败：{video_error_text(error)}{code}"
 

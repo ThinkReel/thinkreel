@@ -609,6 +609,9 @@ models:
     provider: seedream
     model: "${SEEDREAM_5_FLASH_MODEL:-doubao-seedream-5-0-flash-260915}"
     model_env: SEEDREAM_5_FLASH_MODEL
+    # ep-* 接入点须绑定此版本；更换底层模型时同步更新版本标识。
+    # Endpoint IDs must bind this version; update the version when changing the underlying model.
+    display_version: doubao-seedream-5-0-flash-260915
     # 元/张，参考图片输入免费
     # CNY/image; reference image input is free.
     unit_price: 0.12

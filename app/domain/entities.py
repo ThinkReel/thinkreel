@@ -6,10 +6,14 @@ from typing import Literal
 from pydantic import Field, model_validator
 from app.domain.speech import NarrationVoiceOptions
 from app.domain.values import Schema, uid
+from app.domain.commands import Cue
 
 
 class DeliveryOptions(Schema):
     subtitles: Literal["zh", "en", "bilingual", "none"] = "bilingual"
+    # Environment audio is independent of dialogue and post-production narration.
+    # Keep it in the existing JSON settings so old databases need no new columns.
+    ambient_audio: bool = True
 
 
 class Brief(Schema):
@@ -137,6 +141,8 @@ class Shot(Schema):
     # composition share the same confirmed plan.
     speech_plan: list[SpeechLine] | None = None
     speech_beats: list[SpeechBeat] = Field(default_factory=list, max_length=200)
+    # Authored on-screen text has its own timeline and never becomes spoken dialogue.
+    subtitle_cues: list[Cue] = Field(default_factory=list, max_length=200)
     dialogue_check: dict = Field(default_factory=dict)
     # 合成时的逐镜来源；inherit 保留项目默认，不改变视频生成请求。
     # Per-shot audio source during composition; inherit retains project defaults without changing
@@ -147,6 +153,9 @@ class Shot(Schema):
     sound: str = ""
     asset_ids: list[str] = Field(min_length=1)
     asset_variants: dict[str, int] = Field(default_factory=dict)
+    # Explicit replacement applies only to this shot; shared assets and completed footage remain intact.
+    reference_overrides: dict[str, dict] = Field(default_factory=dict)
+    reference_optimization: dict = Field(default_factory=dict)
     video_prompt: str = ""
     request: dict = Field(default_factory=dict)
     remote: dict = Field(default_factory=dict)
@@ -172,6 +181,8 @@ class Episode(Schema):
     storyboard_approved: bool = False
     preflight: dict = Field(default_factory=dict)
     output: dict = Field(default_factory=dict)
+    postproduction: dict = Field(default_factory=dict)
+    output_history: list[dict] = Field(default_factory=list)
 
 
 class Project(Schema):
@@ -190,3 +201,5 @@ class Project(Schema):
     reserved_cny: float = 0
     ledger: list[dict] = Field(default_factory=list)
     text_cache: dict = Field(default_factory=dict)
+    video_remake: dict = Field(default_factory=dict)
+    video_reference_rejections: list[dict] = Field(default_factory=list)

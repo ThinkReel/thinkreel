@@ -397,7 +397,9 @@ def production_tools(runtime, session_id):
         if not id:
             return {"status": "not_saved", "reason": "no_project", "kind": kind,
                     "notice": "选题讨论无需制作项目，请直接给出方案；决定开始制作后创建项目，再保存完整策略。"}
-        return service.save_note(id, kind, content)
+        return {**service.save_note(id, kind, content), "artifact_type": "text",
+                "media_generated": False,
+                "notice": "仅保存文字方案，未生成或混入音频、音乐或视频；媒体完成情况以实际产物为准。"}
 
     @tool
     async def read_production_notes(kind: str = ""):

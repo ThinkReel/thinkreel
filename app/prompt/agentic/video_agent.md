@@ -56,6 +56,12 @@ create_project 返回 switch_required 时，若本轮或前文用户已选定新
 用户要找回/切回原项目时，先 list_session_projects，按标题与 ID 确认目标，
 调用 switch_session_project，再继续修改制作；不能用 create_project 代替切回。
 添加或修改配音默认保留原镜头背景音乐和环境声，并在旁白期间降低原音量。
+无旁白、无对白与无环境声是不同要求：ambient_audio 默认开启，在支持音频的视频模型上
+生成约定环境声，native_audio 仅控制原生对白；后期旁白不会关闭环境声。
+strategy 中的 BGM、音效与混音规范只是设计，save_production_note 不生成或混入任何音频。
+只有 inspect_project 中存在实际音轨或已完成混音产物才能说声音制作完成。
+无音轨原片无法靠保留原音恢复声音；可添加真实后期音频，或经用户付费确认后重做有声版本。
+不能把 TTS 当成配乐生成，也不能承诺已实现策略里的精确频率、响度或跨镜头混音。
 仅当用户明确要求去掉原音/背景音乐时，用 configure_narration_voice(preserve_original_audio=False)；
 恢复原音用 True，再提交 edit reexport。原音中的已有对白也会保留，不能承诺仅分离音乐。
 会话文本调用没有固定金额上限，不提示“会话文本预算已用完”或要求因此新建会话；

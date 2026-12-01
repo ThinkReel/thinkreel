@@ -66,6 +66,7 @@ curl -sS http://127.0.0.1:8000/api/projects/PROJECT_ID/jobs \
 已确认素材会跳过，不重复修改分镜；相同 `RequestId` 支持重放。
 项目有运行任务或已进入音视频制作时不可确认。
 界面“批量确认”自动提交全部已生成且待确认的素材，未生成项保持待确认。
+制作页底部在参考素材待确认时保留明确入口：列出尚未确认的素材，可点击“查看待确认素材”定位首项，或“确认剩余参考素材”提交上述批量确认操作。确认全部素材后恢复“继续制作所选集”；确认素材本身不提交付费制作任务。
 离线接口与数据库验证：`.venv/bin/python -m scripts.verify_batch_asset_confirmation`。
 | `POST /projects/{id}/jobs/list`、`POST /jobs/{job_id}` | 任务状态、事件、错误及后处理结果 |
 | `POST /jobs/{job_id}/cancel` | 在镜头/阶段边界取消本地任务 |
@@ -87,7 +88,101 @@ curl -sS http://127.0.0.1:8000/api/projects/PROJECT_ID/jobs \
 估算超限允许保存和审阅；实测超时会暂停自动导出，缩短对应旁白后继续制作即可只重配该镜。
 保存相同旁白不清除产物，提交结果待核实的配音须先核实才能修改。
 
-`stage` 可选：`auto`、`script`、`discover`、`references`、`variants`、`storyboard`、`prompts`、`video`、`voice`、`edit`。`auto` 自动推进到下一个人工确认点或完成成片。其余前四项属于全剧，不能限定分集；省略 `episode_numbers` 时处理所有已选剧本分集。`postprocess` 使用专门接口。
+`stage` 可选：`auto`、`script`、`discover`、`references`、`variants`、`storyboard`、`prompts`、`video`、`voice`、`edit`、`optimize`。`auto` 自动推进到下一个人工确认点或完成成片。`script`、`discover`、`references`、`variants` 属于全剧，不能限定分集；省略 `episode_numbers` 时处理所有已选剧本分集。`postprocess` 使用专门接口。
+`auto`、`video` 和 `optimize` 可使用 `RepairRejectedReferences:true` 允许为已定位的被拒参考图生成替代图；
+省略该字段仍可自动复用已验证的替代图，不为换图发起付费模型调用。
+
+已保存的视频可按当前模型重做：片段面板提供“按当前模型重做片段”，分集卡片提供
+“按当前模型重做本集”。重做创建独立的视频新版本并切换到该版本，继承已确认剧本、
+分镜、参考素材和有效配音，只重新生成目标片段，完成后自动合成该集声音与字幕。
+原作品及其账本保留，可用“会话项目”切回；新版本账本只记录新增费用。
+单片段所在集仍有未完成镜头时，先保存新版片段，其他镜头完成后再合成。
+
+```bash
+curl -X POST "$BASE/api/sessions/$SESSION/actions" \
+  -H "Authorization: Bearer $API_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"Action":"video_remake","TargetId":"已保存镜头ID","EpisodeNumbers":[1],"VideoModelId":"seedance-pro","VideoResolution":"720p","VideoAmbientAudio":true,"AllowPaidRetry":true,"RequestId":"remake-clip-v1"}'
+```
+
+`TargetId` 为空时重做 `EpisodeNumbers` 内各集的全部片段；所有目标片段须已保存，
+未完成片段继续使用生成或失败重试。先通过 `/sessions/{id}/models` 保存模型选择，
+重做参数必须与当前会话选择一致。原项目必须没有排队/运行中的任务或未核实请求；
+新模型须支持原画幅、镜头时长、参考与声音方案。重做会产生视频生成及必要的检查费用，
+仅重新合成声音与字幕仍使用 `Action=export`，不会重新生成视频。
+
+重做面板可在提交前选择环境声音。`VideoAmbientAudio` 省略时继承原项目，
+显式 `true` 要求模型支持原生音轨，显式 `false` 关闭环境声音需求；
+原生对白开启时仍会生成对白音轨。该选项只作用于新版本，原项目与旧视频不变。
+后期配音与环境声音独立；环境声音包括分镜指定的场景声与动作音效，
+背景音乐需使用真实音频素材添加后期音轨。已有无声视频不能靠切换设置或重新播放补出声音。
+
+已完成镜头的分集可使用 `POST /api/projects/{id}/episodes/{number}/editing` 编辑成片，
+需 `Idempotency-Key`。UI 入口在成片播放器下方的「编辑声音与字幕」。
+该接口返回 202 后台任务；通过 `POST /api/jobs/{id}` 查询状态，成功后 `output` 为新成片。
+处理失败时任务为 failed，旧成片及已保存的编辑方案保留。
+
+```json
+{
+  "SourceAudio": "existing",
+  "SourceVolume": 1,
+  "Tracks": [{
+    "File": "已上传音频的文件名.wav", "Name": "环境音",
+    "Volume": 0.2, "Start": 2, "End": 10, "Offset": 0,
+    "Loop": true, "Fade": 0.3
+  }],
+  "Subtitles": "custom",
+  "Bilingual": true,
+  "Cues": [{
+    "Start": 2, "End": 5,
+    "Text": "有东西在上升\nSomething is rising."
+  }]
+}
+```
+
+音频先通过 `POST /api/files` 的 `File` multipart 字段上传（MP3/WAV/M4A）。
+`SourceAudio=existing` 沿用镜头当前声音方案及已有配音；`original` 仅取原视频片段音轨；
+`mute` 静音基础音轨，但仍播放新添加的音轨。音量为线性倍率（1=100%），最大 2。
+每条音轨的 `Start/End` 是本集时间轴，`Offset` 是音频素材内的起点；短音频默认播放一次，
+勾选 `Loop` 才循环。`Fade` 为每端淡入淡出秒数。最多 16 条音轨。
+字幕的时间区间须按顺序、不得重叠或超出实际片段总时长；`Subtitles=none`
+删除后期字幕，`custom` 使用手写或 SRT 导入的时间轴。双语字幕共享时间区间，正文首行中文、
+后续英文，系统不会在该入口自动翻译或创作字幕。
+
+本入口只做本地 FFmpeg 混音与字幕烧录，不调用文本、配音或视频生成模型。
+字幕与新增音轨始终从原镜头重建，避免在旧成片上重复混音或覆盖已烧录字幕。
+视频模型本身已生成在画面里的文字无法通过删除后期字幕移除。
+成功后保存 `episodes[].postproduction` 和 `output`，
+旧版本追加到 `episodes[].output_history`，编辑面板中可选择预览和下载；
+再次点击「重新合成声音与字幕」沿用已保存的后期方案。
+
+编辑面板还提供「按要求自动生成」，先生成可试听、可修改的草稿，再通过上面的本地编辑接口合成。
+`POST /api/projects/{id}/episodes/{number}/editing/generate` 携带 `Idempotency-Key`，请求示例：
+
+```json
+{
+  "Requirements": "根据画面编写简短中文旁白，保留停顿，生成中英双语字幕",
+  "Target": "both",
+  "TextModel": "deepseek",
+  "SpeechModel": "minimax-speech",
+  "VoiceId": "Chinese (Mandarin)_Reliable_Executive",
+  "Bilingual": true
+}
+```
+
+模型 ID 与音色须以 `POST /api/models` 返回的实际配置为准，示例值不能直接当作账户可用配置。
+`Target` 为 `voice`、`subtitles` 或 `both`；仅字幕模式不需要 `SpeechModel/VoiceId`。
+接口返回后台任务，通过 `POST /api/jobs/{id}` 查询，成功后 `output` 包含 `tracks/cues/target/bilingual/plan`。
+生成使用所选文本与配音模型并记录费用；字幕依据已有画面描述与用户要求创作，不代表识别了原声。
+当前未接入音乐或环境音生成模型，这两类音轨仍通过上传添加。
+配音按实测时长处理：轻微超时最多调速 15%，明显超时自动压缩一次并重新配音；
+仍超时或修订无进展时保留原稿并停止，禁止截断朗读或反复请求。
+草稿与原成片隔离，生成配音替换编辑器中的音轨，生成字幕替换时间轴，试听确认后才保存。
+保存时可携带 `GenerationJobId`，用于重新打开面板时区分已保存方案与尚未合成的草稿。
+相同要求、模型与音色的任务复用已有结果；结果未知的请求不会自动重新提交付费生成。
+
+重复 `RequestId` 不创建第二个版本或任务；版本、任务和会话切换同事务保存。
+项目 `video_remake` 返回来源项目、目标镜头、分集与初始任务 ID；重启后从保存的断点续跑，
+已有远程任务继续查原模型，结果未知时保留请求并停止重复付费。
 
 剧本/分镜生成后进行独立文本审稿并最多自动优化两轮，保存可用版本继续，不因剩余编辑意见令任务失败。`quality` 笔记记录 `scope/passed/mock/issues`，每条含 `severity/location/evidence/fix`；优化完成记录额外含 `optimization="completed"`、`rounds`、`revision_note`。`passed=false` 表示仍有编辑建议，不代表制作失败。新增视频及已确认失败的重试在提交前自动优化待生成镜头的提示词，保留已确认剧情、旁白、镜头及原任务查询逻辑。相同调用复用文本缓存，已完成的视频前优化按内容指纹复用，额外文本费用记录到账本并更新制作预估。结构不匹配的修订保留上一版可用内容，供应商异常仍按实际故障处理。可通过项目 `notes` 查询记录；已进入制作的整体结构调整请复制新项目。文本通过不代表成片质量或投放效果通过。
 
@@ -124,12 +219,76 @@ curl -X POST "$BASE/api/projects/$PROJECT/scripts/revise" \
 `shot.preflight` 返回 `issues/warnings/remedies/reference_asset_ids/audio_seconds/cue` 与内容指纹。
 `passed` 表示文本、音频时长和实际人物参考覆盖通过，不代表实际画面或口型已验证。
 无报告的旧项目会在下次生成前检查，原任务查询不受影响。
+
+视频供应商明确拒绝参考图时，`shot.remote.submission_state="rejected"`，不要求补录不存在的任务编号。
+`remote.error.references` 按实际提交顺序定位全部被拒图片，包含 `key/asset_id/variant_index/name`；
+`variant_index` 从 0 开始。被拒图片的内容指纹保存在项目中，重启或清除旧任务后仍生效。
+同模型使用这些原图时，在付费审稿、配音和提交前拦截；已提交的其他任务仍可查询。
+在“处理失败镜头”面板选择被拒图片并导入替换图，替换仅用于此镜头，不改变共享素材或已完成产物：
+
+```bash
+curl -X POST "$BASE/api/projects/$PROJECT/episodes/1/shots/$SHOT/reference" \
+  -H "Authorization: Bearer $API_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"Url":"https://example.com/replacement.png","ReferenceKey":"char_linzhao:variant:0"}'
+```
+
+`ReferenceKey` 使用响应中的真实 `key`。省略时选择尚未替换的第一张被拒图；
+多张图片同时被拒时需逐张替换。导入不调用模型，重新生成仍需付费授权。
+本地检查通过不能保证供应商审核通过；新图片再次被拒时保存新的原因和定位。
+方舟真人隐私类拒绝的自动优化可使用同账号的 Seedream 5.0 Flash 或 Pro 文生图，
+不要求必须配置 Pro。使用 `ep-*` 接入点时，`display_version` 必须对应接入点的真实底层版本；
+`GET /models` 的 `version/portrait_text_to_image` 用于展示版本与可用能力，
+实际请求仍使用配置的接入点 ID。原图来源、账号与版本检查仍须通过。
+
+声音方案将对白与环境声分开：`brief.native_audio` 控制原生对白，
+`brief.voiceover` 控制后期旁白，`brief.delivery.ambient_audio` 控制环境声（默认 `true`，
+保存在既有 JSON 配置中）。支持音频的 Seedance 模型在原生对白或环境声开启时提交
+`generate_audio=true`；后期旁白和无旁白模式都可生成环境声，且系统声音合同禁止新增对白。
+不支持音频的模型保持原请求格式，界面提示环境声需后期添加。声音价格、制作预估及费用预留
+按实际音频生成开关计算。可通过会话模型设置接口保存环境声开关：
+
+```bash
+curl -X POST "$BASE/api/sessions/$SESSION/models" \
+  -H "Authorization: Bearer $API_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"Model":"deepseek","ModelOverrides":{"video":"seedance-pro"},"Delivery":{"subtitles":"none","ambient_audio":true}}'
+```
+
+改变环境声设置仅使待提交请求重新准备；已提交任务、片段与费用记录保留。
+新下载片段检查实际音轨并返回 `clip.has_audio`；供应商返回无音轨时保存原片及
+`audio_warning`，不自动付费重做。无旁白合成默认保留实际原声，明确设置镜头
+`audio_source="silence"` 时保持静音。普通导出在环境声开启时会检测实际混音，
+仅在没有明确要求静音、持续至少 4 秒的近静区间补通用底声并复测，结果记录在
+`output.ambient_repair`。已有无音轨原片不会被修改；需要具体环境音效或音乐时可添加后期音轨。
+策略笔记中的 BGM 与混音要求属于文字设计，保存笔记不生成音乐，
+也不保证模型输出满足精确响度、频率和跨镜头音乐编排。
+
 任一目标集有明显配音超时、参考容量不足/不可用，或两轮优化后仍有技术冲突时，
 常规批量生成跳过问题镜头，通过检查的镜头继续；可选择 `Action=optimize` 或 `Stage=optimize`
 局部压缩台词、重新配音及复审后继续。原台词、原音频及已完成片段保留，单镜重试仍先核实原任务。
 审稿 issue 支持 `category=editorial/timing/identity/execution/continuity`，
 默认 `editorial` 兼容旧缓存；生成前 `blocker` 或技术类 `major` 阻断，剩余审美建议继续保存。
 `continuity` 为跨镜头动作、空间或道具连续性冲突，属于技术类。
+`cut` 允许省略中间动作、改变景别或画面可读性；跨切镜的连续性阻断须提供
+`cut_conflict={earlier_shot_id,later_shot_id,earlier_quote,later_quote}`，
+两段引文须分别来自当前前镜 `end_state` 和后镜 `start_state`，证明同一事件的状态冲突。
+仅要求补拍中间过程或让远景保持近景清晰度的旧建议不再阻断。`continue` 仍严格检查动作、
+状态与参考的一致性。建议要求修改已提交镜头时，系统生成可修改端的边界修复要求，
+原建议保存在 `original_requested_fixes`，并以 `fixed_boundary_contract` 供独立复查。
+新分镜完成设计后，以及旧分镜确认或提示词准备完成时，统一执行生成前技术检查与自动修复：
+检查动作衔接、人物参考容量、声音方案及配音时间窗；同轮合并处理可修复问题，
+通过后才交付分镜或继续提交视频。配音可在此阶段提前准备并复用，尚未提交任何视频任务。
+确认按钮只改变授权状态，不改变内容；相同内容在确认、存档恢复后复用已通过的检查，
+模型、素材、台词或画面发生真实变化时重新检查。
+修订响应的 `direction_ids` 若与镜头不匹配，共用链路按服务端各方向的
+`editable_shot_ids` 修正关联元数据，保留原始响应与正文；完整候选仍须通过结构、参考、
+声音与衔接校验，各优化方向仍由独立审稿逐项复查。已保存的同类失败补丁可本地恢复，
+不再次购买修订请求；已提交镜头、成片、配音及费用记录保留。
+缺少必要内容、无有效修改或供应商结果未知时仍保留断点并停止重复付费请求，
+不会以猜测补写内容换取通过。
+停止重复修订的范围保存在 `stalled_scope`，其他镜头完成不会重置这些镜头的失败次数。
+生成前修复报错时停止新增视频提交，继续查询并保存已接受任务的结果；
+未知付费文本结果始终保留核实门禁。镜头面板展示本镜头的技术冲突或参考图拒绝原因，
+避免将整集修订失败误显示为所有镜头的故障。
 已知分类兼容首尾空白及大小写，未知分类仍报错并保存响应；提示词分类扩展后仍能复用旧缓存，
 格式失败的已保存结果先本地解析，未知 POST 不会自动重发。
 原生声音在生成前只能预估时长，实际对白与口型须生成后复核；导出字幕必须提供镜头内时间轴
@@ -186,6 +345,7 @@ H3 使用 768P/2K，H3 Max 使用 480p/768P；实际 HTTP 请求将 480p 转成�
 | `POST /sessions/list` | 会话历史与所选模型 |
 | `POST /sessions/{id}` | 会话、Conversation 消息、关联项目、制作任务和下一步 |
 | `POST /sessions/{id}/update` | `{"Name":"新名称"}` 或 `{"Pinned":true}`，也可同时提交；返回更新后的会话，正在响应时返回 409 |
+| `POST /sessions/{id}/models` | `{"Model":"deepseek","ModelOverrides":{"video":"seedance-pro"},"Resolution":"720p"}`；同步保存会话和当前项目模型，可选 `VoiceId`；保留已提交媒体，不调用供应商，正在响应或项目执行中时返回 409 |
 | `POST /sessions/{id}/delete` | 删除会话及历史消息、回答事件和用量记录，返回 `{"id":"会话ID","deleted":true}`；正在响应返回 409，不存在返回 404 |
 | `POST /sessions/{id}/chat` | 消息与模型选择，返回 SSE |
 | `POST /sessions/{id}/chat/resume` | `{"MessageId":"回答消息ID","FromIndex":3}`，仅续接该回答；兼容 RequestId |
@@ -338,6 +498,8 @@ SSE 的错误、工具失败、状态快照及重放也执行相同处理。工�
 
 `retry` 需要勾选仅原任务确认失败后可能再次计费的授权，始终只保存队列任务及 `previous_remote`。Worker 执行时查询原任务：运行中终止本次重试并提示继续等待；成功下载原片段；确认 `failed/cancelled/expired` 后才同事务清除镜头断点并写入开始重试事件。查询失败、状态不明、任务编号缺失或镜头已换任务时不会重新提交。重试已开始后，排队恢复只查询新任务，不重复清除或提交。界面通过任务事件的 `retry_outcome` 与 `message` 展示 `running/completed/regenerating/regenerated/unconfirmed/changed` 结果，关闭后重新打开也可查看。排队不修改正在使用的项目快照，幂等键重放返回同一任务，相同待处理操作复用队列任务。已完成片段、其他镜头、配音及费用账本保留。
 
+生成前检查发现跨镜问题时，自动优化可联合修改相关的未提交邻镜，并保存原分镜；单镜操作仍只提交所选镜头的视频。已完成、运行中、结果未知及其他失败任务保持原状，修复范围内仍有阻塞问题时不清除原任务断点。审稿以实际 `speech_plan/narration` 判断人声，静默计划下的历史画外引语不视为实际对白。修复后的画面、起止状态、参考与声音方案通过检查后自动继续；文本请求结果未知时仍先恢复已有结果，避免重复付费。可离线运行 `.venv/bin/python -m scripts.verify_boundary_optimization` 验证跨镜修复与提交范围。
+
 ```bash
 # 查看最新进度；提交未知时可将 null 替换为已有任务编号。
 curl -X POST "http://127.0.0.1:8000/api/projects/$PROJECT_ID/episodes/1/shots/$SHOT_ID/check" \
@@ -404,3 +566,49 @@ curl -sS http://127.0.0.1:8000/api/projects/PROJECT_ID/notes \
 
 产物历史的 `content.changes` 采用字段/数组索引路径，`content.removed` 表示删除项；
 按 `project_revision` 升序从初始快照应用可回溯制作状态。当前完整状态仍读取项目详情。
+
+视频输入图片被明确拒绝时，镜头 `remote.error.kind` 为 `input_image_rejected`；
+`references` 保存被拒绝的素材 ID、变体索引与内容指纹，不包含供应商签名地址。
+系统保留原请求，继续查询其他已受理镜头，阻止同一模型再次接收已拒绝图片。
+没有返回图片索引时，面板列出待检查输入，不推测具体哪张图片被拒绝。
+
+在镜头处理面板导入满足模型要求的新图，对应接口如下。替换只影响此镜头，
+不重置共享素材、分镜、配音或历史视频；导入不调用模型。重新生成仍需明确费用确认。
+
+从失败卡片点击「处理被拒参考图」可直接打开有问题的镜头。即使镜头在预检被拦、尚未提交视频，
+也可用面板中的「自动优化并继续」为已定位的参考图创作替代图，无需手动准备图片地址。
+需先勾选文本/图片调用与后续视频费用授权；关闭「优化后自动继续制作此镜头」可只生成替换图。
+系统仅处理选定镜头，按已保存的图片结果恢复，自动适配最多两轮；
+结果未知时停止重复提交。其他已受理或可制作镜头按原流程继续处理。
+
+```bash
+curl -sS -X POST http://127.0.0.1:8000/api/projects/PROJECT_ID/episodes/1/shots/SHOT_ID/optimize-reference \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: optimize-shot-v1' \
+  -d '{"AllowPaidRetry":true,"ResumeVideo":true}'
+```
+
+返回排队任务，进度从任务 `events` 与镜头 `reference_optimization` 查看。
+`ResumeVideo:false` 只优化图片；可传 `ReferenceKey` 单独优化某张图，自动继续前须解决全部被拒输入。
+`RestoreStyle:true` 显式重新优化已替换的参考图，用于恢复旧优化方案改变的项目风格；
+界面对应「按项目风格重新优化」。原替换图保存在优化槽的 `previous_image` 中，不覆盖共享素材。
+Seedance 真人信息拒绝采用同账号 Seedream 5.0 原始文生图产物恢复，保持项目视觉风格；
+图片模型不满足这一来源要求时在排队前返回提示，不自动换模型或调用付费接口。
+原图与生成结果并存，替换只用于当前镜头。当前集片段全部完成时复用配音和字幕重新合成，
+保存原成片历史。优化不承诺供应商审核通过，再次拒绝时仍显示原因并提供优化或手动替换入口。
+
+```bash
+curl -sS -X POST http://127.0.0.1:8000/api/projects/PROJECT_ID/episodes/1/shots/SHOT_ID/reference \
+  -H 'Content-Type: application/json' \
+  -d '{"Url":"https://example.org/original-character.png","ReferenceKey":"CHARACTER_ID:variant:1"}'
+```
+
+`Url` 也可为 `asset://asset-…`，仅适用于 Seedance 的当前账号可用官方人像资产。
+系统按原样传给视频接口，不下载为图片、不伪造资产授权或可用状态；最终由供应商验证。
+
+旧任务丢失拒绝定位信息时，可从本地已保存的供应商诊断恢复。脚本默认只预览，
+`--apply` 在项目无运行任务时原子补回错误信息并保存本地原始快照，不提交模型请求：
+
+```bash
+python -m scripts.repair_video_rejections PROJECT_ID
+python -m scripts.repair_video_rejections PROJECT_ID --apply
+```

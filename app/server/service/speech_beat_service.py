@@ -7,14 +7,24 @@ Narration visual beat plan retaining audio and the full speech plan; explicitly 
 inter-sentence timing as estimated.
 """
 import re
+import math
 
 from app.domain.entities import SpeechBeat
+from app.domain.commands import Cue
 from app.domain.narration import estimate_narration
+from app.domain.subtitle import SpeechTimelineError, validate_subtitle_cues
 
 
 def beat_window(shot):
     cue = shot.narration_timing.get("cue", {})
-    return float(cue.get("start", shot.narration_start)), float(cue.get("end", shot.duration))
+    try:
+        start = float(cue.get("start", shot.narration_start))
+        end = float(cue.get("end", shot.duration))
+    except (AttributeError, TypeError, ValueError) as error:
+        raise SpeechTimelineError(f"镜头 {shot.order} 当前配音时间窗无效，无法编排旁白节拍") from error
+    if not math.isfinite(start) or not math.isfinite(end) or not 0 <= start < end <= shot.duration:
+        raise SpeechTimelineError(f"镜头 {shot.order} 当前配音时间窗无效，无法编排旁白节拍")
+    return start, end
 
 
 def validate_speech_beats(shot):
@@ -41,8 +51,21 @@ def ensure_speech_beats(shot):
     Initialize or reallocate after measured narration windows change; retain valid model plans
     unchanged.
     """
-    if not shot.narration.strip() or (shot.speech_plan and any(
-            line.source == "native" for line in shot.speech_plan)):
+    if shot.speech_plan and any(line.source == "native" for line in shot.speech_plan):
+        return
+    if not shot.narration.strip():
+        # Silent storyboard responses sometimes put authored captions in the
+        # speech-beat field. Move them losslessly, never drop or voice the text.
+        if shot.speech_plan in (None, []) and not (shot.voice or shot.remote or shot.clip):
+            if shot.speech_beats:
+                captions = [Cue(text=b.text, start=b.start, end=b.end) for b in shot.speech_beats]
+                if shot.subtitle_cues and shot.subtitle_cues != captions:
+                    raise SpeechTimelineError(f"镜头 {shot.order} 存在两份不同的静默字幕时间轴，需确认字幕原稿")
+                candidate = shot.model_copy(deep=True)
+                candidate.subtitle_cues = captions
+                validate_subtitle_cues(candidate)
+                shot.subtitle_cues = candidate.subtitle_cues
+            shot.speech_beats = []
         return
     if shot.speech_beats:
         try:
@@ -55,8 +78,6 @@ def ensure_speech_beats(shot):
         parts = [shot.narration]
     weights = [max(estimate_narration(part, shot.duration)["estimated_seconds"], 0.1) for part in parts]
     start, end = beat_window(shot)
-    if not 0 <= start < end <= shot.duration:
-        raise ValueError("当前配音时间窗无效，无法编排旁白节拍")
     cursor, cumulative, total = start, 0, sum(weights)
     beats = []
     for index, (part, weight) in enumerate(zip(parts, weights, strict=True)):
@@ -73,12 +94,17 @@ def canonical_video_prompt(project, shot):
     Deterministic execution draft of repaired storyboards; independent prompts must not rewrite
     actions or start/end states.
     """
-    sections = [shot.visual, "运镜：" + shot.camera]
+    from app.server.service.storyboard_capability_service import camera_image_text, image_instruction_text
+
+    sections = [image_instruction_text(shot.visual, project.assets),
+                "运镜：" + camera_image_text(shot, project.assets)]
     if shot.start_state:
-        sections.append("起始状态：" + shot.start_state)
+        sections.append("起始状态：" + image_instruction_text(shot.start_state, project.assets))
     if shot.end_state:
-        sections.append("结束状态：" + shot.end_state)
-    sections.extend(["衔接：" + shot.continuity, "节拍：" + shot.beat])
+        sections.append("结束状态：" + image_instruction_text(shot.end_state, project.assets))
+    # Story explanations and quoted dialogue stay in the storyboard and audio
+    # plan. Compile only the actual image, movement and state into video input.
+    sections.append("衔接：" + shot.continuity)
     if shot.sound:
         sections.append("环境声：" + shot.sound)
     if shot.speech_beats:
