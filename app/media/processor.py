@@ -4,6 +4,7 @@
 import asyncio
 import ipaddress
 import mimetypes
+import math
 import re
 import shutil
 import socket
@@ -16,6 +17,7 @@ from app.domain import Cue, PostProcess, uid
 from app.domain.narration import audio_source, narration_cue, needs_voice, voice_window
 from app.media.ambience import fill_silence
 from app.media.subtitle_layout import document as subtitle_document
+from app.domain.subtitle import missing_speech_subtitles, subtitle_segments, merge_subtitle_cues
 
 
 class MediaProcessor:
@@ -111,6 +113,37 @@ class MediaProcessor:
         if not match:
             raise ValueError("无法读取媒体时长")
         return int(match[1]) * 3600 + int(match[2]) * 60 + float(match[3])
+
+    async def audio_levels(self, path, start, end):
+        """Measure source energy over the actual speech window, excluding silent tails."""
+        report = await self.run("-i", path, "-vn", "-af",
+                                f"atrim=start={start}:end={end},asetpts=PTS-STARTPTS,volumedetect",
+                                "-f", "null", "-", capture=True)
+        mean = re.search(r"mean_volume:\s*(-?[\d.]+)\s*dB", report)
+        peak = re.search(r"max_volume:\s*(-?[\d.]+)\s*dB", report)
+        if not mean or not peak:
+            raise ValueError("无法测量声音强度，原成片保留")
+        return {"mean_db": float(mean[1]), "peak_db": float(peak[1])}
+
+    async def voice_mix(self, voice, clip, spoken, narration_start, *, background=False):
+        start, end = spoken["start"], spoken["end"]
+        levels = await self.audio_levels(voice, start - narration_start, end - narration_start)
+        # Limit both amplification and peak level; no TTS or video regeneration.
+        gain_db = min(18.0, -20.0 - levels["mean_db"], -3.0 - levels["peak_db"])
+        gain = 10 ** (gain_db / 20)
+        result = {"voice_gain": gain, "voice_mean_db": levels["mean_db"],
+                  "voice_gain_db": round(gain_db, 2), "speech_start": start, "speech_end": end,
+                  "measurement": "source_energy", "target_margin_db": 10.0}
+        if background:
+            original = await self.audio_levels(clip, start, end)
+            background_db = min(20 * math.log10(0.35),
+                                levels["mean_db"] + gain_db - original["mean_db"] - 10)
+            result.update(background_gain=10 ** (background_db / 20),
+                          background_mean_db=original["mean_db"],
+                          background_gain_db=round(background_db, 2),
+                          margin_db=round(levels["mean_db"] + gain_db
+                                          - original["mean_db"] - background_db, 2))
+        return result
 
     async def video_dimensions(self, path):
         report = await self.probe(path)
@@ -298,6 +331,7 @@ class MediaProcessor:
                 raise ValueError(f"镜头 {shot.order} 视频时长不足，请重新生成或调整分镜")
             audio = None
             local_cue = None
+            mix = None
             source = audio_source(shot, brief)
             native = source in {"native", "native_then_voiceover"}
             if source == "native_then_voiceover" and not shot.narration.strip():
@@ -334,19 +368,15 @@ class MediaProcessor:
             if source == "voiceover" and audio and audio != clip and brief.preserve_original_audio:
                 if re.search(r"Stream .*Audio:", await self.probe(clip)):
                     source = "original_with_voiceover"
+            if local_cue:
+                mix = await self.voice_mix(audio, clip, local_cue, shot.narration_start,
+                                           background=source == "original_with_voiceover")
             if brief.delivery.subtitles != "none":
                 if shot.subtitle_cues:
                     from app.domain.subtitle import validate_subtitle_cues
                     validate_subtitle_cues(shot)
-                    cues.extend(Cue(start=offset + cue.start, end=offset + cue.end,
-                                    text=(subtitle_texts or {}).get(f"{shot.id}:caption:{i}", cue.text))
-                                for i, cue in enumerate(shot.subtitle_cues))
-                elif local_cue:
-                    cues.append(Cue(start=offset + local_cue["start"], end=offset + local_cue["end"],
-                                    text=(subtitle_texts or {}).get(shot.id, shot.narration)))
-                if shot.subtitle_cues:
-                    pass
-                elif native and not shot.clip.get("subtitle_review"):
+                local_cues = subtitle_segments(shot, local_cue, subtitle_texts)
+                if native and not shot.clip.get("subtitle_review"):
                     # 原生混合声不能用静音检测确定对白，更不能用镜头长度伪造对齐。
                     # Silence detection cannot establish dialogue in mixed native audio; shot duration cannot
                     # substitute for real alignment.
@@ -359,21 +389,26 @@ class MediaProcessor:
                                          "请提供 clip.subtitle_cues，或选择后期配音后重新合成")
                     if any(c.end > shot.duration for c in native_cues):
                         raise ValueError(f"镜头 {shot.order} 原生字幕超出镜头时间")
+                    if any(a.end > b.start for a, b in zip(native_cues, native_cues[1:], strict=False)):
+                        raise ValueError(f"镜头 {shot.order} 原生字幕时间轴重叠或顺序错误")
                     if local_cue and any(c.end > shot.narration_start for c in native_cues):
                         raise ValueError(f"镜头 {shot.order} 原声对白与后期旁白重叠，请调整旁白开始时间")
                     if brief.delivery.subtitles != "zh":
                         raise ValueError("原生对白翻译字幕需要逐句校准时间轴，请先使用中文字幕或后期配音")
-                    cues.extend(Cue(start=offset + c.start, end=offset + c.end, text=c.text) for c in native_cues)
-                elif shot.narration and not local_cue:
+                    local_cues = merge_subtitle_cues([*native_cues, *local_cues])
+                elif not native and shot.narration and not local_cue:
                     raise ValueError(f"镜头 {shot.order} 有台词但没有启用有效声音来源，请检查声音方案")
+                cues.extend(Cue(start=offset + cue.start, end=offset + cue.end, text=cue.text)
+                            for cue in local_cues)
             if shot.audio_source == "silence":
                 intentional_silence.append((offset, offset + shot.duration))
             timeline.append({"shot_id": shot.id, "start": offset, "end": offset + shot.duration,
                              "audio_source": source if audio else "silence",
                              "voice_start": offset + shot.narration_start if local_cue else None,
                              "speech_start": offset + local_cue["start"] if local_cue else None,
-                             "speech_end": offset + local_cue["end"] if local_cue else None})
-            prepared.append((shot, clip, audio, source))
+                             "speech_end": offset + local_cue["end"] if local_cue else None,
+                             **({"voice_mix": mix} if mix else {})})
+            prepared.append((shot, clip, audio, source, mix))
             offset += shot.duration
         # 同一时间轴验证发生在 FFmpeg 编码之前。
         # Validate the shared timeline before FFmpeg encoding.
@@ -382,12 +417,16 @@ class MediaProcessor:
             if cue.start < previous:
                 raise ValueError("字幕时间区间不能重叠")
             previous = cue.end
+        if brief.delivery.subtitles != "none":
+            gaps = missing_speech_subtitles(timeline, cues)
+            if gaps:
+                raise ValueError(f"台词字幕覆盖不完整：{gaps}；原成片保留")
         normalized = []
         width, height = self.dimensions(brief.ratio, brief.resolution)
         listing = self.new(".txt")
         output = self.new(".mp4")
         try:
-            for shot, clip, audio, source in prepared:
+            for shot, clip, audio, source, mix in prepared:
                 # PCM 中间音轨避免每段 AAC 编码延迟；总音轨仅在最后编码一次。
                 # PCM intermediate tracks avoid per-segment AAC delay; encode the complete track only once at the
                 # end.
@@ -405,6 +444,8 @@ class MediaProcessor:
                            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,fps=24,setsar=1,"
                            f"tpad=stop_mode=clone:stop_duration=0.15,trim=end_frame={shot.duration * 24}")
                 audio_filters = "aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS,"
+                if mix:
+                    audio_filters += f"volume={mix['voice_gain']},"
                 if audio and audio != clip:
                     audio_filters += f"adelay={round(shot.narration_start * 1000)}:all=1,"
                 audio_filters += (
@@ -429,7 +470,7 @@ class MediaProcessor:
                     original_filters = (
                         "aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS,"
                         f"apad=whole_len={shot.duration * 48000},atrim=end_sample={shot.duration * 48000},"
-                        f"volume=0.35:enable='between(t,{start},{end})'")
+                        f"volume={mix['background_gain']}:enable='between(t,{start},{end})'")
                     args = ["-i", clip, "-i", audio, "-map", "0:v:0",
                             "-filter_complex",
                             f"[0:a:0]{original_filters}[original];[1:a:0]{audio_filters}[voice];"
@@ -442,11 +483,11 @@ class MediaProcessor:
                                "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p",
                                "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2", out)
             listing.write_text("\n".join(f"file '{p.name}'\nduration {s.duration}"
-                                         for p, (s, _, _, _) in zip(normalized, prepared, strict=True)))
+                                         for p, (s, _, _, _, _) in zip(normalized, prepared, strict=True)))
             final_audio_filters = "aresample=async=1:first_pts=0"
             # Loudness normalization has no meaningful target for generated silence;
             # some FFmpeg versions produce non-finite samples for short silent films.
-            if any(audio for _, _, audio, _ in prepared):
+            if any(audio for _, _, audio, _, _ in prepared):
                 final_audio_filters += ",loudnorm=I=-16:TP=-1.5:LRA=11"
             await self.run("-f", "concat", "-safe", "1", "-i", listing,
                            "-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy",
@@ -479,12 +520,18 @@ class MediaProcessor:
         return {**await asyncio.to_thread(self.artifact, output),
                 **({"subtitles": srt.name} if srt else {}), "seconds": offset,
                 "subtitle_cues": [c.model_dump() for c in cues],
+                "delivery_checks": {"subtitle_coverage": (
+                    "disabled" if brief.delivery.subtitles == "none" else
+                    "review" if any(s.clip.get("subtitle_review") for s in episode.shots) else "passed"),
+                                    "audio_mix": ("measured_sources" if any(e.get("voice_mix") for e in timeline)
+                                                  else "source_preserved"),
+                                    "visual_review": "pending"},
                 **({"subtitle_layout": subtitle_layout} if subtitle_layout else {}),
                 **({"ambient_repair": ambience} if ambience else {}),
                 "delivery": brief.delivery.model_dump(), "subtitles_burned": bool(srt),
                 "subtitle_alignment": "measured_audio_and_provided_cues" if any(
-                    source == "native_then_voiceover" for _, _, _, source in prepared)
-                    else "provided_cues" if all(source == "native" for _, _, _, source in prepared)
+                    source == "native_then_voiceover" for _, _, _, source, _ in prepared)
+                    else "provided_cues" if all(source == "native" for _, _, _, source, _ in prepared)
                     else "measured_audio",
                 "subtitle_granularity": "utterance", "timeline": timeline,
                 "audio_source": timeline[0]["audio_source"]

@@ -20,7 +20,8 @@ export function scriptPreview(project, jobs = []) {
       selectable: saved.length > 0 && saved.every(c => c.episodes.length === project.brief.episodes),
       revisionDraft: { ...draft, status: owner?.status } };
   }
-  const status = !drafts.length ? "" : owner?.status === "running"
+  const status = !drafts.length ? "" : draft.quality_status === "needs_repair"
+    ? (draft.quality_message || t("待复核草稿 · 审稿未完成")) : owner?.status === "running"
     ? t("待审阅初稿 · {0}", [draft.round ? `第 ${draft.round} 轮优化后复审中` : "审稿中"])
     : owner?.status === "queued" ? t("待审阅初稿 · 等待继续审稿") : t("待复核草稿 · 审稿未完成");
   const candidates = drafts.length ? drafts.map(candidate => ({

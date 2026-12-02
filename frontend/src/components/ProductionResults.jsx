@@ -176,6 +176,7 @@ export default function ProductionResults({ snapshot, api, action, updateNarrati
         {scripts.revisionDraft?.candidate_id === candidate.id && <details>
           <summary>{t("修改中的新版 · 第")}{scripts.revisionDraft.episode_number}{t("集")}{["running", "queued"].includes(scripts.revisionDraft.status) ? t(" · 待审阅") : t(" · 尚未完成")}</summary>
           <p>{scripts.revisionDraft.feedback}</p>
+          {scripts.revisionDraft.quality_message && <p>{scripts.revisionDraft.quality_message}</p>}
           <p className="muted">{t("整份新版尚未替换当前方案。可在任务详情中查看进度或处理失败。")}</p>
           {scripts.revisionDraft.candidates.flatMap(c => c.episodes).map(e =>
             <div key={e.number}><h4>{t("第")}{e.number}{t("集 ·")}{e.title}</h4><pre>{e.script}</pre></div>)}
@@ -237,6 +238,11 @@ export default function ProductionResults({ snapshot, api, action, updateNarrati
         <h3>{asset.name}</h3>{preview(asset.reference, "image")}
         <ReferenceProgress record={asset.reference} jobs={jobs} next={snapshot.next}
           assetId={asset.id} progress={progress} />
+        {asset.reference?.visual_review && <div className="muted" role="status">
+          <p>{t(asset.reference.visual_review.reason)}</p>
+          {(asset.reference.visual_review.checks || []).filter(check => check.status !== "clear")
+            .map(check => <p key={check.sample_id}>{check.evidence}{check.fix && ` · ${check.fix}`}</p>)}
+        </div>}
         {variantPending && <ReferenceProgress record={variantPending} jobs={jobs} stage="variants"
           next={snapshot.next} compact label={t("变体已完成 {0} / {1}", [variantDone, variants.length])} />}
         <p>{asset.description}</p>
@@ -245,6 +251,7 @@ export default function ProductionResults({ snapshot, api, action, updateNarrati
           {variants.map((variant, i) => <div key={i}>{preview(variant, "image")}
             <ReferenceProgress record={variant} jobs={jobs} stage="variants" next={snapshot.next}
               compact label={variant.label || t("变体 {0}", [i + 1])} />
+            {variant.visual_review && <p className="muted">{t(variant.visual_review.reason)}</p>}
           </div>)}
         </details>
         {asset.approved ? <>

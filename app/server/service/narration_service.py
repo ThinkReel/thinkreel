@@ -33,14 +33,18 @@ class NarrationOperations:
                    "measured_seconds": shot.voice.get("seconds")}
         return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
 
-    async def repair_narration_timing(self, project, episode, targets, job, confirmed_failed_ids=()):
+    async def repair_narration_timing(self, project, episode, targets, job, confirmed_failed_ids=(),
+                                      *, allow_completed=False):
         """先修复实测超时；失败输入留断点，未知提交不重发，画面复查仍独立执行。"""
         changed = set()
         for shot in targets:
             window = voice_window(shot)
             failed_retry = (shot.id in confirmed_failed_ids and shot.remote.get("status") == "failed"
                             and shot.remote.get("checked_at"))
-            if (not needs_voice(shot, project.brief) or shot.clip or (shot.remote and not failed_retry)
+            completed_audio = allow_completed and shot.clip and (
+                not shot.remote or shot.remote.get("status") == "succeeded")
+            if (not needs_voice(shot, project.brief) or (shot.clip and not completed_audio)
+                    or (shot.remote and not failed_retry and not completed_audio)
                     or any(line.source == "native" for line in (shot.speech_plan or []))
                     or shot.voice.get("status") in {"submitting", "failed"}):
                 continue
@@ -172,7 +176,8 @@ class NarrationOperations:
                 shot.voice = {}
                 shot.preflight = {}
                 episode.preflight = {}
-                episode.output = {}
+                if episode.output:
+                    self.mark_export_pending(episode)
                 await run_io(self.save, project)
                 try:
                     await self.prepare_voice_timing(project, shot)
@@ -216,9 +221,11 @@ class NarrationOperations:
             raise ValueError("镜头 " + "、".join(str(s.order) for s in blocked)
                              + " 的旁白自动压缩仍未通过验收；已保留修改进度，请修改对应旁白后继续")
 
-    def require_narration_text_results(self, project, episode, targets):
+    def require_narration_text_results(self, project, episode, targets, *, allow_completed=False):
         """Check every selected episode before spending on the first one's audio."""
-        eligible = [s for s in targets if needs_voice(s, project.brief) and not s.clip and not s.remote
+        eligible = [s for s in targets if needs_voice(s, project.brief)
+                    and (not s.clip and not s.remote or allow_completed and s.clip
+                         and (not s.remote or s.remote.get("status") == "succeeded"))
                     and not any(line.source == "native" for line in (s.speech_plan or []))]
         if not eligible:
             return []
@@ -299,7 +306,7 @@ class NarrationOperations:
         job = {**job, "_quality_structural_repair": True}
         for number in numbers:
             episode = self.episode(project, number)
-            self.require_narration_text_results(project, episode, episode.shots)
+            self.require_narration_text_results(project, episode, episode.shots, allow_completed=True)
             targets = [s for s in episode.shots if not s.clip and not s.remote]
             await self.recover_reference_quality_patch(project, episode, targets, job)
             await self.recover_quality_gate(project, episode, targets, job)
@@ -318,15 +325,22 @@ class NarrationOperations:
                 await self.prepare_reference_capabilities(project, episode, targets, job)
             if any(not s.request for s in targets):
                 await self.prepare_reference_capabilities(project, episode, targets, job)
-            if episode.output.get("quality_status") == "review":
-                episode.output = {}
+            if episode.output.get("quality_status") == "review" and any(
+                    issue.get("kind") != "visual" for issue in episode.output.get("quality_issues", [])):
+                self.mark_export_pending(episode)
             for shot in episode.shots:
                 if shot.dialogue_check.get("status") == "review":
                     previous = dict(shot.dialogue_check)
                     shot.dialogue_check = {}
                     await self.audit_native_dialogue(project, shot)
                     if previous != shot.dialogue_check:
-                        episode.output = {}
+                        self.mark_export_pending(episode)
+            # Explicit optimization may repair separately mixed narration after video
+            # generation. Native dialogue and authored postproduction remain unchanged.
+            audio_targets = [s for s in episode.shots if s.clip and not episode.postproduction
+                             and needs_voice(s, project.brief)]
+            await self.repair_narration_timing(project, episode, audio_targets, job, allow_completed=True)
+            self.require_narration_repairs_ready(audio_targets)
             for shot in targets:
                 if shot.request:
                     await self.prepare_shot_video_model(project, shot, job)

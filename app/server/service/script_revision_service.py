@@ -164,7 +164,7 @@ class ScriptRevisionOperations:
 
             result = await self.refine_creative(project, job, f"用户修订第 {number} 集", task,
                                                 result, context, on_draft=publish,
-                                                prepare_revision=prepare_revision)
+                                                prepare_revision=prepare_revision, require_acceptance=True)
             working.episodes[index] = validate(result)
             completed[str(number)] = working.episodes[index].model_dump()
             project.script_draft["completed"] = dict(completed)

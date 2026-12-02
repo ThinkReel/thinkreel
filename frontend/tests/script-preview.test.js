@@ -35,3 +35,15 @@ test("later draft retains reviewed episodes and only finalized complete candidat
   assert.equal(scriptPreview(project).selectable, true);
   assert.equal(scriptPreview(project).status, "");
 });
+
+test("unaccepted draft shows the actual repair reason and remains unselectable", () => {
+  const project = { brief: { episodes: 1 }, script_draft: {
+    job_id: "j1", episode_number: 1, round: 3, quality_status: "needs_repair",
+    quality_message: "草稿已保存，尚未通过验收；儿子对白与旁白争用声音",
+    candidates: [{ id: "c1", episodes: [{ number: 1, script: "仍有争用" }] }],
+  } };
+  const preview = scriptPreview(project, [{ id: "j1", status: "failed" }]);
+  assert.equal(preview.status, project.script_draft.quality_message);
+  assert.equal(preview.selectable, false);
+  assert.equal(preview.candidates[0].episodes[0].script, "仍有争用");
+});

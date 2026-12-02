@@ -20,12 +20,17 @@ class TextProvider(BaseProvider):
         return 600 if self.spec.thinking == "enabled" else 180
 
     @logged_model_call
-    async def text(self, prompt, schema):
+    async def text(self, prompt, schema, *, images=None):
+        content = prompt + "\nJSON Schema:\n" + json.dumps(schema.model_json_schema(), ensure_ascii=False)
+        if images:
+            if not self.spec.supports_vision:
+                raise ValueError("当前文本模型未配置图片输入能力")
+            content = [{"type": "text", "text": content},
+                       *[{"type": "image_url", "image_url": {"url": image}} for image in images]]
         body = {
             "model": self.spec.model, "messages": [
                 {"role": "system", "content": load("production/structured_output.md")},
-                {"role": "user", "content": prompt + "\nJSON Schema:\n" +
-                 json.dumps(schema.model_json_schema(), ensure_ascii=False)}],
+                {"role": "user", "content": content}],
             "max_tokens": self.spec.max_tokens, "temperature": self.spec.temperature,
             "response_format": {"type": "json_object"}}
         if self.spec.thinking:

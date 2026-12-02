@@ -30,10 +30,15 @@ export default function EpisodeOutput({ episode, api, onError }) {
     {output.subtitles && <MediaPreview key={`${output.file}:subtitles`}
       artifact={output.subtitles} api={api} onError={onError} />}
     {output.quality_status === "review" && <div className="quality-recovery" role="status">
-      <b>{t("待优化预览 · 声音或字幕尚未全部确认")}</b>
+      <b>{t("待优化预览 · 请检查画面、声音与字幕")}</b>
       {(output.quality_issues || []).map((issue, index) => <p key={index}>
         {issue.order && t("镜头 {0}：", [issue.order])}{t(issue.message)}
       </p>)}
+    </div>}
+    {output.quality_status !== "review" && <div className="quality-recovery" role="status">
+      <b>{t(output.visual_review?.status === "sampled"
+        ? "合成已完成 · 抽样画面已检查" : "合成已完成 · 画面与叙事待观看确认")}</b>
+      <p>{t(output.visual_review?.reason || "视频可播放和下载；尚未完成真实画面与完整故事效果的验收。")}</p>
     </div>}
   </div>;
 }

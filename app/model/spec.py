@@ -84,6 +84,7 @@ class ModelSpec(Schema):
     script_thinking: Literal["enabled", "disabled"] | None = None
     script_max_tokens: int | None = Field(default=None, ge=1024, le=393216)
     storyboard_max_tokens: int | None = Field(default=None, ge=1024, le=393216)
+    supports_vision: bool = False
 
     @model_validator(mode="after")
     def check(self):
@@ -94,6 +95,8 @@ class ModelSpec(Schema):
                      "video": {"seedance", "minimax-video", "wan"}, "speech": {"minimax", "qwen-tts", "cosyvoice"}}
         if self.provider not in supported[self.kind]:
             raise ValueError("模型能力与适配协议不匹配")
+        if self.supports_vision and self.kind != "text":
+            raise ValueError("视觉审阅能力仅用于支持图片输入的文本模型")
         if self.billing:
             rates = self.billing
             if (rates.input_per_million is not None and self.kind != "text"

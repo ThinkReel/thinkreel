@@ -22,11 +22,35 @@ GENRE_TEMPLATES = {
     "production/creative_revision.md", "production/storyboard_visual_repair.md",
     "production/script_patch.md",
 }
+CRAFT_TEMPLATES = GENRE_TEMPLATES | {
+    "production/script.md", "production/storyboard.md", "production/reference.md",
+    "production/storyboard_plan_repair.md", "production/script_revision.md",
+    "production/script_revision_repair.md",
+}
+
+
+def craft_guidance():
+    return "\n\n" + render_template("production/craft.md")
 
 REVIEW_CONCISE_GUIDANCE = (
     "\n\n审查标准不变，最终反馈精简：每段 evidence/fix 尽量控制在120字以内，"
     "直接引用冲突与可执行改法，不复述整段剧本。"
     "同一问题不要在 issues 与 assessments 重复展开；不同问题、技术冲突及方向检查不得省略。")
+
+SCRIPT_REVIEW_CLOSURE_GUIDANCE = (
+    "\n剧本复审销项证据：resolved 的 evidence 必须用中文引号“”或英文双引号逐字引用当前"
+    "候选正文、梗概或开场中的至少四个连续字符，再说明为何解决原问题。"
+    "不得只说已修改、已清楚、已落实。original_status=resolved 的问题也须复查，"
+    "如果后续改动让它复发，返回 unresolved。误判可凭当前文本证据撤销。"
+    "最后从第一次观看者视角通读完整稿，核对谁、在哪、发生什么、为何接到下一镜、"
+    "声音身份与可用配置、核心信息与结尾兑现；不要用新增隐喻或道具掩盖缺失的因果。")
+
+SCRIPT_REVISION_CLOSURE_GUIDANCE = (
+    "\n本轮一次处理全部关联冲突，优先解决明确的理解、因果与执行问题，再改善观赏性。"
+    "已成立的表达保留；审稿意见相互冲突时按用户约束与当前实际配置选择等效拍法，"
+    "不要同时照搬矛盾建议。声音问题同时核对台词身份、时间窗和字幕；"
+    "时空问题同时核对人物露脸、场景变化与前后镜承接。"
+    "script_resolved_directions 是已解决问题的记录，不能把这些问题重新引入。")
 
 LEGACY_TECHNICAL_ASSESSMENTS = (
     "assessments 包含 audience_appeal/watchability/craft 三个维度，\n"
@@ -79,6 +103,10 @@ def render(name, **values):
         result += REVIEW_CONCISE_GUIDANCE
     if name in {"production/storyboard.md", "production/storyboard_speech_repair.md"}:
         result += SUBTITLE_GUIDANCE
+    if name in CRAFT_TEMPLATES:
+        guidance = craft_guidance()
+        if guidance not in result:
+            result += guidance
     return result
 
 
@@ -89,6 +117,7 @@ def legacy_prompt_variants(prompt, schema):
     request identities.
     """
     variants = [prompt, prompt.replace(genre_guidance(), "")]
+    variants.extend(value.replace(craft_guidance(), "") for value in variants[:])
     variants.extend(value.replace(SPEECH_REVIEW_GUIDANCE, "") for value in variants[:])
     if schema.__name__ == "ShotPlan":
         def old_voice_contract(value):
@@ -109,10 +138,25 @@ def legacy_prompt_variants(prompt, schema):
         legacy = re.sub(r"(可用时长：\d+)\.0( 秒)", r"\1\2", legacy)
         variants.append(legacy)
     if schema is CreativeReview:
+        variants.extend(value.replace(SCRIPT_REVIEW_CLOSURE_GUIDANCE, "") for value in variants[:])
         variants.extend(value.replace(TECHNICAL_ASSESSMENTS, LEGACY_TECHNICAL_ASSESSMENTS)
                         for value in variants[:])
         variants.extend(value.replace(REVIEW_CONCISE_GUIDANCE, "") for value in variants[:])
         variants.extend(legacy_creative_review_prompt(value) for value in variants[:])
+    if schema is ScriptRevision:
+        variants.extend(value.replace(SCRIPT_REVISION_CLOSURE_GUIDANCE, "") for value in variants[:])
+        for value in variants[:]:
+            prefix, marker, tail = value.rpartition("\nscript_resolved_directions=")
+            if not marker:
+                continue
+            try:
+                archived = json.loads(tail)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(archived, list) and all(
+                    isinstance(item, dict) and isinstance(item.get("direction_id"), str)
+                    and item["direction_id"].startswith("script-") for item in archived):
+                variants.append(prefix)
     if schema.__name__ == "ShotPlan" and prompt.startswith("按实际视频参考容量调整分镜拍法，"):
         variants.extend(value.replace(CAPABILITY_REPAIR_GUIDANCE, "").replace(
             "保持每镜原生台词原文、说话人物、顺序及声音方案，不跨镜头移动已确认台词，",

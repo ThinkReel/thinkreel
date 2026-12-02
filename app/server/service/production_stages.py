@@ -9,6 +9,7 @@ service.
 from app.server.service.async_io import run_io
 import asyncio
 from app.domain.narration import estimate_narration, needs_voice, voice_window
+from app.domain.craft import normalize_generated_asset
 from app.prompt import production as prompts
 from app.domain import Asset, AssetSpec, Discovery, EpisodeScript, ScriptCandidate, PostProcess, ScriptResult, Shot, Stage, uid
 from app.domain.errors import Pending, TextSubmissionUnconfirmed
@@ -38,6 +39,7 @@ class StageOperations:
                     variant["label"] = label
                     work.append((asset, variant, base + f"。变体：{label}，保持上述特征。",
                                  f"variant:{asset.id}:{index}", f"{asset.name} 变体 {index + 1}"))
+        review_work = [(asset, record) for asset, record, *_ in work if record.get("status") != "ready"]
         work = iter(work)
         state_lock = asyncio.Lock()
         stopped = asyncio.Event()
@@ -88,6 +90,9 @@ class StageOperations:
             # On ordinary failure, wait for issued requests to archive; do not cancel or automatically repeat
             # paid requests.
             raise errors[0]
+        # Review sequentially after all parallel image writes finish.
+        for asset, record in review_work:
+            await self.review_reference_media(project, asset, record)
 
     async def execute(self, job):
         project = await run_io(self.project, job["project_id"])
@@ -212,7 +217,7 @@ class StageOperations:
                 result = await self.refine_creative(
                     project, job, f"第 {n} 集剧本", prompt, result,
                     {"anchors": prompts.script_anchors(project), "source": source, "strategy": notes},
-                    on_draft=publish_script_draft)
+                    on_draft=publish_script_draft, require_acceptance=True)
                 if project.candidates:
                     by_id = {c.id: c for c in result.candidates}
                     if set(by_id) != {c.id for c in project.candidates}:
@@ -239,7 +244,8 @@ class StageOperations:
             result = await self.text(project, prompts.discover_prompt(project, notes=notes), Discovery, mock)
             if len({a.id for a in result.assets}) != len(result.assets) or not any(a.kind == "theme" for a in result.assets):
                 raise ValueError("素材必须有唯一 id 和主题参考")
-            project.assets = [Asset(**a.model_dump()) for a in result.assets]
+            project.assets = [normalize_generated_asset(Asset(**a.model_dump()), project.brief)
+                              for a in result.assets]
             await run_io(self.save, project)
             return
         if stage in {Stage.REFERENCES, Stage.VARIANTS}:
@@ -409,7 +415,16 @@ class StageOperations:
                         payload = job.get("payload", {})
                         video_operation = payload.get("video_operation")
                         if stop_new_video and not shot.remote and not shot.clip:
-                            continue
+                            # A known local failure must not hold already checked shots
+                            # hostage. Unknown paid text still stops all new submissions.
+                            checked = (shot.preflight.get("status") == "passed"
+                                       and shot.preflight.get("structural_review")
+                                       and shot.preflight.get("structural_review_version")
+                                       == self.QUALITY_STRUCTURAL_REVIEW_VERSION
+                                       and shot.preflight.get("fingerprint")
+                                       == self.preflight_fingerprint(project, episode, shot))
+                            if isinstance(deferred_preflight_error, TextSubmissionUnconfirmed) or not checked:
+                                continue
                         if video_operation in {None, "generate"} and not shot.clip and not shot.remote \
                                 and shot.preflight.get("status") == "blocked":
                             continue
@@ -498,6 +513,14 @@ class StageOperations:
                             brief.delivery.subtitles = "none"
                             texts = {}
                         result = await self.media.edit(draft, brief, texts)
+                        # Archive the completed export before optional paid review/cancellation.
+                        if episode.output.get("file") and not any(
+                                v.get("file") == episode.output["file"] for v in episode.output_history):
+                            episode.output_history.append(dict(episode.output))
+                        episode.output = result
+                        episode.output.update(quality_status="review" if issues else "ready", quality_issues=issues)
+                        await run_io(self.save, project)
+                        issues.extend(await self.review_output_media(project, episode, result))
                         ambience = result.get("ambient_repair", {})
                         if ambience.get("status") == "review":
                             ranges = "、".join(f"{gap['start']:.1f}–{gap['end']:.1f} 秒"
@@ -506,10 +529,6 @@ class StageOperations:
                                            "message": (f"自动补底声未通过复测（{ranges}）" if ranges else
                                                        "未能完成成片的长静音检查")
                                            + "。已保留原混音，可在「编辑成片」中试听并按需添加环境音。"})
-                        if episode.output.get("file") and not any(
-                                v.get("file") == episode.output["file"] for v in episode.output_history):
-                            episode.output_history.append(dict(episode.output))
-                        episode.output = result
                         episode.output.update(quality_status="review" if issues else "ready", quality_issues=issues)
                         if job.get("payload", {}).get("reexport"):
                             episode.output["export_job_id"] = job["id"]
@@ -522,7 +541,7 @@ class StageOperations:
                         await run_io(self.checkpoint, job, f"第 {number} 集合成待处理，继续其他集：{message}")
                     await run_io(self.save, project)
                     if not episode.preflight.get("export_issue"):
-                        message = (f"第 {number} 集：成片预览已导出，声音或字幕仍待优化" if issues
+                        message = (f"第 {number} 集：成片预览已导出，请查看画面、声音与字幕的优化提示" if issues
                                    else f"第 {number} 集：成片已导出，可播放或下载")
                         if ambience.get("status") == "filled":
                             message += f"；已为 {len(ambience['ranges'])} 处长静音补底声并复测"

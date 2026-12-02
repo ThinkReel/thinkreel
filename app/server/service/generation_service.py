@@ -102,14 +102,38 @@ class GenerationOperations:
         return {"entry_index": len(project.ledger) - 1,
                 **price_snapshot(spec, project.brief.resolution, with_audio)}
 
-    async def text(self, project, prompt, schema, mock_value, *, model_code=None):
+    async def text(self, project, prompt, schema, mock_value, *, model_code=None, images=None):
+        media_scope = None
+        if images:
+            media_scope = hashlib.sha256(json.dumps({
+                "prompt": prompt, "schema": schema.__name__,
+                "images": [hashlib.sha256(image.encode()).hexdigest() for image in images]},
+                sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+            unresolved = next((key for key, cache in project.text_cache.items()
+                               if cache.get("media_scope") == media_scope
+                               and cache["status"] in {"submitting", "invalid", "received"}), None)
+            if unresolved:
+                return await self.cached_text_result(project, unresolved, schema)
+            # Media and model identity belong to the paid request identity. Never reuse
+            # a text-only verdict, or submit an unknown media request twice.
+            brief = project.brief.model_copy(deep=True)
+            if model_code is not None:
+                brief.model_overrides["text"] = model_code
+            vision_id, vision_spec = self.settings.choose("text", brief)
+            if not vision_spec.supports_vision:
+                raise ValueError("当前文本模型未配置图片输入能力")
+            identity = json.dumps({
+                "model_id": vision_id, "spec": vision_spec.model_dump(mode="json"),
+                "images": [hashlib.sha256(image.encode()).hexdigest() for image in images]},
+                sort_keys=True, ensure_ascii=False)
+            prompt += "\n媒体请求身份：" + hashlib.sha256(identity.encode()).hexdigest()
         input_key = hashlib.sha256((prompt + schema.__name__).encode()).hexdigest()
         spec, profile = None, None
         if model_code is not None:
             brief = project.brief.model_copy(deep=True)
             brief.model_overrides["text"] = model_code
             model_id, spec = self.settings.choose("text", brief)
-        if schema.__name__ in {"ScriptResult", "ShotPlan"} or current_text_task.get() == "script":
+        if not images and (schema.__name__ in {"ScriptResult", "ShotPlan"} or current_text_task.get() == "script"):
             model_id, original_spec = self.settings.choose("text", project.brief)
             spec, profile = text_task_spec(original_spec, schema)
         key = (hashlib.sha256((input_key + json.dumps(profile, sort_keys=True)).encode()).hexdigest()
@@ -153,9 +177,13 @@ class GenerationOperations:
         # system instruction, schema and message overhead; output already uses token units.
         input_bytes = len((load("production/structured_output.md") + prompt +
                            json.dumps(schema.model_json_schema(), ensure_ascii=False)).encode("utf-8")) + 256
+        # Conservatively reserve image input from transmitted data, then settle actual usage.
+        input_bytes += sum(len(image) for image in (images or []))
         billing = self.reserve(project, model_id, spec, (input_bytes + spec.max_tokens) / 1_000_000,
                                "text:" + schema.__name__)
         metadata = {"input_key": input_key, "profile": profile} if profile is not None else {}
+        if media_scope:
+            metadata["media_scope"] = media_scope
         metadata["billing"] = billing
         metadata.update(schema=schema.__name__, submitted_at=now())
         if schema.__name__ == "NarrationRevision":
@@ -191,7 +219,9 @@ class GenerationOperations:
                 instruction = ("Write all creative text, dialogue, narration and review feedback in English. "
                                "Preserve schema keys, IDs and enumerated values.\n\n"
                                if project.brief.content_language == "en" else "")
-                result, usage = await Provider(spec).text(instruction + prompt, schema)
+                provider = Provider(spec)
+                result, usage = (await provider.text(instruction + prompt, schema, images=images)
+                                 if images else await provider.text(instruction + prompt, schema))
             except TextOutputError as error:
                 # 已收到的响应与无法确认的 POST 分开；改进校验后可本地重解析，无需再次付费。
                 # Separate received responses from uncertain POSTs; improved validation can reparse locally

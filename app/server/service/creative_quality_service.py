@@ -23,7 +23,13 @@ class ScriptRevisionError(ValueError):
     """A patch cannot safely be applied to the original script."""
 
 
+class ScriptAcceptanceError(ValueError):
+    """Retain the readable draft when concrete script defects remain unverified."""
+
+
 class CreativeQualityOperations(QualityVerificationOperations, QualityDirectionOperations):
+    SCRIPT_REVIEW_ROUNDS = 3
+    CREATIVE_REVIEW_ROUNDS = 2
     QUALITY_VISUAL_FIELDS = {"visual", "camera", "start_state", "end_state", "continuity", "beat", "sound", "speech_beats", "subtitle_cues"}
     QUALITY_PLAN_FIELDS = QUALITY_VISUAL_FIELDS | {
         "id", "order", "duration", "narration", "narration_start", "audio_source", "speech_plan",
@@ -875,6 +881,16 @@ class CreativeQualityOperations(QualityVerificationOperations, QualityDirectionO
         return [label for field, label in fields.items()
                 if any(old.get(field) != new.get(field) for old, new in zip(before[key], after[key], strict=False))]
 
+    @staticmethod
+    def script_evidence_matches(evidence, draft):
+        quotes = re.findall(r'“([^”]+)”|"([^"]+)"|「([^」]+)」', evidence)
+        texts = [episode.get(field) for candidate in draft.get("candidates", [])
+                 if isinstance(candidate, dict) for episode in candidate.get("episodes", [])
+                 if isinstance(episode, dict) for field in ("script", "synopsis", "hook")
+                 if isinstance(episode.get(field), str)]
+        return any(len(quote.strip()) >= 4 and quote in text
+                   for group in quotes for quote in group if quote for text in texts)
+
     async def review_creative(self, project, job, scope, content, *, script_reasoning=False):
         template = ("production/technical_review.md"
                     if content.get("confirmed", {}).get("technical_review_contract")
@@ -882,6 +898,32 @@ class CreativeQualityOperations(QualityVerificationOperations, QualityDirectionO
         prompt = prompts.render(template, request=prompts.context(project),
                                 content=json.dumps({"scope": scope, **content}, ensure_ascii=False))
         directions = content.get("confirmed", {}).get("repair_directions", [])
+        script_directions = content.get("script_repair_directions", [])
+        if script_directions:
+            legacy_content = {k: v for k, v in content.items() if k != "script_repair_directions"}
+            legacy_prompt = prompts.render(
+                template, request=prompts.context(project),
+                content=json.dumps({"scope": scope, **legacy_content}, ensure_ascii=False))
+            with text_task("script" if script_reasoning else "default"):
+                has_legacy = (
+                    self.completed_script(project, legacy_prompt, prompts.CreativeReview) is not None
+                    or self.unresolved_text(project, legacy_prompt, prompts.CreativeReview))
+            if has_legacy:
+                # Consume the original paid response/unknown request first; missing
+                # item checks remain pending for the bounded targeted repair.
+                prompt = legacy_prompt
+                script_directions = []
+        if script_directions:
+            prompt += (
+                "\n剧本问题闭环：对 script_repair_directions 每个 direction_id 返回一条 direction_checks。"
+                "根据修改后的候选ID、集号和正文逐条核查，不能采信修订者声明；只换措辞不算解决。"
+                "resolved 必须引用当前正文证据；原意见确属误判时也可 resolved，但须说明具体依据。"
+                "相邻两个镜头分别出现童年与成年不等于同镜变形；检查切换后身份、时代与场景"
+                "是否清楚。尊重既定风格与声音配置，不因个人审美偏好反复提出已解决问题。"
+                "声音以实际可用配置为准，画外台词不需要口型但仍需要可用的声音身份；"
+                "不以新增未配置音轨、配音演员或切换用户声音模式作为通过条件。"
+                "未解决项返回 unresolved 和具体 fix，同时检查新引入的明确问题。")
+            prompt += prompts.SCRIPT_REVIEW_CLOSURE_GUIDANCE
         if directions:
             prompt += (
                 "\n本次为按优化方向逐镜修改后的复查。对 repair_directions 中每个 direction_id，"
@@ -904,7 +946,11 @@ class CreativeQualityOperations(QualityVerificationOperations, QualityDirectionO
                 "direction_checks": [{"direction_id": d["direction_id"],
                                       "status": "resolved" if d.get("applied_changes") else "unresolved",
                                       "evidence": "离线流程示例，不代表实际内容质量"}
-                                     for d in directions]}
+                                     for d in directions] + [
+                                         {"direction_id": d["direction_id"], "status": "resolved",
+                                          "evidence": "离线流程示例，不代表实际内容质量；当前正文“"
+                                          + content["draft"]["candidates"][0]["episodes"][0]["script"][:120] + "”"}
+                                         for d in script_directions]}
         async def read_review(review_prompt):
             result = await self.text(project, review_prompt, prompts.CreativeReview, mock)
             # Technical gates consume issues and direction checks; optional overall
@@ -913,6 +959,14 @@ class CreativeQualityOperations(QualityVerificationOperations, QualityDirectionO
             if template != "production/technical_review.md" and result.incomplete_assessments:
                 raise TextOutputError(
                     "创作评价缺少可执行优化建议", result.model_dump_json(), {})
+            for direction in script_directions:
+                checks = [check for check in result.direction_checks
+                          if check.direction_id == direction["direction_id"]]
+                if (len(checks) != 1 or checks[0].status == "resolved"
+                        and not self.script_evidence_matches(checks[0].evidence, content["draft"])):
+                    # Restore the review of this same draft rather than asking
+                    # the author to rewrite content whose checks are incomplete.
+                    raise TextOutputError("剧本复审缺少有效销项证据", result.model_dump_json(), {})
             return result
 
         with text_task("script" if script_reasoning else "default"):
@@ -945,12 +999,57 @@ class CreativeQualityOperations(QualityVerificationOperations, QualityDirectionO
         return review
 
     async def refine_creative(self, project, job, scope, task, result, context, *,
-                              on_draft=None, prepare_revision=None):
-        """最多两轮自动修订；剩余编辑意见保存为建议，返回可用结果继续。
+                              on_draft=None, prepare_revision=None, require_acceptance=False):
+        """剧本最多三轮修改后复审，持续核对已经解决的问题，保存未通过草稿。
 
-        Automatically revise at most twice; save remaining editorial comments as suggestions and
-        continue with usable results.
+        Revise and rereview scripts up to three times, checking resolved issues for regressions.
         """
+        is_script = hasattr(result, "candidates")
+        repair_directions = {}
+        resolved_directions = {}
+
+        def track_issues(current_review):
+            for issue in current_review.issues:
+                if issue.severity not in {"blocker", "major"}:
+                    continue
+                data = issue.model_dump()
+                key = "script-" + hashlib.sha256(json.dumps(
+                    {k: data[k] for k in ("category", "location", "evidence")},
+                    ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:20]
+                if key not in repair_directions:
+                    resolved_directions.pop(key, None)
+                    repair_directions[key] = {"direction_id": key, **data}
+
+        def verify_directions(current_review, expected, current):
+            checks = {}
+            for check in current_review.direction_checks:
+                checks.setdefault(check.direction_id, []).append(check)
+            for direction_id in expected:
+                matches = checks.get(direction_id, [])
+                direction = repair_directions.get(direction_id) or resolved_directions[direction_id]
+                if (len(matches) == 1 and matches[0].status == "resolved"
+                        and self.script_evidence_matches(matches[0].evidence, current.model_dump())):
+                    repair_directions.pop(direction_id, None)
+                    resolved_directions[direction_id] = direction
+                else:
+                    resolved_directions.pop(direction_id, None)
+                    repair_directions[direction_id] = direction
+                    if len(matches) == 1 and matches[0].fix.strip():
+                        repair_directions[direction_id]["fix"] = matches[0].fix
+            track_issues(current_review)
+
+        async def retain_unaccepted(message, rounds):
+            if on_draft and project.script_draft.get("job_id") == job["id"]:
+                project.script_draft.update({
+                    "quality_status": "needs_repair", "quality_message": message,
+                    "unresolved_issues": list(repair_directions.values()), "round": rounds,
+                    "resolved_issues": list(resolved_directions.values()),
+                    "review_limit": self.SCRIPT_REVIEW_ROUNDS,
+                })
+                await run_io(self.save, project)
+            if require_acceptance:
+                raise ScriptAcceptanceError(message)
+
         def identity(value):
             if hasattr(value, "candidates"):
                 return [(c.id, c.title, c.rationale if c.episodes[0].number > 1 else None,
@@ -971,21 +1070,32 @@ class CreativeQualityOperations(QualityVerificationOperations, QualityDirectionO
             # and provider errors.
             reason = ("原请求结果待确认，不重复提交" if isinstance(error, TextSubmissionUnconfirmed)
                       else "输出截断" if error.finish_reason == "length" else "格式恢复未成功")
-            message = scope + f"：审稿{reason}，已保留可用内容，继续制作"
+            message = scope + f"：审稿{reason}，" + (
+                "草稿已保存，尚未通过验收" if require_acceptance
+                else "已保留可用内容，继续制作")
             await run_io(self.save_note, project.id, "quality",
                          {"scope": scope, "optimization": "deferred", "rounds": 0,
                           "passed": False, "revision_note": message,
                           "mock": self.settings.mode == "mock"})
             await run_io(self.checkpoint, job, message)
+            if is_script:
+                await retain_unaccepted(scope + f"：审稿{reason}，草稿已保存，尚未通过验收", 0)
             return result
         original = result.model_dump()
         initial_issues = [issue.model_dump() for issue in review.optimization_issues]
-        rounds, rejected = 0, ""
-        for round_number in range(1, 3):
-            if not review.optimization_issues:
+        if is_script:
+            track_issues(review)
+        rounds, rejected, review_unconfirmed = 0, "", False
+        review_limit = self.SCRIPT_REVIEW_ROUNDS if is_script else self.CREATIVE_REVIEW_ROUNDS
+        for round_number in range(1, review_limit + 1):
+            if not review.optimization_issues and not repair_directions:
                 break
             await run_io(self.checkpoint, job,
-                         f"{scope}：{self.quality_reasons(review)}；正在自动优化第 {round_number} 轮")
+                         f"{scope}：{self.quality_reasons(review)}；正在自动优化第 {round_number} 轮"
+                         + (f"/{review_limit}（"
+                            + ("全稿修订" if round_number == 1 else
+                               "收尾通审" if round_number == review_limit else "逐项复核")
+                            + "）" if is_script else ""))
             prompt = prompts.render("production/creative_revision.md",
                                     task=task + f"\n本次为第 {round_number} 轮自动优化，直接落实尚未解决的意见。",
                                     content=result.model_dump_json(), issues=review.model_dump_json())
@@ -1001,6 +1111,24 @@ class CreativeQualityOperations(QualityVerificationOperations, QualityDirectionO
                                 "production/script_patch.md",
                                 task=task + f"\n本次为第 {round_number} 轮自动优化，直接落实尚未解决的意见。",
                                 content=result.model_dump_json(), issues=review.model_dump_json())
+                            with text_task("script"):
+                                has_legacy_patch = (
+                                    self.completed_script(project, patch_prompt, prompts.ScriptRevision) is not None
+                                    or self.unresolved_text(project, patch_prompt, prompts.ScriptRevision))
+                            if repair_directions and not has_legacy_patch:
+                                patch_prompt += (
+                                    "\n集中落实以下尚未销项的具体问题，一次处理声音、身份、时空和因果的关联冲突。"
+                                    "以 candidate_id 与集号定位，保留已解决内容及固定约束，不只换措辞。"
+                                    "审稿 fix 是建议，若建议新增未配置配音演员、音轨或切换声音模式，"
+                                    "改用现有声音能实现的等效叙事：单一旁白、可见动作或已支持的字幕；"
+                                    "保留关键剧情信息，不编造已经具备的制作能力。"
+                                    "\nscript_repair_directions="
+                                    + json.dumps(list(repair_directions.values()), ensure_ascii=False))
+                            if is_script and not has_legacy_patch:
+                                patch_prompt += prompts.SCRIPT_REVISION_CLOSURE_GUIDANCE
+                                if resolved_directions:
+                                    patch_prompt += "\nscript_resolved_directions=" + json.dumps(
+                                        list(resolved_directions.values()), ensure_ascii=False)
                             with text_task("script"):
                                 patches = await self.text(
                                     project, patch_prompt, prompts.ScriptRevision, {"patches": []})
@@ -1055,21 +1183,36 @@ class CreativeQualityOperations(QualityVerificationOperations, QualityDirectionO
                 await on_draft(revised, round_number)
             result = revised
             rounds = round_number
+            expected = list(repair_directions) + list(resolved_directions)
+            audit_directions = list(repair_directions.values()) + [
+                {**direction, "original_status": "resolved"}
+                for direction in resolved_directions.values()]
             try:
                 review = await self.review_creative(
                     project, job, f"{scope}第 {round_number} 轮优化后",
-                    {"context": context, "draft": result.model_dump()},
+                    {"context": context, "draft": result.model_dump(),
+                     **({"script_repair_directions": audit_directions}
+                        if is_script and audit_directions else {})},
                     script_reasoning=hasattr(result, "candidates"))
+                if is_script:
+                    verify_directions(review, expected, result)
             except (TextOutputError, TextSubmissionUnconfirmed) as error:
                 reason = ("原请求结果待确认，不重复提交" if isinstance(error, TextSubmissionUnconfirmed)
                           else "输出截断" if error.finish_reason == "length" else "格式恢复未成功")
                 rejected = f"复审{reason}，已保留本轮可用修订"
+                review_unconfirmed = True
                 break
         changes = self.creative_changes(original, result.model_dump())
+        unaccepted = is_script and bool(review_unconfirmed or repair_directions)
+        passed = not unaccepted if is_script else not rejected and not review.blocking
         await run_io(self.save_note, project.id, "quality",
-                     {"scope": scope, "optimization": "deferred" if rejected else "completed", "rounds": rounds,
-                      "passed": not rejected and not review.blocking, "mock": self.settings.mode == "mock",
-                      "revision_note": rejected, "initial_issues": initial_issues,
+                     {"scope": scope, "optimization": "deferred" if rejected or unaccepted else "completed", "rounds": rounds,
+                      "passed": passed, "mock": self.settings.mode == "mock",
+                      "unresolved_issues": list(repair_directions.values()),
+                      **({"resolved_issues": list(resolved_directions.values()),
+                          "review_limit": review_limit} if is_script else {}),
+                      "revision_note": rejected or ("仍有未解决的具体问题，草稿待修复" if unaccepted else ""),
+                      "initial_issues": initial_issues,
                       "changes": changes, **review.model_dump()})
         message = (f"{scope}：已完成 {rounds} 轮自动优化，继续制作"
                    if rounds else f"{scope}：已完成文本评价，继续制作")
@@ -1080,9 +1223,15 @@ class CreativeQualityOperations(QualityVerificationOperations, QualityDirectionO
                         if changes else "；本轮未产生可应用的内容改动")
         if rejected:
             message += "；" + rejected
-        elif review.optimization_issues:
+        elif review.optimization_issues and not unaccepted:
             message += "，剩余编辑建议已保存：" + self.quality_reasons(review, 1)
+        if unaccepted:
+            reasons = "；".join(d["fix"][:120] for d in list(repair_directions.values())[:3])
+            message = f"{scope}：草稿已保存，尚未通过验收；" + (
+                rejected + "；" if rejected else "") + reasons
         await run_io(self.checkpoint, job, message)
+        if unaccepted:
+            await retain_unaccepted(message, rounds)
         return result
 
     @staticmethod

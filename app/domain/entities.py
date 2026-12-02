@@ -88,6 +88,7 @@ class Asset(AssetSpec):
     approved: bool = False
     feedback: str = ""
     variants: list[dict] = Field(default_factory=list)
+    preparation: dict = Field(default_factory=dict)
 
 
 class SpeechLine(Schema):

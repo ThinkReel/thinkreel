@@ -24,15 +24,13 @@ class SubtitleTranslation(Schema):
 class SubtitleOperations:
     async def subtitle_texts(self, project, episode):
         mode = project.brief.delivery.subtitles
-        # Explicit captions take precedence over automatic dialogue subtitles
-        # for that shot. Each caption is translated independently without
-        # changing its authored start/end times.
+        # Translate both sources. Informational captions cannot suppress speech subtitles.
         entries = []
         for shot in episode.shots:
             if shot.subtitle_cues:
                 entries.extend({"shot_id": f"{shot.id}:caption:{i}", "text": cue.text}
                                for i, cue in enumerate(shot.subtitle_cues))
-            elif shot.narration:
+            if shot.narration:
                 entries.append({"shot_id": shot.id, "text": shot.narration})
         if mode == "none" or not entries:
             return {}

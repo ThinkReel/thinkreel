@@ -251,7 +251,11 @@ class EditingOperations:
         if previous.get("file") and not any(v.get("file") == previous["file"] for v in episode.output_history):
             episode.output_history.append(previous)
         result.update(export_job_id=job["id"], edited_at=now(), quality_status="ready",
-                      postproduction=request.model_dump(mode="json"))
+                      postproduction=request.model_dump(mode="json"),
+                      delivery_checks={"subtitle_coverage": "custom" if request.cues else "disabled",
+                                       "audio_mix": "authored_tracks", "visual_review": "pending"},
+                      visual_review={"status": "pending", "scope": "edited_output",
+                                     "reason": "成片已按编辑设置导出，画面、声音与自定义字幕仍需观看确认"})
         episode.output = result
         episode.postproduction = request.model_dump(mode="json")
         episode.preflight.pop("export_issue", None)

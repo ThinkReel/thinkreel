@@ -130,7 +130,7 @@ export function completedJobResult(job, project) {
   if (exported.length < episodes.length) return { label: t("合成待处理"),
     detail: t("已导出 {0} / {1} 集，未完成的分集请查看处理提示", [exported.length, episodes.length]) };
   if (exported.some(e => e.output.quality_status === "review")) return { label: t("预览已生成 · 待优化"),
-    detail: t("成片预览已导出，声音或字幕仍待优化") };
+    detail: t("成片预览已导出，请检查画面、声音与字幕的优化提示") };
   return { label: t("合成已完成"),
     detail: t("第 {0} 集成片已导出，可播放或下载", [exported.map(e => e.script.number).join("、")]) };
 }

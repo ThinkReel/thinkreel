@@ -28,7 +28,7 @@ class AudioExportOperations:
             if isinstance(value, list):
                 return [normalize(item) for item in value]
             return value
-        content = {"audio_mix_version": 3, "brief": project.brief.model_dump(),
+        content = {"audio_mix_version": 4, "subtitle_coverage_version": 1, "brief": project.brief.model_dump(),
                    "postproduction": episode.postproduction, "shots": [
             {**shot.model_dump(include={"id", "duration", "narration", "narration_start", "audio_source",
                                        "speech_plan", "clip", "voice", "dialogue_check"}),
@@ -65,7 +65,7 @@ class AudioExportOperations:
                                    "message": self.failure_message(project, error, shot_id=shot.id, stage="voice"), "blocking": True})
                     continue
             if audio_source(shot, project.brief) not in {"native", "native_then_voiceover"} \
-                    or project.brief.delivery.subtitles == "none" or shot.subtitle_cues:
+                    or project.brief.delivery.subtitles == "none":
                 continue
             try:
                 if project.brief.delivery.subtitles != "zh":

@@ -140,6 +140,7 @@ class ModelCatalog:
                  "portrait_text_to_image": portrait_image_model(v),
                  "durations": v.durations, "resolutions": v.resolutions,
                  "reference_mode": v.reference_mode, "native_audio": v.native_audio,
+                 "supports_vision": v.supports_vision,
                  "aspect_ratios": v.aspect_ratios, "image_sizes": list(v.size_profiles),
                  "sizes_by_ratio": v.sizes_by_ratio, "size_profiles": v.size_profiles,
                  "image_size": v.image_size, "max_reference_images": v.max_reference_images,

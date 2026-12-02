@@ -26,6 +26,7 @@ from app.server.service.script_revision_service import ScriptRevisionOperations
 from app.server.service.image_recovery_service import ImageRecoveryOperations
 from app.server.service.storyboard_capability_service import StoryboardCapabilityOperations
 from app.server.service.storyboard_plan_service import StoryboardPlanOperations
+from app.server.service.visual_review_service import VisualReviewOperations
 from app.domain.errors import Pending as Pending
 from datetime import datetime, timezone
 import json
@@ -80,7 +81,8 @@ def artifact_changes(previous, current):
 class ProductionService(GenerationOperations, StageOperations, NarrationOperations, NarrationVoiceOperations, VideoRecoveryOperations, ReferenceOperations,
                         CreativeQualityOperations, ProductionPreflightOperations, SubtitleOperations, AudioExportOperations,
                         SpeechPlanOperations, ScriptRevisionOperations, StoryboardCapabilityOperations, ImageRecoveryOperations,
-                        StoryboardPlanOperations, ModelSelectionOperations, VideoRemakeOperations, EditingOperations):
+                        StoryboardPlanOperations, ModelSelectionOperations, VideoRemakeOperations, EditingOperations,
+                        VisualReviewOperations):
     def __init__(self, storage, settings):
         self.storage = production_store(storage, settings)
         self.settings = settings
@@ -931,6 +933,11 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
         if any(self.export_ready(project, e) for e in episodes):
             return Stage.EDIT, "局部处理声音字幕并合成可用分集；异常保留待优化状态"
         if any(not e.output or e.output.get("quality_status") == "review" for e in episodes):
+            if all(e.output for e in episodes) and all(e.output.get("quality_issues") and all(
+                    issue.get("kind") == "visual" for issue in e.output["quality_issues"])
+                   for e in episodes if e.output.get("quality_status") == "review") and any(
+                    e.output.get("quality_status") == "review" for e in episodes):
+                return None, "成片抽帧发现画面问题；请按镜头提示局部修改或重做，原成片可继续播放与下载"
             if any(not s.clip and (s.remote.get("status") in {"failed", "submitting"}
                                    or s.preflight.get("reference_block"))
                    for e in episodes for s in e.shots):
