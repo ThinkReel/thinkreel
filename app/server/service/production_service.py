@@ -30,8 +30,9 @@ from app.server.service.visual_review_service import VisualReviewOperations
 from app.domain.errors import Pending as Pending
 from datetime import datetime, timezone
 import json
+from copy import deepcopy
 
-from app.domain import Brief, Episode, Project, Stage, EpisodeNarrationUpdate, uid
+from app.domain import Brief, Episode, Project, ScriptCandidate, Stage, EpisodeNarrationUpdate, uid
 from app.media.processor import MediaProcessor
 from app.storage.local_store import Conflict
 from app.server.service.media_service import MediaRegistry
@@ -118,7 +119,9 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
         jobs = [j for j in self.jobs(id)
                 if j["stage"] in {Stage.SCRIPT.value, Stage.AUTO.value}
                 and j.get("payload", {}).get("script_operation") != "revise"]
-        generating = [j for j in jobs if any("编写第" in e.get("message", "") for e in j.get("events", []))]
+        generating = [j for j in jobs if any(
+            "编写第" in e.get("message", "") or "编写三个剧本初稿" in e.get("message", "")
+            for e in j.get("events", []))]
         baseline = min(generating or jobs, key=lambda j: (j["created_at"], j["id"])) if jobs else None
         if not baseline:
             return False
@@ -174,6 +177,17 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
 
     def project(self, id):
         project = Project.model_validate(self.storage.get("projects", id))
+        pending = self.script_text_request(project)
+        if pending and project.text_cache[pending[0]]["status"] == "submitting":
+            try:
+                origin = self.storage.get("jobs", pending[1].get("job_id", ""))
+            except KeyError:
+                origin = {}
+            if project.text_cache[pending[0]].get("failure") or origin.get("status") in {"failed", "cancelled"}:
+                project.script_draft = pending[1]
+                project.script_draft.update(
+                    pending_input_key=pending[0], quality_status="needs_repair",
+                    quality_message="审稿未返回完整结果，最后有效修订已保留；请使用本集审稿恢复入口。")
         for episode in project.episodes:
             optimization = episode.storyboard_draft.get("quality_optimization", {})
             if optimization.get("status") in {"paused", "needs_edit"}:
@@ -263,9 +277,43 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
             raise Conflict("项目已进入视频制作；修改剧本或素材请复制为新项目，以保存已生成作品")
 
     def select_script(self, id, candidate_id):
+        return self.request_script_selection(id, candidate_id)[0]
+
+    def request_script_selection(self, id, candidate_id, key=None):
+        from app.domain import Submit
+
         project = self.project(id)
+        if key:
+            if len(key) > 150:
+                raise ValueError("请提供 1–150 字符的幂等键")
+            for job in self.jobs(id):
+                if job["key"] == key:
+                    if job.get("payload", {}).get("script_choice") != candidate_id:
+                        raise Conflict("同一幂等键不能选择不同剧本")
+                    return project, job
         self.editable(project)
         self.unproduced(project)
+        if project.script_options and not project.selected_script:
+            if not any(c.id == candidate_id for c in project.script_options):
+                raise ValueError("剧本初稿不存在")
+            if project.script_choice != candidate_id:
+                if project.script_choice:
+                    project.script_alternates[project.script_choice] = {
+                        "candidates": [c.model_dump() for c in project.candidates],
+                        "draft": project.script_draft}
+                restored = project.script_alternates.pop(candidate_id, {})
+                project.candidates = [ScriptCandidate.model_validate(c)
+                                      for c in restored.get("candidates", [])]
+                project.script_draft = restored.get("draft", {})
+                project.script_choice = candidate_id
+            if self.script_text_request(project):
+                # Restore the draft and expose its original request before charging for another attempt.
+                self.save(project)
+                return project, None
+            job = self.new_job(project, Submit(stage=Stage.SCRIPT), key or uid(), [])
+            job["payload"]["script_choice"] = candidate_id
+            self.save(project, [("jobs", job, None)])
+            return project, job
         candidate = next((s for s in project.candidates if s.id == candidate_id), None)
         if not candidate:
             raise ValueError("剧本候选不存在")
@@ -275,7 +323,7 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
         project.episodes = [Episode(script=e) for e in candidate.episodes]
         project.assets = []
         self.save(project)
-        return project
+        return project, None
 
     def import_script(self, id, candidate):
         project = self.project(id)
@@ -283,6 +331,9 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
         self.unproduced(project)
         self.validate_scripts(project, [candidate])
         project.candidates = [candidate]
+        project.script_options = []
+        project.script_choice = None
+        project.script_alternates = {}
         project.script_draft = {}
         self.save(project)
         return self.select_script(id, candidate.id)
@@ -725,13 +776,19 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
         self.storage.save("jobs", job, revision)
 
     def cancel(self, id):
-        job = self.storage.get("jobs", id)
-        if job["status"] in {"queued", "running"}:
+        for attempt in range(3):
+            job = self.storage.get("jobs", id)
+            if job["status"] not in {"queued", "running"} or job["cancel_requested"]:
+                return job
             job["cancel_requested"] = True
             if job["status"] == "queued":
                 job["status"] = "cancelled"
-            self.save_job(job)
-        return job
+            try:
+                self.save_job(job)
+                return job
+            except Conflict:
+                if attempt == 2:
+                    raise
 
     def cancel_project_jobs(self, id):
         """停止项目尚未结束的工作，保留已完成内容、请求状态与账本。
@@ -770,6 +827,9 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
                 if any(e.storyboard_draft.get(name, {}).get("pending_input_key") == key
                        for e in project.episodes for name in ("quality_optimization", "quality_verification")):
                     raise ValueError("分镜优化文本请使用本集文本恢复入口")
+                pending_script = self.script_text_request(project)
+                if pending_script and pending_script[0] == key:
+                    raise ValueError("剧本审稿文本请使用本集审稿恢复入口")
             for key in selected:
                 cache = project.text_cache.pop(key)
                 project.text_cache[f"retry:{key}:{uid()}"] = {
@@ -790,6 +850,14 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
     def text_recoveries(self, project):
         """Expose request identity and scope, without exposing raw model responses."""
         values = []
+        pending = self.script_text_request(project)
+        if pending:
+            key, state = pending
+            cache = project.text_cache[key]
+            values.append({"input_key": key, "episode_number": state["episode_number"],
+                           "operation": "script", "status": cache["status"],
+                           "model": cache.get("model"), "submitted_at": cache.get("submitted_at"),
+                           "requires_paid_retry": cache["status"] in {"submitting", "invalid"}})
         for episode in project.episodes:
             for name in ("quality_optimization", "quality_verification"):
                 state = episode.storyboard_draft.get(name, {})
@@ -806,6 +874,143 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
                                    "requires_paid_retry": changed or cache["status"] in {"submitting", "invalid"}})
         return values
 
+    def script_text_request(self, project):
+        """Locate the script checkpoint owned by an unfinished request, including legacy snapshots."""
+        if project.selected_script:
+            return None
+        candidates = []
+        artifacts = None
+        for key, cache in project.text_cache.items():
+            if cache.get("status") not in {"submitting", "invalid", "received"}:
+                continue
+            if cache.get("schema") not in {"CreativeReview", "ScriptRevision", "ScriptResult",
+                                          "ScriptOptions", "EpisodeScript"}:
+                continue
+            state = cache.get("script_checkpoint")
+            if state is None and cache.get("submitted_at") and (
+                    (cache.get("profile") or {}).get("task") in {
+                        "script", "script_review", "script_recheck", "script_review_recovery"}
+                    or cache.get("schema") in {"ScriptRevision", "ScriptResult"}):
+                if artifacts is None:
+                    artifacts = sorted(self.storage.query("artifacts", filters={"project_id": project.id}),
+                                       key=lambda a: a.get("project_revision", 0))
+                state = {}
+                seeds = {}
+                for artifact in artifacts:
+                    if artifact.get("created_at", "") > cache["submitted_at"]:
+                        break
+                    content = artifact.get("content", {})
+                    for path, value in content.get("changes", {}).items():
+                        parts = path.split("/")
+                        if parts[0] != "script_draft":
+                            continue
+                        if len(parts) == 1:
+                            state = deepcopy(value)
+                            continue
+                        target = state
+                        for part in parts[1:-1]:
+                            target = target[int(part)] if isinstance(target, list) else target.setdefault(part, {})
+                        part = parts[-1]
+                        if isinstance(target, list):
+                            index = int(part)
+                            if index == len(target):
+                                target.append(deepcopy(value))
+                            else:
+                                target[index] = deepcopy(value)
+                        else:
+                            target[part] = deepcopy(value)
+                    for path in content.get("removed", []):
+                        parts = path.split("/")
+                        if parts[0] != "script_draft":
+                            continue
+                        if len(parts) == 1:
+                            state = {}
+                            continue
+                        target = state
+                        for part in parts[1:-1]:
+                            target = target[int(part)] if isinstance(target, list) else target[part]
+                        if isinstance(target, list):
+                            target.pop(int(parts[-1]))
+                        else:
+                            target.pop(parts[-1], None)
+                    if state.get("candidates") and state.get("round") == 0 and state.get("job_id"):
+                        seeds.setdefault(state["job_id"], deepcopy(state))
+                if state.get("candidates") and not state.get("review_resume"):
+                    seed = seeds.get(state.get("job_id"))
+                    if seed:
+                        state["review_resume"] = {
+                            "job_id": seed["job_id"], "candidates": seed["candidates"],
+                            "unresolved_issues": seed.get("unresolved_issues", []),
+                            "resolved_issues": seed.get("resolved_issues", [])}
+            if not state or state.get("operation") == "revise":
+                continue
+            operation = state.get("operation")
+            generating = operation in {"options", "expand"}
+            if not generating and not state.get("candidates"):
+                continue
+            if operation in {"expand", "polish"} and state.get("candidate_id") != project.script_choice:
+                continue
+            if operation == "options" and project.script_options:
+                continue
+            if project.script_choice and operation not in {"expand", "polish"}:
+                continue
+            number = state.get("episode_number")
+            if number != (len(project.candidates[0].episodes) + 1 if project.candidates else 1):
+                continue
+            candidates.append((cache.get("submitted_at", ""), key, state))
+        if not candidates:
+            return None
+        _, key, state = max(candidates, key=lambda value: (value[0], value[1]))
+        return key, deepcopy(state)
+
+    def recover_script_text(self, project, number, input_key, allow_paid_retry, idempotency_key):
+        from app.domain import Submit
+        from app.domain.errors import TextSubmissionUnconfirmed
+        pending = self.script_text_request(project)
+        if not pending or pending[0] != input_key or pending[1]["episode_number"] != number:
+            raise Conflict("原剧本请求已改变，请刷新后查看恢复状态")
+        cache = project.text_cache[input_key]
+        if cache["status"] in {"submitting", "invalid"} and not allow_paid_retry:
+            raise TextSubmissionUnconfirmed("审稿结果待核实；请明确确认重试可能再次计费")
+        # Episodes only exist after a candidate is selected; recover the script stage itself.
+        request = Submit(stage=Stage.SCRIPT)
+        self.validate_stage(project, request.stage, [])
+        job = self.new_job(project, request, idempotency_key, [])
+        job["payload"]["text_recovery"] = {"input_key": input_key, "allow_paid_retry": allow_paid_retry}
+        job["payload"]["script_episode_number"] = number
+        if project.script_choice:
+            job["payload"]["script_choice"] = project.script_choice
+        try:
+            origin = self.storage.get("jobs", pending[1]["job_id"])
+        except KeyError:
+            origin = {}
+        if origin.get("project_id") == project.id:
+            job["payload"]["script_context_at"] = origin["created_at"]
+        generating = pending[1].get("operation") in {"options", "expand"}
+        if cache["status"] in {"submitting", "invalid"}:
+            project.text_cache[f"retry:{input_key}:{job['id']}"] = {
+                **cache, "status": "superseded", "previous_status": cache["status"],
+                "original_key": input_key, "retry_authorized_at": now(), "retry_job_id": job["id"]}
+            del project.text_cache[input_key]
+            project.script_draft = pending[1]
+            if not generating:
+                project.script_draft["task_key"] = project.script_draft.get("review_resume", {}).get("task_key")
+            project.script_draft.pop("review_resume", None)
+            project.script_draft.pop("pending_input_key", None)
+            project.script_draft.update(quality_status="needs_repair",
+                                       quality_message="已授权恢复本集审稿，保留最后有效修订并重新验收。")
+        else:
+            # Received responses must be consumed through the original cached chain.
+            project.script_draft = pending[1]
+            seed = project.script_draft.get("review_resume")
+            if not seed and not generating:
+                raise Conflict("缺少原审稿起点，原响应保留，请先核实请求")
+            if seed:
+                seed["job_id"] = job["id"]
+            project.script_draft["job_id"] = job["id"]
+        self.save(project, [("jobs", job, None)])
+        return job
+
     def recover_quality_text(self, id, number, input_key, allow_paid_retry, idempotency_key):
         """Archive only the authorized request and queue its episode in the same transaction."""
         from app.domain import Submit
@@ -814,12 +1019,17 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
             raise ValueError("请提供 1–150 字符的 Idempotency-Key")
         for existing in self.jobs(id):
             if existing["key"] == idempotency_key:
+                same_scope = (existing["episode_numbers"] == [number] or
+                              existing["stage"] == Stage.SCRIPT.value
+                              and existing["payload"].get("script_episode_number") == number)
                 if (existing["payload"].get("text_recovery") != recovery_identity
-                        or existing["episode_numbers"] != [number]):
+                        or not same_scope):
                     raise Conflict("同一幂等键不能提交不同任务")
                 return existing
         project = self.project(id)
         self.editable(project)
+        if not project.selected_script:
+            return self.recover_script_text(project, number, input_key, allow_paid_retry, idempotency_key)
         episode = self.episode(project, number)
         state = episode.storyboard_draft.get("quality_optimization", {})
         verification = episode.storyboard_draft.get("quality_verification", {})
@@ -904,6 +1114,9 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
 
     def next_action(self, project, numbers=None):
         if not project.selected_script:
+            if project.script_options:
+                return ((Stage.SCRIPT, "继续精修已选剧本") if project.script_choice
+                        else (None, "请选择一个初稿，选择后只精修这一份"))
             complete = project.candidates and all(len(c.episodes) == project.brief.episodes for c in project.candidates)
             return (None, "请先选择剧本方案") if complete else (Stage.SCRIPT, "整理长文并编写剧本")
         if not project.assets:
@@ -927,7 +1140,8 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
                                            or "duration_status" not in s.voice)
                and self.voice_actionable(project, s) for e in episodes for s in e.shots):
             return Stage.VOICE, "先生成并实测配音，避免视频生成后发现超时"
-        if any(not s.clip and (s.remote or s.preflight.get("status") != "blocked")
+        if any(not s.clip and not s.remote.get("poll_issue")
+               and (s.remote or s.preflight.get("status") != "blocked")
                for e in episodes for s in e.shots):
             return Stage.VIDEO, "先检查配音、人物参考与镜头可执行性，再生成视频"
         if any(self.export_ready(project, e) for e in episodes):
@@ -938,6 +1152,8 @@ class ProductionService(GenerationOperations, StageOperations, NarrationOperatio
                    for e in episodes if e.output.get("quality_status") == "review") and any(
                     e.output.get("quality_status") == "review" for e in episodes):
                 return None, "成片抽帧发现画面问题；请按镜头提示局部修改或重做，原成片可继续播放与下载"
+            if any(not s.clip and s.remote.get("poll_issue") for e in episodes for s in e.shots):
+                return None, "部分视频任务状态未核实；请在镜头处理面板查询原任务，已完成片段保留"
             if any(not s.clip and (s.remote.get("status") in {"failed", "submitting"}
                                    or s.preflight.get("reference_block"))
                    for e in episodes for s in e.shots):

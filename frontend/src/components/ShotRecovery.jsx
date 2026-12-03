@@ -7,7 +7,7 @@ import { t } from "../i18n.js";
 
 import React, { useEffect, useRef, useState } from "react";
 import { productionShots } from "../productionShots";
-import { isActiveJob } from "../productionProgress";
+import { isActiveJob, referenceOptimizationProgress } from "../productionProgress";
 import { orderedJobs, recoveryMessage } from "../productionJobs";
 import { MediaPreview } from "./MediaPreview";
 import VideoRemakeDialog from "./VideoRemakeDialog";
@@ -84,14 +84,15 @@ export default function ShotRecovery({ item, studio, close, select, viewStoryboa
     ? optimizationJobs.find(value => value.id === submittedOptimization.id) || submittedOptimization
     : optimizationJobs.at(-1);
   const optimizing = optimizationJob && isActiveJob(optimizationJob);
-  const optimizationEvent = optimizationJob?.events?.at(-1)?.message;
+  const optimizationEvent = referenceOptimizationProgress(shot, optimizationJob)
+    || optimizationJob?.events?.at(-1)?.message;
   const optimizationError = optimizationJob?.status === "failed" ? recoveryMessage(optimizationJob.error) : "";
   const problemReferenceCount = rejectedReferences.filter(ref => !referenceReplaced(ref)).length;
   const canOptimizeReference = (remote.error?.kind === "input_image_rejected" || preflight.reference_block)
     && rejectedReferences.some(ref => ref.asset_id);
   const optimizeCount = canOptimizeReference ? (restoreStyle ? rejectedReferences.length : problemReferenceCount) : 0;
   const optimizeBlock = queued ? t("此镜头操作已排队，结果自动更新。")
-    : disabled || active ? t("当前操作正在处理中，请等待完成或刷新状态后再操作。")
+    : disabled ? t("当前操作正在处理中，请等待完成或刷新状态后再操作。")
     : !optimizeConsent ? t("请先勾选模型费用确认项，再自动优化参考图。") : "";
   const retryBlock = generationBlock?.reason || (missingTask ? t("原任务编号缺失，请先关联已有任务。")
     : referenceBlocked ? t("请先替换被拒绝的参考图，系统不会重复提交原图。")
@@ -205,6 +206,9 @@ export default function ShotRecovery({ item, studio, close, select, viewStoryboa
       {working !== "optimize-reference" && !optimizationFailure && optimizationError &&
         <p className="error" role="alert">{optimizationError}</p>}
       {optimizeCount > 0 && !optimizing && <>
+        {active && !queued && !disabled && <p role="status">
+          {t("后台正在制作。此处操作会排队执行，镜头结果自动更新。")}
+        </p>}
         <label className="recovery-confirm"><input type="checkbox" checked={resumeAfterOptimize} disabled={disabled}
           onChange={event => setResumeAfterOptimize(event.target.checked)} />{t("优化后自动继续制作此镜头")}</label>
         <label className="recovery-confirm"><input type="checkbox" checked={optimizeConsent} disabled={disabled}
@@ -294,7 +298,8 @@ export default function ShotRecovery({ item, studio, close, select, viewStoryboa
       </div>}
     </>}
     {queued && <p role="status">{queued.status === "running" ? t("正在处理此镜头，结果自动更新。") : t("此镜头操作已排队，结果自动更新。")}</p>}
-    {active && !queued && !notice && <p>{t("后台正在制作。此处操作会排队执行，镜头结果自动更新。")}</p>}
+    {active && !queued && !notice && !canOptimizeReference &&
+      <p>{t("后台正在制作。此处操作会排队执行，镜头结果自动更新。")}</p>}
     {(outcomeNotice || notice) && <p className="recovery-notice" role="status">{notice || outcomeNotice}</p>}
     {error && <p className="error" role="alert">{t(error)}</p>}
     <div className="actions">

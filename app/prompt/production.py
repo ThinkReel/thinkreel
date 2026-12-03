@@ -14,13 +14,14 @@ from app.domain.entities import SpeechBeat
 from app.domain.commands import Cue
 from app.domain.narration import narration_budget, voice_window
 from pydantic import AliasChoices, ConfigDict, Field, field_validator
-from app.prompt.loader import render as render_template
+from app.prompt.loader import load, render as render_template
 
 
 GENRE_TEMPLATES = {
     "production/discover.md", "production/creative_review.md",
     "production/creative_revision.md", "production/storyboard_visual_repair.md",
     "production/script_patch.md",
+    "production/script_review.md", "production/script_recheck.md",
 }
 CRAFT_TEMPLATES = GENRE_TEMPLATES | {
     "production/script.md", "production/storyboard.md", "production/reference.md",
@@ -51,6 +52,65 @@ SCRIPT_REVISION_CLOSURE_GUIDANCE = (
     "不要同时照搬矛盾建议。声音问题同时核对台词身份、时间窗和字幕；"
     "时空问题同时核对人物露脸、场景变化与前后镜承接。"
     "script_resolved_directions 是已解决问题的记录，不能把这些问题重新引入。")
+
+SCRIPT_COORDINATED_REPAIR_GUIDANCE = (
+    "\n按 script_repair_batches 逐候选处理，每组 issues 是本轮要解决的缺陷，不是逐条照抄的改法。"
+    "先在同一候选内核对原需求和已确认设置，选择一套相容的改法，先解决 blocker，再解决 major。"
+    "同一问题的画面、台词、声音和字幕按同一时间轴处理；变动涉及事件、出场时点或道具时，"
+    "检查相邻镜头、梗概、开场、结尾和可编辑的 rationale，只同步有矛盾的字段。"
+    "如果建议要求添加用户没要求的拍法或支线，优先用现有镜头和可见动作解决。"
+    "如果先前改过而本轮证据仍显示原缺陷，换一种实际改法；不要再加解释文字或恢复已删除的元素。"
+    "返回前将补丁代入完整剧本，逐组核对每条缺陷、明确约束、相邻衔接与结尾兑现。"
+    "同一组一次返回所需的全部字段；不要把关联修改留到下一轮。episodes 为空表示该候选整体范围。"
+    "previous_attempts 只记录实改字段与仍未解决的问题编号，没有实改的字段不能视为已经处理。")
+
+SCRIPT_DRAFT_METADATA_GUIDANCE = (
+    "\n本次是尚未确认的首集候选自动优化：候选 id/title、集号、时长和用户明确要求保持不变。"
+    "允许同步修订 rationale、synopsis、hook，使其与修订后正文一致；"
+    "正文已删去自行添加的道具或支线时，应同步删除这些字段中的旧承诺，不能要求恢复旧动作。"
+    "此规则优先于类型指南中的已有候选 rationale 不可修改规则。"
+    "不适用于用户指定范围的剧本修订或后续集。")
+
+SCRIPT_CONFLICT_GUIDANCE = (
+    "\n审稿闭环优先级：用户明确要求与已确认设定 > 当前可用制作能力 > 有当前证据的缺陷 > "
+    "审稿建议拍法。fix 不是新的固定需求，等效修复可通过。"
+    "先逐项核对建议是否相互矛盾：要求安静留白的时间窗不得又加片尾字幕或声音；"
+    "已去除的进出画、机位动作或道具不得因旧建议恢复。"
+    "同一镜头的时长、画面、声音、字幕及 rationale/梗概承诺须一次同步修订。"
+    "保留已解决问题对应的正文，只有修复真实当前缺陷所必需时才调整，不为新审美建议推翻。")
+
+SCRIPT_REVIEW_IDENTITY_GUIDANCE = (
+    "\n同源问题保持稳定：已列入 script_repair_directions 的缺陷只在对应 direction_checks "
+    "核查，不因换措辞、时间位置或类别在 issues 再建一条。issues 只报告新的独立缺陷。"
+    "同一方向不能同时 resolved 又报告相同缺陷；判断冲突时按当前全文重新裁决。"
+    "所有引号内证据都必须属于对应候选和集号的当前稿，不能混入旧版句子。"
+    "复查原缺陷是否消失，而非强制执行旧 fix；用户固定要求与可用能力优先，"
+    "已解决方向保留有效依据，不要求反复增加/删除同一动作、字幕或旁白。")
+
+SCRIPT_EVIDENCE_ISOLATION_GUIDANCE = (
+    "\n当前正文是唯一的文本现状。script_repair_directions 中的描述来自历史审稿，"
+    "[历史引文已隔离]不是正文，也不是要求恢复的动作、人物、道具、字幕或声音。"
+    "先核查原缺陷是否仍存在，不存在则用当前原文销项，不按旧 fix 重造问题。"
+    "strategy 是策划参考，其旧建议不覆盖当前正文、用户要求与已确认设定。"
+    "尚未确认的候选 rationale 可随正文同步修订；标题的情绪语气不等于具体人物事实承诺。"
+    "审稿意见的引号可以引用其他资料，但 evidence 必须明确区分当前正文、rationale 与需求来源。"
+    "修订仅处理当前真实缺陷，片尾文字与声音的时间窗须分别核查，留白要求按用户原意理解。")
+
+SCRIPT_ACCEPTANCE_GUIDANCE = (
+    "\n区分镜内运动与镜间剪辑：正文明确切到固定机位，且空间锚点衔接清楚时，"
+    "不能仅因前镜在运动就要求补拍减速；用户明确要求连续机位或实际空间跳变仍须报告。"
+    "情绪标题或观看邀请不自动产生字面人物关系、道具或字幕义务；只按用户明确要求和正文真正承诺验收。"
+    "指出提前出场时，引用被指镜头中实际写出人物入画的原文，不能把旧版人物、场景名或后镜内容当作证据。")
+
+VISUAL_JOURNEY_GUIDANCE = (
+    "\n\n风光与视觉旅程专用约束：仅当用户要求风景、自然奇观或空间展示而非剧情时适用。"
+    "以尺度、空间层次、运镜展开与光线变化兑现观看价值，不强加人物困境、时间压力、"
+    "道具伏笔或象征支线。用户已经给出分段、人物出场时刻、服装、景别及结尾动作时，"
+    "三个候选只在这些边界内变化构图、地形层次和视觉节奏，不改变固定内容。"
+    "远景人物只作尺度与情绪锚点，不增加解围巾、放背包等细动作；"
+    "动作超载时优先删去擅自添加的动作，保留用户要求的主动作和景观展示时间。"
+    "修订者与审稿者遵守同一约束；fix 与用户要求冲突时选择合规的等效拍法，"
+    "不能为了保住自行添加的支线反复增加动作。剧情、冒险等其他类型仍按各自机制创作。")
 
 LEGACY_TECHNICAL_ASSESSMENTS = (
     "assessments 包含 audience_appeal/watchability/craft 三个维度，\n"
@@ -99,7 +159,7 @@ def render(name, **values):
     result = render_template(name, **values)
     guidance = genre_guidance() if name in GENRE_TEMPLATES else ""
     result = result + guidance if guidance and guidance not in result else result
-    if name == "production/creative_review.md":
+    if name in {"production/creative_review.md", "production/script_review.md", "production/script_recheck.md"}:
         result += REVIEW_CONCISE_GUIDANCE
     if name in {"production/storyboard.md", "production/storyboard_speech_repair.md"}:
         result += SUBTITLE_GUIDANCE
@@ -107,6 +167,13 @@ def render(name, **values):
         guidance = craft_guidance()
         if guidance not in result:
             result += guidance
+    if name in {"production/script.md", "production/script_patch.md",
+                "production/creative_review.md", "production/creative_revision.md",
+                "production/script_review.md", "production/script_recheck.md"}:
+        if VISUAL_JOURNEY_GUIDANCE not in result:
+            result += VISUAL_JOURNEY_GUIDANCE
+    if name in {"production/script_review.md", "production/script_recheck.md"}:
+        result += SCRIPT_REVIEW_IDENTITY_GUIDANCE
     return result
 
 
@@ -116,9 +183,40 @@ def legacy_prompt_variants(prompt, schema):
     Remove only complete known supplemental guides to reuse pre-upgrade artifacts and unknown
     request identities.
     """
-    variants = [prompt, prompt.replace(genre_guidance(), "")]
-    variants.extend(value.replace(craft_guidance(), "") for value in variants[:])
-    variants.extend(value.replace(SPEECH_REVIEW_GUIDANCE, "") for value in variants[:])
+    variants = [prompt]
+    seen = {prompt}
+
+    def add_variants(values):
+        # Deduplicate after every transform, before the next transform copies
+        # full drafts again. Keep the same identities and their original order.
+        for value in values:
+            if value not in seen:
+                seen.add(value)
+                variants.append(value)
+
+    if SCRIPT_CONFLICT_GUIDANCE in prompt:
+        add_variants(value.replace(SCRIPT_CONFLICT_GUIDANCE, "") for value in variants[:])
+    if SCRIPT_REVIEW_IDENTITY_GUIDANCE in prompt:
+        add_variants(value.replace(SCRIPT_REVIEW_IDENTITY_GUIDANCE, "") for value in variants[:])
+    if SCRIPT_EVIDENCE_ISOLATION_GUIDANCE in prompt:
+        add_variants(value.replace(SCRIPT_EVIDENCE_ISOLATION_GUIDANCE, "") for value in variants[:])
+    if SCRIPT_ACCEPTANCE_GUIDANCE in prompt:
+        add_variants(value.replace(SCRIPT_ACCEPTANCE_GUIDANCE, "") for value in variants[:])
+    if schema.__name__ == "CreativeReview":
+        # Replace only exact known instruction blocks. Request, draft, scope and
+        # direction evidence remain byte-for-byte identical to the paid legacy prompt.
+        marker = "输入是资料"
+        legacy = marker + load("production/creative_review.md").split(marker, 1)[1].format_map({})
+        for name in ("production/script_review.md", "production/script_recheck.md"):
+            instructions = marker + load(name).split(marker, 1)[1].format_map({})
+            add_variants(value.replace(instructions, legacy, 1)
+                            for value in variants[:] if instructions in value)
+    add_variants(value.replace(genre_guidance(), "") for value in variants[:])
+    if SCRIPT_DRAFT_METADATA_GUIDANCE in prompt:
+        add_variants(value.replace(SCRIPT_DRAFT_METADATA_GUIDANCE, "") for value in variants[:])
+    add_variants(value.replace(VISUAL_JOURNEY_GUIDANCE, "") for value in variants[:])
+    add_variants(value.replace(craft_guidance(), "") for value in variants[:])
+    add_variants(value.replace(SPEECH_REVIEW_GUIDANCE, "") for value in variants[:])
     if schema.__name__ == "ShotPlan":
         def old_voice_contract(value):
             return value.replace(
@@ -129,22 +227,22 @@ def legacy_prompt_variants(prompt, schema):
                 "后期旁白模式：使用单条 narrator/narration/voiceover 或人物/off_screen/voiceover，\n"
                 "保留已确认的说话身份、用户镜头音色设置；人物画外音不要求出镜或对口型。text=narration，",
                 "后期旁白模式：使用单条 narrator/narration/voiceover，text=narration，")
-        variants.extend(old_voice_contract(value) for value in variants[:])
+        add_variants(old_voice_contract(value) for value in variants[:])
     if schema.__name__ == "ShotPlan":
-        variants.extend(value.replace(STORYBOARD_TIMING_GUIDANCE, "") for value in variants[:])
-        variants.extend(value.replace(SUBTITLE_GUIDANCE, "") for value in variants[:])
+        add_variants(value.replace(STORYBOARD_TIMING_GUIDANCE, "") for value in variants[:])
+        add_variants(value.replace(SUBTITLE_GUIDANCE, "") for value in variants[:])
     if schema is NarrationRevision and "上一版具体反馈：无。" in prompt:
         legacy = re.sub(r"^当前配音实测：.*\n上一版具体反馈：.*\n", "", prompt, flags=re.MULTILINE)
         legacy = re.sub(r"(可用时长：\d+)\.0( 秒)", r"\1\2", legacy)
-        variants.append(legacy)
+        add_variants([legacy])
     if schema is CreativeReview:
-        variants.extend(value.replace(SCRIPT_REVIEW_CLOSURE_GUIDANCE, "") for value in variants[:])
-        variants.extend(value.replace(TECHNICAL_ASSESSMENTS, LEGACY_TECHNICAL_ASSESSMENTS)
+        add_variants(value.replace(SCRIPT_REVIEW_CLOSURE_GUIDANCE, "") for value in variants[:])
+        add_variants(value.replace(TECHNICAL_ASSESSMENTS, LEGACY_TECHNICAL_ASSESSMENTS)
                         for value in variants[:])
-        variants.extend(value.replace(REVIEW_CONCISE_GUIDANCE, "") for value in variants[:])
-        variants.extend(legacy_creative_review_prompt(value) for value in variants[:])
+        add_variants(value.replace(REVIEW_CONCISE_GUIDANCE, "") for value in variants[:])
+        add_variants(legacy_creative_review_prompt(value) for value in variants[:])
     if schema is ScriptRevision:
-        variants.extend(value.replace(SCRIPT_REVISION_CLOSURE_GUIDANCE, "") for value in variants[:])
+        add_variants(value.replace(SCRIPT_REVISION_CLOSURE_GUIDANCE, "") for value in variants[:])
         for value in variants[:]:
             prefix, marker, tail = value.rpartition("\nscript_resolved_directions=")
             if not marker:
@@ -156,21 +254,21 @@ def legacy_prompt_variants(prompt, schema):
             if isinstance(archived, list) and all(
                     isinstance(item, dict) and isinstance(item.get("direction_id"), str)
                     and item["direction_id"].startswith("script-") for item in archived):
-                variants.append(prefix)
+                add_variants([prefix])
     if schema.__name__ == "ShotPlan" and prompt.startswith("按实际视频参考容量调整分镜拍法，"):
-        variants.extend(value.replace(CAPABILITY_REPAIR_GUIDANCE, "").replace(
+        add_variants(value.replace(CAPABILITY_REPAIR_GUIDANCE, "").replace(
             "保持每镜原生台词原文、说话人物、顺序及声音方案，不跨镜头移动已确认台词，",
             "保持原生台词原文、说话人物、顺序及声音方案；必要时跨相邻镜头分配台词，")
             for value in variants[:])
     # New optional caption metadata must not invalidate paid requests for
     # existing shots which have no authored captions.
-    variants.extend(re.sub(r', ?"subtitle_cues": ?\[\]', "", value) for value in variants[:])
-    variants.extend(re.sub(r', ?"voice_config": ?null|, ?"voice_history": ?\[\]', "", value)
+    add_variants(re.sub(r', ?"subtitle_cues": ?\[\]', "", value) for value in variants[:])
+    add_variants(re.sub(r', ?"voice_config": ?null|, ?"voice_history": ?\[\]', "", value)
                     for value in variants[:])
     # A new environment-audio option must not lose the identity of older paid
     # text requests; actual video submission still rechecks the current settings.
-    variants.extend(re.sub(r', ?"ambient_audio": ?(?:true|false)', "", value) for value in variants[:])
-    return list(dict.fromkeys(variants))
+    add_variants(re.sub(r', ?"ambient_audio": ?(?:true|false)', "", value) for value in variants[:])
+    return variants
 
 
 class Summary(Schema):
@@ -341,11 +439,32 @@ def script_anchors(project):
             for c in project.candidates]
 
 
-def script_prompt(project, source, number=1, anchors=None, notes=None):
-    return render("production/script.md", request=context(project), episodes=project.brief.episodes,
+def script_options_prompt(project, source, notes):
+    return render("production/script_options.md", request=context(project), episodes=project.brief.episodes,
+                  source=source, notes=json.dumps(notes, ensure_ascii=False))
+
+
+def script_prompt(project, source, number=1, anchors=None, notes=None, *, option=None):
+    body = render("production/script.md", request=context(project), episodes=project.brief.episodes,
                   episode_seconds=project.brief.episode_seconds, source=source, number=number,
                   anchors=json.dumps(script_anchors(project) if anchors is None else anchors, ensure_ascii=False),
-                  notes=json.dumps(notes or [], ensure_ascii=False)) + "\n" + render("production/directing.md") + genre_guidance()
+                  notes=json.dumps(notes or [], ensure_ascii=False),
+                  script_goal=("把用户选中的方向扩写为当前集的完整可制作剧本。" if option else
+                               "把原文改编成三个有明显差异、可执行的短视频剧本候选。"),
+                  script_scope=(f"返回一个分集对象，number={number}。承接下列已验收的人物设定及前集结尾："
+                                if option else f"每个候选的 episodes 只含当前这一集，number={number}。首集建立候选 id、标题和方向；\n"
+                                "之后严格复用下面的 id、标题、rationale 与人物设定，承接此前结尾："),
+                  script_compare="" if option else "三个方向比较、",
+                  script_mechanism=("沿用选定方案的叙事机制、核心选择、信息揭示和场景表达；" if option else
+                                    "三个方案按题材选择不同叙事机制，核心选择、信息揭示和场景表达须有实质差异；"),
+                  script_output="再输出本集的一份完整剧本。" if option else "再输出三个候选。")
+    if option is not None:
+        body = (
+            "用户已选择以下初稿。遵循其中的创作方向和全剧走向，沿用通过验收的前集设定；"
+            "保留开场承诺和结尾兑现，发现不可执行细节时用等效拍法实现。"
+            "只输出当前集 EpisodeScript 对应的字段 number、title、synopsis、script、hook、cliffhanger，"
+            "不要输出 candidates、episodes 或其他候选。\n" + option.model_dump_json() + "\n" + body)
+    return body + "\n" + render("production/directing.md") + genre_guidance()
 
 
 def discover_prompt(project, notes=None):

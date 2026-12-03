@@ -216,8 +216,8 @@ models:
     # The current Agent toolchain calls without reasoning mode.
     thinking: disabled
     max_tokens: 8192
-    # 仅后台剧本创作、剧本审稿和剧本自动修订
-    # Only background script creation, review and automatic revision.
+    # 仅后台剧本创作和实质修订；独立审稿/复审使用普通模式与有界额度。
+    # Only script creation and substantive revisions; reviews use bounded ordinary profiles.
     script_thinking: enabled
     # 推理与正文共用额度；DeepSeek 最大输出 384K
     # Reasoning and body share the allowance; DeepSeek maximum output is 384K.

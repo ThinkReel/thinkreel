@@ -131,7 +131,8 @@ class ChatRuntime:
         projects = await self.session_projects.list(session_id)
         session = await self.sessions.get_session(session_id)
         project = self.service.project(session["project_id"]) if session["project_id"] else None
-        return public_payload({"session": session, "projects": projects, "project": project.model_dump() if project else None,
+        return public_payload({"session": session, "projects": projects,
+                "project": project.model_dump(exclude={"script_alternates"}) if project else None,
                 "production_estimate": production_estimate(project, self.service.settings) if project else None,
                 "text_recoveries": self.service.text_recoveries(project) if project else [],
                 "storyboard_checks": {str(e.script.number): self.service.storyboard_readiness(project, e)
@@ -309,9 +310,16 @@ class ChatRuntime:
                     event["job_id"] = result["id"]
                 elif body.action == "script":
                     if body.approved:
-                        candidate = next((c for c in project.candidates if c.id == body.target_id), None)
-                        self.service.select_script(id, body.target_id)
-                        text = f"已选择「{candidate.title}」" if candidate else "已选择剧本"
+                        candidate = next((c for c in project.script_options + project.candidates
+                                          if c.id == body.target_id), None)
+                        chosen, job = self.service.request_script_selection(id, body.target_id, f"chat:{body.request_id}")
+                        if job:
+                            event["job_id"] = job["id"]
+                            text = f"已选择「{candidate.title}」，正在精修这一稿，通过验收后才能继续制作"
+                        elif chosen.script_choice and not chosen.selected_script:
+                            text = "已恢复所选初稿的精修进度，请处理待恢复的文本请求"
+                        else:
+                            text = f"已选择「{candidate.title}」" if candidate else "已选择剧本"
                     else:
                         result = self.service.revise_script(id, ScriptRevision(
                             candidate_id=body.target_id, feedback=body.feedback,

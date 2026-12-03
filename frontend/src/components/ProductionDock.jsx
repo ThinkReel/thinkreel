@@ -10,8 +10,9 @@ import { completedJobResult, isActiveJob, latestStep, scriptWaitNotice, stageLab
 import { productionShots } from "../productionShots";
 import ProductionShots from "./ProductionShots";
 import { failureSummary, historicalShots, openHistoricalShots } from "../productionJobs";
+import ProductionStop from "./ProductionStop";
 
-export default function ProductionDock({ snapshot, job, api, onError, onRecover, onShowStoryboard }) {
+export default function ProductionDock({ snapshot, job, api, onError, onRecover, onShowStoryboard, onCancelJob }) {
   const [expanded, setExpanded] = useState(false);
   const progress = stageProgress(snapshot.project, job, snapshot.next);
   const items = productionShots(snapshot.project, job.episode_numbers);
@@ -28,6 +29,7 @@ export default function ProductionDock({ snapshot, job, api, onError, onRecover,
           >{t(job.status === "failed" ? failureSummary(job, snapshot.project)
             : latestStep(job, snapshot.project))}</span></div>
       <div className="production-dock-actions">
+        <ProductionStop job={job} onCancel={onCancelJob} onError={onError} />
         {onShowStoryboard && snapshot.project.episodes?.length > 0 && <button onClick={() => onShowStoryboard()}>{t("查看分镜 ↑")}</button>}
         {onRecover && history.length > 0 && <button onClick={() => openHistoricalShots(history, onRecover)}>{t("处理历史镜头")}</button>}
         <span className="production-dock-count" role="status">{!active

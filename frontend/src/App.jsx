@@ -150,7 +150,7 @@ export default function App() {
           <ProductionResults key={studio.snapshot.project.id} snapshot={studio.snapshot}
             api={studio.api} action={studio.action} updateNarration={studio.updateNarration} models={studio.models}
             updateVoice={(projectId, number, shotId, body) => studio.recoverShot(projectId, number, shotId, "voice", body)}
-            onSwitchProject={studio.switchProject}
+            onSwitchProject={studio.switchProject} onCancelJob={studio.cancelJob}
             onQualityEdit={(episode, shot) => {
               setDraft(t("请优化第 {0} 集镜头 {1}：{2}。", [episode.script.number, shot.order, qualityMessage(episode, shot)]));
               setPanel("chat");
@@ -161,7 +161,8 @@ export default function App() {
         </div></div>
         {productionJob && <ProductionDock
           key={`${studio.snapshot.project.id}:${productionJob.id}`} snapshot={studio.snapshot}
-          job={productionJob} api={studio.api} onError={onError} onRecover={setRecovery} onShowStoryboard={showStoryboard} />}
+          job={productionJob} api={studio.api} onError={onError} onRecover={setRecovery}
+          onShowStoryboard={showStoryboard} onCancelJob={studio.cancelJob} />}
       </section>}</ResizableWorkspace>
       {recovery && <ShotRecovery key={recovery.key} item={recovery} studio={studio}
         close={() => setRecovery(null)} select={setRecovery} viewStoryboard={showStoryboard} viewProduction={showProduction} />}

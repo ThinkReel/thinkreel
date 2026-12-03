@@ -24,6 +24,15 @@ export function scriptPreview(project, jobs = []) {
     ? (draft.quality_message || t("待复核草稿 · 审稿未完成")) : owner?.status === "running"
     ? t("待审阅初稿 · {0}", [draft.round ? `第 ${draft.round} 轮优化后复审中` : "审稿中"])
     : owner?.status === "queued" ? t("待审阅初稿 · 等待继续审稿") : t("待复核草稿 · 审稿未完成");
+  if (project.script_options?.length && !project.selected_script) {
+    const selected = saved.find(c => c.id === project.script_choice);
+    const working = drafts.find(c => c.id === project.script_choice);
+    const finished = selected?.episodes || [];
+    return { candidates: project.script_options, selectable: true, options: true,
+      choice: project.script_choice, polishStatus: status, draftNumber: draft.episode_number,
+      polished: [...finished.filter(e => e.number !== draft.episode_number || !working),
+        ...(working?.episodes || [])] };
+  }
   const candidates = drafts.length ? drafts.map(candidate => ({
     ...candidate,
     episodes: [

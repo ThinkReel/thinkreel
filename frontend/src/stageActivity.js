@@ -9,7 +9,7 @@ import { isActiveJob, jobStage, stageLabels, stageProgress } from "./productionP
 import { orderedJobs } from "./productionJobs.js";
 
 const messages = {
-  script: "正在创作和审阅剧本，首稿返回后可先阅读，完成后再选择方案。",
+  script: "剧本内容返回后会自动更新。",
   discover: "正在整理角色、场景与视觉参考，完成后自动显示素材清单。",
   references: "图片会逐张保存，完成后自动显示在素材卡片中。",
   variants: "正在准备不同角度的参考图片，已完成图片可先查看。",
@@ -72,6 +72,8 @@ export function stageActivity(project, jobs = [], next, { stages, episodeNumber 
       : repairing ? autoConfirm
         ? t("正在按模型能力调整分镜并检查对白、画面与时间窗，通过后自动完成确认。处理进度会持续更新。")
         : t("正在按当前声音方案调整对白、画面与时间窗。原分镜和参考素材会保留，通过检查后自动更新，请重新审阅。")
+      : stage === "script" && project.script_choice && !project.selected_script
+        ? t("只精修已选的一稿，通过验收后才能继续制作。")
       : reviewing ? t("首稿已返回，可先查看。内容仍可能调整，审阅完成后再确认。")
         : messages[stage] || messages.auto,
     count: !repairing && progress.total > 0 ? t("已完成 {0} / {1} {2}", [progress.done, progress.total, progress.unit]) : "",

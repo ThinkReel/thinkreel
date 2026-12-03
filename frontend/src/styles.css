@@ -449,6 +449,8 @@ html[lang="en"] .production-controls select { max-width: 220px; }
 .production-dock-count { color: #d3dfc4; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .production-dock-actions { flex-shrink: 0; }
 .production-dock-actions button { white-space: nowrap; color: var(--accent-soft); padding: 5px 9px; font-size: 11px; }
+.production-stop { white-space: nowrap; font-size: 12px; }
+.production-dock-actions .production-stop { color: #f0a49c; }
 .production-dock-panel { max-height: min(42vh, 420px); overflow: auto; margin-top: 10px; border-top: 1px solid #3c4730; }
 .production-shots { margin: 18px 0; padding: 16px; border: 1px solid #363d30; border-radius: 8px; background: #191d17; }
 .production-shots.compact { margin: 0; padding: 12px 0 0; border: 0; background: none; }

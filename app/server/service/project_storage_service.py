@@ -63,13 +63,19 @@ class ProjectStorageService:
                        "delivery": root.get("delivery") or {},
                        "source": source, "budget_cny": root["budget_micro_cny"] / 1_000_000},
                 reserved_cny=root["reserved_micro_cny"] / 1_000_000, selected_script=root["selected_script"],
-                candidates=[], script_draft={}, script_revisions=[], assets=[], episodes=[], ledger=[], text_cache={})
+                candidates=[], script_options=[], script_choice=None, script_alternates={},
+                script_draft={}, script_revisions=[], assets=[], episodes=[], ledger=[], text_cache={})
         episode_map, asset_map, shot_map = {}, {}, {}
         for row, value in zip(collected["components"], component_values, strict=True):
             project = result[row["project_id"]]
             kind = row["kind"]
             if kind == "candidate":
                 project["candidates"].append(value)
+            elif kind == "script_selection":
+                project["script_options"] = value["options"]
+                project["script_choice"] = value["choice"]
+            elif kind == "script_alternate":
+                project["script_alternates"][row["component_id"]] = value
             elif kind == "narration_voice":
                 project["brief"]["narration_voice"] = value
             elif kind == "audio_mix":
@@ -183,6 +189,11 @@ class ProjectStorageService:
 
         for index, candidate in enumerate(body["candidates"]):
             component("candidate", candidate["id"], {**candidate, "_position": index})
+        if body.get("script_options"):
+            component("script_selection", "current", {"options": body["script_options"],
+                                                      "choice": body.get("script_choice")})
+            for option_id, alternate in body.get("script_alternates", {}).items():
+                component("script_alternate", option_id, alternate)
         if any(value is not None for value in narration_voice.values()):
             component("narration_voice", "current", narration_voice)
         if not preserve_original_audio:

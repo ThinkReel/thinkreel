@@ -44,6 +44,11 @@ export function openHistoricalShots(items, onRecover) {
 
 export function failureSummary(job, project) {
   const text = job?.error || t("任务未完成，请查看错误详情");
+  if (project?.script_draft?.quality_status === "needs_repair"
+      && project.script_draft.job_id === job?.id && job?.status === "failed"
+      && userError(text) === userError("")) {
+    return userError("草稿已保存，尚未通过验收");
+  }
   // A saved provider rejection is historical context, not the cause of every later retry.
   const referenceFailure = /PrivacyInformation|真人信息检查|参考图仍是已拒绝/.test(text);
   const scopedFailures = referenceFailure ? blockedReferenceShots(historicalShots(project, job)) : [];

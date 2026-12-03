@@ -8,15 +8,47 @@ service.
 """
 from app.server.service.async_io import run_io
 import asyncio
+import hashlib
 from app.domain.narration import estimate_narration, needs_voice, voice_window
 from app.domain.craft import normalize_generated_asset
 from app.prompt import production as prompts
-from app.domain import Asset, AssetSpec, Discovery, EpisodeScript, ScriptCandidate, PostProcess, ScriptResult, Shot, Stage, uid
+from app.domain import Asset, AssetSpec, Discovery, Episode, EpisodeScript, ScriptCandidate, PostProcess, ScriptResult, Shot, Stage, uid
+from app.domain.entities import ScriptOptions
 from app.domain.errors import Pending, TextSubmissionUnconfirmed
 from app.model.call_logging import diagnostic_context
+from app.model.text_tasks import text_task
 
 
 class StageOperations:
+    async def generate_script_options(self, project, job, pending, localized):
+        await run_io(self.checkpoint, job, "编写三个剧本初稿")
+        checkpoint = pending[1] if pending else project.script_draft
+        context_at = checkpoint.get("context_at") or job["created_at"]
+        notes = await run_io(self.creative_notes, project.id, context_at)
+        source = await self.source(project, job)
+        prompt = prompts.script_options_prompt(project, source, notes)
+        task_key = hashlib.sha256(prompt.encode()).hexdigest()
+        if pending and checkpoint.get("task_key") != task_key:
+            raise TextSubmissionUnconfirmed("原初稿制作要求已改变，不能用新要求重发原请求")
+        result = (await self.cached_text_result(project, pending[0], ScriptOptions) if pending
+                  else self.completed_script(project, prompt, ScriptOptions))
+        if result is None:
+            project.script_draft = {"operation": "options", "job_id": job["id"], "episode_number": 1,
+                                    "task_key": task_key, "context_at": context_at}
+            await run_io(self.save, project)
+            result = await self.text(project, prompt, ScriptOptions, {"candidates": [
+                ScriptCandidate(title=f"{project.brief.title} · {label}",
+                    rationale=localized("离线流程样例；选中后仅精修此方向", "Offline sample; refine only this direction after selection"),
+                    episodes=[EpisodeScript(number=1, title=label, synopsis=source[:200],
+                                            script=f"{label}\n{source[:800]}", hook=label)]).model_dump()
+                for label in (localized("从人物出发", "Start with the character"),
+                              localized("从关键事件出发", "Start with the key event"),
+                              localized("从结果出发", "Start with the outcome"))]})
+        project.script_options = result.candidates
+        project.script_draft = {}
+        await run_io(self.save, project)
+        await run_io(self.checkpoint, job, "三个初稿已就绪，请选择一个方向")
+
     async def image_stage(self, project, job, stage):
         work = []
         for asset in project.assets:
@@ -122,6 +154,11 @@ class StageOperations:
         if stage == Stage.SCRIPT and job.get("payload", {}).get("script_operation") == "revise":
             await self.execute_script_revision(project, job)
             return
+        if (stage in {Stage.SCRIPT, Stage.AUTO} and project.selected_script
+                and project.script_choice == project.selected_script
+                and (job.get("payload", {}).get("script_choice") == project.selected_script
+                     or any("集已选剧本" in e.get("message", "") for e in job.get("events", [])))):
+            return
         if stage == Stage.OPTIMIZE:
             await self.optimize_quality(project, job, numbers)
             return
@@ -147,6 +184,8 @@ class StageOperations:
                 elif next_stage == Stage.EDIT:
                     targets = [n for n in selected if self.export_ready(project, self.episode(project, n))]
                 await self.execute({**job, "stage": next_stage.value, "episode_numbers": targets, "_automatic": True})
+                if next_stage == Stage.SCRIPT and project.script_choice:
+                    return
             raise Pending("制作流程继续")
         if stage == Stage.POSTPROCESS:
             await run_io(self.checkpoint, job, "音视频后处理", stage.value)
@@ -175,11 +214,55 @@ class StageOperations:
         self.validate_stage(project, stage, numbers)
         await run_io(self.checkpoint, job, "开始 " + stage.value, stage.value)
         notes = (await run_io(self.creative_notes, project.id,
-                             job["created_at"] if stage == Stage.SCRIPT else None)
+                             job.get("payload", {}).get("script_context_at", job["created_at"])
+                             if stage == Stage.SCRIPT else None)
                  if stage in {Stage.SCRIPT, Stage.DISCOVER, Stage.STORYBOARD} else [])
         if stage == Stage.SCRIPT:
+            option = next((c for c in project.script_options if c.id == project.script_choice), None)
+            if project.script_options and not option:
+                return
             if project.candidates and all(len(c.episodes) == project.brief.episodes for c in project.candidates):
                 return
+            pending_script = self.script_text_request(project)
+            if pending_script and project.text_cache[pending_script[0]]["status"] == "submitting":
+                if not any(n.get("content", {}).get("pending_input_key") == pending_script[0]
+                           for n in await run_io(self.notes, project.id) if isinstance(n.get("content"), dict)):
+                    await run_io(self.save_note, project.id, "quality", {
+                        "scope": f"第 {pending_script[1]['episode_number']} 集剧本",
+                        "optimization": "deferred", "passed": False,
+                        "pending_input_key": pending_script[0],
+                        "revision_note": "审稿结果待确认，最后有效修订已保留；请使用本集文本恢复入口。"})
+                raise TextSubmissionUnconfirmed("审稿结果待核实，最后有效草稿已保留；请使用本集文本恢复入口")
+            legacy_generation = any(c.get("schema") == "ScriptResult" for c in project.text_cache.values())
+            if not option and (project.script_draft.get("operation") == "options" or
+                    not (project.candidates or project.script_draft or legacy_generation)):
+                await self.generate_script_options(project, job, pending_script, localized)
+                return
+            if option and job.get("payload", {}).get("script_choice", option.id) != option.id:
+                raise ValueError("当前选择的剧本初稿已改变")
+            expansion_pending = pending_script if pending_script and pending_script[1].get("operation") == "expand" else None
+            if expansion_pending:
+                pending_script = None
+            if pending_script:
+                # Replay receipts from their immutable original seed, never from an older first draft.
+                origin_job_id = pending_script[1]["job_id"]
+                project.script_draft = pending_script[1]
+                seed = project.script_draft.get("review_resume")
+                if not seed:
+                    raise TextSubmissionUnconfirmed("原审稿起点待核实，响应已保留；请使用本集文本恢复入口")
+                seed["job_id"] = job["id"]
+                project.script_draft["job_id"] = job["id"]
+                try:
+                    origin = await run_io(self.storage.get, "jobs", origin_job_id)
+                except KeyError:
+                    origin = {}
+                if origin.get("project_id") == project.id:
+                    notes = await run_io(self.creative_notes, project.id, origin["created_at"])
+            context_at = ""
+            if option:
+                checkpoint = (expansion_pending[1] if expansion_pending else project.script_draft)
+                context_at = checkpoint.get("context_at") or job["created_at"]
+                notes = await run_io(self.creative_notes, project.id, context_at)
             source = await self.source(project, job)
             _, text_spec = self.settings.choose("text", project.brief)
             reasoning = " · 深度推理" if text_spec.script_thinking == "enabled" else ""
@@ -187,7 +270,8 @@ class StageOperations:
                 reasoning += "（离线模拟）"
             start = len(project.candidates[0].episodes) + 1 if project.candidates else 1
             for n in range(start, project.brief.episodes + 1):
-                await run_io(self.checkpoint, job, f"编写第 {n} 集的三个剧本方案{reasoning}")
+                await run_io(self.checkpoint, job, (f"编写第 {n} 集已选剧本" if option
+                                                   else f"编写第 {n} 集的三个剧本方案") + reasoning)
                 mock = {"candidates": [
                     ScriptCandidate(id=project.candidates[i].id if project.candidates else uid(),
                         title=f"Rehearsal {i + 1}: {project.brief.title}" if english else f"预演方案 {i + 1}：{project.brief.title}",
@@ -196,27 +280,66 @@ class StageOperations:
                         episodes=[EpisodeScript(number=n, title=f"Episode {n}" if english else f"第 {n} 集", synopsis=source[:200],
                             script=source[:1000], hook=project.brief.title,
                             cliffhanger=localized("下一集继续", "To be continued") if n < project.brief.episodes else "")]).model_dump()
-                    for i in range(3)]}
-                prompt = prompts.script_prompt(project, source, n, notes=notes)
-                result = self.completed_script(project, prompt, ScriptResult)
-                if result is None:
-                    result = await self.text(project, prompt, ScriptResult, mock)
-                if len(result.candidates) != 3 or any(len(c.episodes) != 1 or c.episodes[0].number != n
-                                                       for c in result.candidates):
-                    raise ValueError("剧本分集结果须包含三个方案，且仅包含当前集")
-                if len({c.id for c in result.candidates}) != 3:
+                    for i in range(1 if option else 3)]}
+                prompt = prompts.script_prompt(project, source, n, notes=notes, option=option)
+                saved = project.script_draft
+                resume = saved.get("review_resume", {})
+                task_key = hashlib.sha256(prompt.encode()).hexdigest()
+                if pending_script and (saved.get("task_key") or resume.get("task_key", task_key)) != task_key:
+                    raise TextSubmissionUnconfirmed("原审稿制作要求已改变，响应已保留；不能用新要求重发原请求")
+                retained = (not pending_script and saved.get("candidates")
+                            and saved.get("quality_status") == "needs_repair"
+                            and saved.get("episode_number") == n and saved.get("operation") != "revise"
+                            and saved.get("job_id") != job["id"]
+                            and (saved.get("task_key") or resume.get(
+                                "task_key", task_key)) == task_key)
+                same_polish = (option and saved.get("operation") == "polish" and resume.get("candidates")
+                               and saved.get("job_id") == job["id"] and saved.get("task_key") == task_key)
+                if pending_script or retained or same_polish:
+                    seed = resume if pending_script or same_polish else saved
+                    result = ScriptResult.model_validate({"candidates": seed["candidates"]})
+                elif option:
+                    if expansion_pending and expansion_pending[1].get("task_key") != task_key:
+                        raise TextSubmissionUnconfirmed("原剧本制作要求已改变，不能用新要求重发原请求")
+                    with text_task("script"):
+                        episode = (await self.cached_text_result(project, expansion_pending[0], EpisodeScript)
+                                   if expansion_pending else self.completed_script(project, prompt, EpisodeScript))
+                        if episode is None:
+                            project.script_draft = {"operation": "expand", "job_id": job["id"],
+                                "episode_number": n, "candidate_id": option.id, "task_key": task_key,
+                                "context_at": context_at}
+                            await run_io(self.save, project)
+                            episode = await self.text(project, prompt, EpisodeScript, mock["candidates"][0]["episodes"][0])
+                    if episode.number != n:
+                        raise ValueError(f"扩写结果须对应第 {n} 集")
+                    anchor = project.candidates[0] if project.candidates else option
+                    result = ScriptResult(candidates=[anchor.model_copy(update={"episodes": [episode]})])
+                    expansion_pending = None
+                    project.script_draft = {}
+                else:
+                    result = self.completed_script(project, prompt, ScriptResult)
+                    if result is None:
+                        result = await self.text(project, prompt, ScriptResult, mock)
+                if len(result.candidates) != (1 if option else 3) or any(
+                        len(c.episodes) != 1 or c.episodes[0].number != n for c in result.candidates):
+                    raise ValueError("剧本分集结果的方案数量或集号不符合本次任务")
+                if len({c.id for c in result.candidates}) != len(result.candidates):
                     raise ValueError("剧本方案 id 必须唯一")
                 if project.candidates and {c.id for c in result.candidates} != {c.id for c in project.candidates}:
                     raise ValueError("分集剧本改变了既有方案标识")
-                async def publish_script_draft(draft, round_number, number=n):
+                async def publish_script_draft(draft, round_number, number=n, key=task_key):
                     project.script_draft = {
                         "job_id": job["id"], "episode_number": number, "round": round_number,
+                        "task_key": key,
                         "candidates": [c.model_dump() for c in draft.candidates],
                     }
+                    if option:
+                        project.script_draft.update(operation="polish", candidate_id=option.id, context_at=context_at)
                     await run_io(self.save, project)
                 result = await self.refine_creative(
                     project, job, f"第 {n} 集剧本", prompt, result,
-                    {"anchors": prompts.script_anchors(project), "source": source, "strategy": notes},
+                    {"anchors": prompts.script_anchors(project), "source": source, "strategy": notes,
+                     **({"selected_direction": option.model_dump()} if option else {})},
                     on_draft=publish_script_draft, require_acceptance=True)
                 if project.candidates:
                     by_id = {c.id: c for c in result.candidates}
@@ -226,8 +349,15 @@ class StageOperations:
                         candidate.episodes.extend(by_id[candidate.id].episodes)
                 else:
                     project.candidates = result.candidates
-                project.script_draft = {}
+                project.script_draft = {"context_at": context_at} if option and n < project.brief.episodes else {}
+                if option and n == project.brief.episodes:
+                    self.validate_scripts(project, project.candidates)
+                    project.selected_script = option.id
+                    project.episodes = [Episode(script=e) for e in project.candidates[0].episodes]
+                pending_script = None
                 await run_io(self.save, project)
+            if option:
+                await run_io(self.checkpoint, job, "已选剧本通过验收，可继续制作")
             self.validate_scripts(project, project.candidates)
             return
         if stage == Stage.DISCOVER:
@@ -445,12 +575,15 @@ class StageOperations:
                             except Pending:
                                 await run_io(self.checkpoint, job, "镜头仍在生成，稍后可再次查看最新进度")
                             continue
+                        if video_operation in {None, "generate"} and shot.remote.get("poll_issue"):
+                            continue
                         try:
                             await self.video(project, shot)
                         except Pending:
                             pending = True
                         except Exception as error:
                             if shot.remote.get("status") not in {"failed", "submitting"} \
+                                    and not shot.remote.get("poll_issue") \
                                     and "参考图仍是已拒绝版本" not in str(error):
                                 raise
                             if not shot.remote:
@@ -461,7 +594,8 @@ class StageOperations:
                                         raise  # No reference changed; do not requeue unchanged input.
                                     pending = True
                                     continue
-                            video_errors.append(error)
+                            if not (job.get("_automatic") and shot.remote.get("poll_issue")):
+                                video_errors.append(error)
                             stop_new_video = stop_new_video or shot.remote.get("status") == "submitting"
                             await run_io(self.checkpoint, job,
                                          f"第 {number} 集镜头 {shot.order} 待处理，继续保存其他镜头："

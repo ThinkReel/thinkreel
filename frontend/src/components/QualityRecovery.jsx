@@ -5,6 +5,7 @@
 
 import { t } from "../i18n.js";
 import { productionShots } from "../productionShots.js";
+import { referenceOptimizationProgress } from "../productionProgress.js";
 
 import React from "react";
 
@@ -52,9 +53,14 @@ export default function QualityRecovery({ project, action, busy, active, jobs = 
       const manual = shot.narration_timing?.automatic_repair?.status === "needs_edit";
       const reference = shot.preflight?.reference_block || shot.remote?.error?.kind === "input_image_rejected";
       const rejected = shot.preflight?.rejected_references || shot.remote?.error?.references || [];
+      const referenceJob = jobs.find(job => job.payload?.video_operation === "optimize_reference"
+        && job.episode_numbers?.includes(episode.script.number) && job.payload.shot_ids?.includes(shot.id));
+      const referenceProgress = referenceOptimizationProgress(shot, referenceJob);
       return <article key={shot.id} className="quality-recovery-item">
         <div className="quality-item-heading"><b>{t("第 {0} 集 · 镜头 {1}", [episode.script.number, shot.order])}</b>
-          <span>{optimizing || preparing ? t("自动处理中") : manual ? t("需要调整旁白") : t("待优化")}</span></div>
+          <span>{referenceProgress || optimizing || preparing ? t("自动处理中")
+            : manual ? t("需要调整旁白") : t("待优化")}</span></div>
+        {referenceProgress && <p role="status">{referenceProgress}</p>}
         {overflow ? <>
           <div className="quality-duration"><span>{t("当前配音")} <b>{Number(shot.voice.seconds).toFixed(2)}s</b></span>
             <span>{t("可用时间")} <b>{(shot.duration - (shot.narration_start || 0)).toFixed(2)}s</b></span></div>

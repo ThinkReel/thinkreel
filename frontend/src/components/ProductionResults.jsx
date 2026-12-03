@@ -30,10 +30,11 @@ import { budgetTotals } from "../budget";
 import SessionProjects from "./SessionProjects";
 import EpisodeOutput from "./EpisodeOutput";
 import VoiceDialog from "./VoiceDialog";
+import ProductionStop from "./ProductionStop";
 
 export default function ProductionResults({ snapshot, api, action, updateNarration, pendingAction,
   actionFeedback, busy, onError, onRecover, boardRef, storyboardTarget, onQualityEdit, models = [],
-  onSwitchProject, updateVoice }) {
+  onSwitchProject, updateVoice, onCancelJob }) {
   const [voiceEditor, setVoiceEditor] = useState(null);
   const [excluded, setExcluded] = useState([]);
   const [revision, setRevision] = useState(null);
@@ -134,7 +135,9 @@ export default function ProductionResults({ snapshot, api, action, updateNarrati
       </span>
     </div>}
     {activeJobs.map(job => <StageNotice key={job.id}
-      activity={stageActivity(project, [job], snapshot.next)} />)}
+      activity={stageActivity(project, [job], snapshot.next)}>
+      <ProductionStop job={job} onCancel={onCancelJob} onError={onError} />
+    </StageNotice>)}
     {!!activeJobs.length && <details className="production-detail">
       <summary>{t("展开制作进度与任务详情")}<span>{activeJobs.length}{t("个进行中")}</span></summary>
       {activeJobs.map(job => <ProductionProgress key={job.id} project={project} job={job} next={snapshot.next} />)}
@@ -163,16 +166,45 @@ export default function ProductionResults({ snapshot, api, action, updateNarrati
           setNarrationEditor({ episode, shot });
         } else onQualityEdit?.(episode, shot);
       }} />
+    {!project.selected_script && project.script_draft?.quality_status === "needs_repair"
+      && !!project.script_draft.unresolved_issues?.length && <section className="production-section" role="status">
+      <h3>{t("剧本修订与复核")}</h3>
+      <p className="muted">{t("继续制作会核对保存的当前稿，只修订有当前证据的问题。通过复审后开放选择。")}</p>
+      <ul>{project.script_draft.unresolved_issues.map((issue, index) =>
+        <li key={issue.direction_id || index}>
+          {issue.verification_required ? <>
+            <p>{issue.location} · {t("待核对当前稿")}</p>
+            <details><summary>{t("查看历史审稿意见")}</summary><p>{issue.evidence}</p></details>
+          </> : <>
+            <p>{issue.location}：{issue.evidence}</p>
+            <p>{t("修改建议：")}{issue.fix}</p>
+          </>}
+        </li>)}</ul>
+    </section>}
     {!project.selected_script && scripts.candidates.length > 0 && <div className="cards">
       {scripts.candidates.map(candidate => <article className="card" key={candidate.id}>
-        <span className="card-type">{scripts.status || t("剧本候选")}</span>
+        <span className="card-type">{scripts.options
+          ? t(candidate.id === scripts.choice ? active ? "已选 · 正在精修" : "已选 · 待验收" : "方向初稿")
+          : scripts.status || t("剧本候选")}</span>
         <h3>{candidate.title}</h3><p>{candidate.rationale}</p>
         {scripts.status && <p className="muted" role="status">{t("第")}{scripts.draftNumber}{t("集内容已返回，可先阅读。审稿与修订完成后开放选择，内容可能调整。")}</p>}
-        <details><summary>{t("展开剧本")}</summary>{candidate.episodes.map(episode => <div key={episode.number}>
+        <details><summary>{t(scripts.options ? "阅读首集样稿" : "展开剧本")}</summary>{candidate.episodes.map(episode => <div key={episode.number}>
           <h4>{t("第")}{episode.number}{t("集 ·")}{episode.title}
-            {episode.number === scripts.draftNumber && t(" · 待复核")}</h4>
-          <pre>{episode.script}</pre><p>{t("开场：")}{episode.hook}</p>
+            {!scripts.options && episode.number === scripts.draftNumber && t(" · 待复核")}</h4>
+          <p>{t("开场：")}{episode.hook}</p>
+          {scripts.options && <p>{t("情节与结尾：")}{episode.synopsis}</p>}
+          <pre>{episode.script}</pre>
         </div>)}</details>
+        {scripts.options && scripts.choice === candidate.id && <>
+          {scripts.polishStatus && <p className="muted" role="status">{scripts.polishStatus}</p>}
+          {!!scripts.polished.length && <details>
+            <summary>{t("查看精修进度")}</summary>
+            {scripts.polished.map(e => <div key={e.number}>
+              <h4>{t("第")}{e.number}{t("集 ·")}{e.title}{e.number === scripts.draftNumber && t(" · 待复核")}</h4>
+              <pre>{e.script}</pre>
+            </div>)}
+          </details>}
+        </>}
         {scripts.revisionDraft?.candidate_id === candidate.id && <details>
           <summary>{t("修改中的新版 · 第")}{scripts.revisionDraft.episode_number}{t("集")}{["running", "queued"].includes(scripts.revisionDraft.status) ? t(" · 待审阅") : t(" · 尚未完成")}</summary>
           <p>{scripts.revisionDraft.feedback}</p>
@@ -191,15 +223,16 @@ export default function ProductionResults({ snapshot, api, action, updateNarrati
               <div key={e.number}><h4>{t("第")}{e.number}{t("集 ·")}{e.title}</h4><pre>{e.script}</pre></div>)}</details>
           </details>)}
         <div className="actions">
+        {(!scripts.options || candidate.id !== scripts.choice) &&
         <button disabled={busy || active || !scripts.selectable} onClick={() => action("script", candidate.id)}>
           {scripts.status ? t("审稿完成后可选择") : pendingAction?.action === "script" && pendingAction.target === candidate.id
-            ? t("正在选择…") : t("选择这个剧本")}</button>
-        <button disabled={busy || active || !scripts.selectable} onClick={() => {
+            ? t("正在选择…") : t(scripts.options ? scripts.choice ? "切换并精修此稿" : "选择并精修此稿" : "选择这个剧本")}</button>}
+        {!scripts.options && <button disabled={busy || active || !scripts.selectable} onClick={() => {
           const key = `script:${candidate.id}`;
           setRevision({ type: "script", target: candidate.id, key, name: candidate.title,
             description: candidate.rationale, episodeNumbers: candidate.episodes.map(e => e.number) });
           setRevisionDrafts(values => ({ ...values, [key]: values[key] ?? "" }));
-        }}>{t("提出修改")}</button>
+        }}>{t("提出修改")}</button>}
         </div>
       </article>)}
     </div>}
@@ -360,9 +393,11 @@ export default function ProductionResults({ snapshot, api, action, updateNarrati
     <ProductionJobHistory jobs={jobs} project={project} api={api} onError={onError} onRecover={onRecover} />
     {!active && textRecoveries.map(value => <div className="review-bar" key={value.input_key}>
       <div>
-        <b>{t("第 {0} 集 · 文本制作恢复", [value.episode_number])}</b>
+        <b>{t(value.operation === "script" ? "第 {0} 集 · 剧本审稿恢复" : "第 {0} 集 · 文本制作恢复", [value.episode_number])}</b>
         <p>{value.content_changed
           ? t("原分镜已改变，已保存的旧补丁不能直接应用。重新修订可能再次计费，原结果仍会保留。")
+          : value.operation === "script" && value.requires_paid_retry
+          ? t("审稿请求未返回完整结果，最后有效修订已保存。重试将从该修订继续验收，原请求可能已经计费。")
           : value.requires_paid_retry
           ? t("原优化请求未完成，原稿和已完成产物已保留。重试仅处理本集文本，原请求可能已经计费。")
           : t("完整文本响应已保存，可直接复用并继续制作，无需重新请求该文本。")}</p>
@@ -375,7 +410,8 @@ export default function ProductionResults({ snapshot, api, action, updateNarrati
       <button className="continue" disabled={busy || (value.requires_paid_retry && !textRetryConsent[value.input_key])}
         onClick={() => action("text_recovery", value.input_key, true, "", [value.episode_number],
           { AllowPaidRetry: !!textRetryConsent[value.input_key] })}>
-        {t(value.requires_paid_retry ? "重试本集文本并继续制作" : "复用文本并继续制作")}
+        {t(value.operation === "script" && value.requires_paid_retry ? "恢复本集审稿并继续制作"
+          : value.requires_paid_retry ? "重试本集文本并继续制作" : "复用文本并继续制作")}
       </button>
     </div>)}
     {!active && snapshot.next && <p className="muted">{blocked
@@ -411,11 +447,12 @@ export default function ProductionResults({ snapshot, api, action, updateNarrati
         if (episodes.length && !numbers.length) onError(t("请至少选择一集"));
         else action("continue", "", true, "", numbers, { AllowPaidRetry: true });
       }}>{pendingAction?.action === "continue" ? t("正在提交制作…")
-        : blocked ? t("处理失败镜头{0}", [problems.length > 1 ? ` · ${problems.length} 个` : ""]) : t("✦ 继续制作所选集")}</button>
+        : blocked ? t("处理失败镜头{0}", [problems.length > 1 ? ` · ${problems.length} 个` : ""])
+          : scripts.options && scripts.choice ? t("继续精修已选剧本") : t("✦ 继续制作所选集")}</button>
       {independentVideoWork && <button disabled={busy || selectedTextBlocked} onClick={() =>
         action("continue", "", true, "", episodes.map(e => e.script.number).filter(n => !excluded.includes(n)))}>
         {t("继续其他镜头（失败镜头保留）")}</button>}
-      {!blocked && !reviewReferences && <p className="muted">
+      {!blocked && !reviewReferences && !scripts.options && <p className="muted">
         {t("参考图被拒时，系统会优先复用已通过的替代图；必要时生成新图，可能产生模型费用。")}
       </p>}
     </>}

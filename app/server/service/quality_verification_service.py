@@ -26,6 +26,23 @@ class QualityVerificationOperations:
             raise TextSubmissionUnconfirmed("自动优化文本结果待核实；核查后分镜已改变，旧核查不能直接放行")
 
     async def recover_quality_gate(self, project, episode, targets, job):
+        #region debug-point quality-deadlock-gate
+        import os
+        if os.environ.get("THINKREEL_DEBUG_QUALITY_DEADLOCK"):
+            try:
+                import httpx
+                httpx.post(os.environ["THINKREEL_DEBUG_QUALITY_DEADLOCK"], json={
+                    "sessionId": "quality-deadlock", "hypothesisId": "C",
+                    "runId": os.environ.get("THINKREEL_DEBUG_RUN", "pre"),
+                    "message": "quality recovery gate",
+                    "data": {"status": episode.storyboard_draft.get("quality_optimization", {}).get("status"),
+                             "targets": [s.id for s in targets],
+                             "blocked": [s.id for s in targets if s.preflight.get("status") == "blocked"],
+                             "verification": episode.storyboard_draft.get("quality_verification", {})}},
+                    timeout=1)
+            except Exception:
+                pass
+        #endregion
         self.require_quality_text_results(project, episode, targets, allow_stalled_shots=True)
         self.require_narration_text_results(project, episode, targets)
         # Received/unknown repair results own their original input until recovered.

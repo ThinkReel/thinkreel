@@ -5,7 +5,7 @@ from app.server.request.production_request import (
     Brief, BudgetUpdate, Decision, ImportReference, NarrationUpdate, EpisodeNarrationUpdate, NarrationVoiceUpdate, PostProcess,
     Recovery, Retry, CheckVideo, ScriptCandidate, SelectScript, ScriptRevision, ShotPlan, Submit, ProductionNote, DialogueReview, EpisodeEdit, EditGeneration, VideoReference, ReferenceOptimization,
 )
-from app.server.routes.parameters import ResourceId, AssetId, EpisodeNumber, ShotId, IdempotencyKey
+from app.server.routes.parameters import ResourceId, AssetId, EpisodeNumber, ShotId, IdempotencyKey, OptionalIdempotencyKey
 from fastapi.responses import JSONResponse
 from app.domain import uid
 
@@ -118,10 +118,10 @@ def register(router, service, runtime):
     @router.post(
         "/api/projects/{id}/scripts/select",
         summary="选择剧本",
-        description="选择候选并初始化分集；已有视频项目须创建新版本。",
+        description="新初稿只排队精修所选方向，验收后初始化分集；原有完整候选可直接选择。",
     )
-    def select(id: ResourceId, body: SelectScript):
-        return service.select_script(id, body.candidate_id)
+    def select(id: ResourceId, body: SelectScript, idempotency_key: OptionalIdempotencyKey = None):
+        return service.request_script_selection(id, body.candidate_id, idempotency_key)[0]
 
     @router.post(
         "/api/projects/{id}/scripts",

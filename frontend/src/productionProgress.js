@@ -10,6 +10,20 @@ export const stageLabels = { optimize: "质检优化", script: "剧本候选", d
   voice: "配音", edit: "剪辑", auto: "自动制作", postprocess: "音视频处理" };
 
 export const isActiveJob = job => ["queued", "running"].includes(job.status);
+export function referenceOptimizationProgress(shot, job) {
+  if (!job || !isActiveJob(job) || job.payload?.video_operation !== "optimize_reference") return "";
+  const state = shot.reference_optimization || {};
+  if (state.job_id !== job.id) return t("参考图优化已排队");
+  if (shot.remote?.task_id && ["submitted", "submitting", "succeeded"].includes(shot.remote.status)
+      && !shot.clip?.file) {
+    return t(shot.remote.status === "succeeded"
+      ? "参考图已保存，正在下载视频" : "参考图已保存，等待视频模型返回");
+  }
+  if (state.status === "ready") return t("参考图已保存，正在预检并继续制作");
+  const references = job.payload.references || [];
+  const done = references.filter(ref => state.slots?.[ref.key]?.status === "ready").length;
+  return t("正在优化参考图，已保存 {0}/{1} 张", [done, references.length]);
+}
 const present = value => value && Object.keys(value).length > 0;
 const count = (items, predicate) => items.filter(predicate).length;
 const exportedForJob = (episode, job) => !!episode.output?.file && !episode.output.reexport_required
@@ -47,6 +61,15 @@ export function stageProgress(project, job, next) {
         : project.script_draft?.job_id === job.id ? Object.keys(project.script_draft.completed || {}).length : 0;
       unit = t("集剧本修改");
       detail = t("整份新版完成后更新候选，上一版保留供对照");
+    } else if (job.payload?.script_choice || (job.events || []).some(e => /集已选剧本/.test(e.message))) {
+      total = project.brief.episodes;
+      done = (project.candidates || []).find(c => c.id === (job.payload?.script_choice || project.script_choice))
+        ?.episodes?.length || 0;
+      unit = t("集已验收剧本");
+    } else if ((job.events || []).some(e => /三个剧本初稿/.test(e.message))) {
+      total = 3;
+      done = project.script_options?.length || 0;
+      unit = t("份方向初稿");
     } else {
       total = project.brief.episodes * 3;
       done = (project.candidates || []).reduce((sum, c) => sum + (c.episodes || []).length, 0);

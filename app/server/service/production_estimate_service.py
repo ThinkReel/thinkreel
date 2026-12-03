@@ -6,7 +6,7 @@ import math
 
 from app.domain.narration import needs_voice, generated_audio
 from app.server.service.budget_service import budget_totals
-from app.model.text_tasks import storyboard_batch_size
+from app.model.text_tasks import script_output_limit, storyboard_batch_size
 
 
 def production_estimate(project, catalog):
@@ -79,9 +79,15 @@ def production_estimate(project, catalog):
         prompt_calls += math.ceil((missing + sum(not shot.request for shot in shots)) / 20)
         review_calls += math.ceil((missing + sum(not shot.remote and not shot.clip for shot in shots)) / 20)
 
-    script_calls = 0 if project.selected_script or project.candidates else 2 * brief.episodes
+    option_calls = script_episodes = 0
+    if not project.selected_script:
+        completed = len(project.candidates[0].episodes) if project.candidates else 0
+        legacy = not project.script_options and (project.candidates or any(
+            entry.get("schema") == "ScriptResult" for entry in project.text_cache.values()))
+        option_calls = int(not legacy and not project.script_options)
+        script_episodes = brief.episodes - completed
     other_calls = storyboard_calls + prompt_calls + review_calls + (not project.assets)  # Includes draft reviews.
-    if script_calls or other_calls:
+    if option_calls or script_episodes or other_calls:
         try:
             _, spec = catalog.choose("text", brief)
             if spec.unit_price <= 0:
@@ -95,7 +101,9 @@ def production_estimate(project, catalog):
                 context_bytes += sum(len(asset.model_dump_json(exclude={"reference", "variants"}).encode("utf-8"))
                                      for asset in project.assets)
                 input_allowance = context_bytes + 4096
-                tokens = (script_calls * (input_allowance + (spec.script_max_tokens or spec.max_tokens))
+                tokens = (option_calls * (input_allowance + script_output_limit(spec, "script_options"))
+                          + script_episodes * (2 * input_allowance + script_output_limit(spec, "script_review")
+                                               + (spec.script_max_tokens or spec.max_tokens))
                           + storyboard_calls * (input_allowance + (
                               getattr(spec, "storyboard_max_tokens", None) or spec.max_tokens))
                           + other_calls * (input_allowance + spec.max_tokens))

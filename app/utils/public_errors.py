@@ -127,6 +127,15 @@ def public_error(value):
 
     Return fixed messages only; unknown errors never echo original text.
     """
+    # #region debug-point C:script-public-error
+    import os
+    if os.getenv("THINKREEL_DEBUG_SCRIPT") and ("草稿已保存" in str(value) or "剧本尚未" in str(value)):
+        try:
+            import json, urllib.request
+            urllib.request.urlopen(urllib.request.Request(os.environ["THINKREEL_DEBUG_SCRIPT"], data=json.dumps({"sessionId": "script-review-deadlock", "runId": os.getenv("THINKREEL_DEBUG_RUN", "pre"), "hypothesisId": "C", "location": "public_errors:classification", "msg": "[DEBUG] acceptance classification", "data": {"known_safe": str(value) in SAFE_MESSAGES, "sample": str(value)[:160]}}).encode(), headers={"Content-Type": "application/json"}), timeout=1).close()
+        except Exception:
+            pass
+    # #endregion
     fields = getattr(value, "diagnostic_fields", {})
     # Codes are authoritative even when the provider's human-readable message changes.
     if isinstance(fields, dict) and fields.get("error_code"):

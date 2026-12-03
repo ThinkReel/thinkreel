@@ -319,6 +319,10 @@ class SpeechPlanOperations:
         return []
 
     def validate_speech_plan(self, project, shot, spec):
+        # #region debug-point B:speech-contract
+        if __import__("os").environ.get("THINKREEL_SPEECH_DEBUG"):
+            exec("try:\n import urllib.request, json, os\n urllib.request.urlopen(urllib.request.Request(os.environ['THINKREEL_SPEECH_DEBUG'],data=json.dumps({'sessionId':'speech-identity','runId':os.environ.get('THINKREEL_DEBUG_RUN','pre-fix'),'hypothesisId':'B','msg':'[DEBUG] speech identity contract','data':{'shot_id':shot.id,'plans':[{'speaker':l.speaker,'delivery':l.delivery,'source':l.source} for l in (shot.speech_plan or [])],'voice_config':getattr(shot,'voice_config',{})}}).encode(),headers={'Content-Type':'application/json'}),timeout=.3).close()\nexcept Exception: pass")
+        # #endregion
         lines = self.speech_lines(project, shot)
         episode = next(e for e in project.episodes if any(s.id == shot.id for s in e.shots))
         characters = {a.id for a in project.assets if a.kind == "character" and a.id in shot.asset_ids}
@@ -406,6 +410,10 @@ class SpeechPlanOperations:
 
     @staticmethod
     def validate_speech_description(field, allowed):
+        # #region debug-point D:speech-description
+        if __import__("os").environ.get("THINKREEL_SPEECH_DEBUG") and SPEAKING.search(field):
+            exec("try:\n import urllib.request, os\n urllib.request.urlopen(urllib.request.Request(os.environ['THINKREEL_SPEECH_DEBUG'],data=json.dumps({'sessionId':'speech-identity','runId':os.environ.get('THINKREEL_DEBUG_RUN','pre-fix'),'hypothesisId':'D','msg':'[DEBUG] speech phrase guard','data':{'matched':SPEAKING.search(field).group(),'quotes':len(QUOTES.findall(field)),'allowed_count':len(allowed)}}).encode(),headers={'Content-Type':'application/json'}),timeout=.3).close()\nexcept Exception: pass")
+        # #endregion
         field = speech_instructions(field)
         if SPEAKING.search(field):
             quotes = QUOTES.findall(field) + [

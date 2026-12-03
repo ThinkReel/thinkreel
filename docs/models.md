@@ -127,13 +127,18 @@ UNKNOWN（包括超过 24 小时查询期）保留待核实状态，不自动重
 仅有 `DEEPSEEK_API_KEY` 时，文本自动回退到
 `deepseek-direct`，或显式选择它；官方直连要求模型名为 `deepseek-flash`，
 当前对应 DeepSeek-V4.1-Flash-1017，不能将方舟日期版 ID 直接传给 DeepSeek。
-普通聊天默认关闭思考模式，以兼容当前工具消息链路。后台剧本生成（含全剧规划）、剧本审稿、
-复审和剧本自动修订单独使用 `script_thinking` / `script_max_tokens`。
+普通聊天默认关闭思考模式，以兼容当前工具消息链路。后台剧本生成（含全剧规划）和实质修订
+单独使用 `script_thinking` / `script_max_tokens`。
 默认 `deepseek` 与 `deepseek-direct` 启用深度推理，输出上限 393,216 token（384K）；
 额度由思考内容与最终正文共用，原 16,384 token 在自动修订时容易耗尽。
 模型配置允许最高 393,216 token，实际设置应符合所接模型和网关的输出能力。
 普通聊天仍为非思考模式、8,192 token。长文整理、素材挖掘、分镜、分镜审稿、
 视频提示词和旁白修订继续使用原有文本设置，不自动开启推理。
+剧本独立审稿使用普通模式：首审基础额度 12,288 token，修改后复审 8,192 token，
+已收到无效或截断响应的格式恢复 16,384 token。待复核方向较多时按
+`max(基础额度, 4096 + 方向数 × 320)` 扩展，实际不超过该模型配置的剧本或普通输出上限。
+仅已显式配置 thinking 协议的模型发送 disabled；其他模型不新增不支持的请求字段。
+复审保留完整剧本，逐项核对修改、已解决问题的回归和全稿严重问题，不反复生成三维审美总评。
 推理调用等待上限为 600 秒，普通制作调用仍为 180 秒；超时不自动重复提交。
 其他文本模型未配置剧本参数时沿用自身设置；只有确认模型支持 `thinking.type` 协议后才设置 enabled。
 后期配音默认选择 MiniMax `speech-2.8-hd`（目录 ID `minimax-speech-hd`），
@@ -260,8 +265,8 @@ default_models:
 | `max_speech_chars` | 单次配音字符上限 |
 | `max_tokens` / `max_prompt_chars` / `temperature` | 文本/提示词请求限制与采样参数 |
 | `thinking` | 可选 enabled/disabled；文本请求传入 thinking.type，不配置时保留供应商默认 |
-| `script_thinking` | 可选 enabled/disabled，仅后台剧本生成、剧本审稿/复审及剧本修订覆盖 thinking |
-| `script_max_tokens` | 可选 1024–393216，剧本专用输出额度；未配置沿用 max_tokens，默认 DeepSeek 为 393216 |
+| `script_thinking` | 可选 enabled/disabled，仅后台剧本生成及实质修订覆盖 thinking；独立审稿/复审使用普通模式 |
+| `script_max_tokens` | 可选 1024–393216，剧本生成/修订输出额度；未配置沿用 max_tokens，默认 DeepSeek 为 393216；审稿独立有界额度不超过该配置上限 |
 | `storyboard_max_tokens` | 可选 1024–393216，分镜创作及结构修复输出额度；未配置沿用 max_tokens，默认 DeepSeek 为 32768；批次按额度限制且至多 8 镜 |
 
 制作预算采用“先预留、收到用量后结算”。界面显示“已核算”与“待核算预估”，

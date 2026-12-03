@@ -21,7 +21,8 @@ export function actionText(action, target, approved, project, pending = false) {
       : approved ? t("已确认「{0}」", [name]) : t("已提交「{0}」的修改，正在生成新版参考图片", [name]);
   }
   if (action === "script") {
-    const name = project?.candidates?.find(candidate => candidate.id === target)?.title || t("剧本");
+    const name = [...(project?.script_options || []), ...(project?.candidates || [])]
+      .find(candidate => candidate.id === target)?.title || t("剧本");
     return approved ? pending ? t("正在选择「{0}」…", [name]) : t("已选择「{0}」", [name])
       : pending ? t("正在提交「{0}」的修改…", [name]) : t("已提交「{0}」的修改，后台调整并审稿", [name]);
   }

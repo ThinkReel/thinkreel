@@ -70,6 +70,19 @@ class ScriptResult(Schema):
     candidates: list[ScriptCandidate] = Field(min_length=1, max_length=3)
 
 
+class ScriptOptions(Schema):
+    candidates: list[ScriptCandidate] = Field(min_length=3, max_length=3)
+
+    @model_validator(mode="after")
+    def check(self):
+        if (len({c.id for c in self.candidates}) != 3
+                or any(len(c.episodes) != 1 or c.episodes[0].number != 1 for c in self.candidates)):
+            raise ValueError("须返回三个不同编号的首集初稿")
+        if len({c.episodes[0].script.strip() for c in self.candidates}) != 3:
+            raise ValueError("三个初稿须提供不同的代表场景")
+        return self
+
+
 class AssetSpec(Schema):
     id: str = Field(default_factory=uid)
     kind: Literal["character", "scene", "metaphor", "theme"]
@@ -194,6 +207,9 @@ class Project(Schema):
     mode: Literal["mock", "real"] = "mock"
     revision: int = 0
     candidates: list[ScriptCandidate] = Field(default_factory=list)
+    script_options: list[ScriptCandidate] = Field(default_factory=list)
+    script_choice: str | None = None
+    script_alternates: dict = Field(default_factory=dict)
     script_draft: dict = Field(default_factory=dict)
     script_revisions: list[dict] = Field(default_factory=list)
     selected_script: str | None = None

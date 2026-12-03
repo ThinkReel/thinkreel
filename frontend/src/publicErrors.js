@@ -6,6 +6,7 @@
 import { t } from "./i18n.js";
 
 const safeMessages = new Set([
+  "剧本尚未通过验收，请查看剧本草稿中的具体问题；原稿和已完成修改已保留。",
   "旧参考图优化方案已停用，已保存图片保留。请在镜头处理面板点击按项目风格重新优化；本次未提交新的生成请求。",
   "写实人像优化支持同账号的 Seedream 5.0 Flash 或 Pro 文生图模型。请在制作设置中选择已配置的图片模型；ep-* 接入点须声明正确的底层版本。也可导入当前视频账号可用的人像资产；本次未调用模型。",
   "自动优化可能产生模型费用，请确认后处理本镜头全部问题参考图；原图和已完成内容保留。",
@@ -77,6 +78,8 @@ export function userError(text) {
   if (capacity) return t("镜头 {0} 绑定了 {1} 个人物参考，当前可用模型最多支持 {2} 张参考。请减少同镜出镜人物或选择支持更多参考的模型；原分镜和已完成内容已保留。", capacity.slice(1));
   // Classify legacy failures into fixed messages without exposing provider text.
   if (typeof text === "string" && !safeMessages.has(text)) {
+    if (/草稿已保存，尚未通过验收/.test(text))
+      return t("剧本尚未通过验收，请查看剧本草稿中的具体问题；原稿和已完成修改已保留。");
     if (/写实人像优化需要同账号/.test(text))
       return t("写实人像优化支持同账号的 Seedream 5.0 Flash 或 Pro 文生图模型。请在制作设置中选择已配置的图片模型；ep-* 接入点须声明正确的底层版本。也可导入当前视频账号可用的人像资产；本次未调用模型。");
     if (/参考图仍是已拒绝版本/.test(text))

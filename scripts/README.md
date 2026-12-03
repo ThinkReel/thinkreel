@@ -61,6 +61,9 @@ bash bin/verify.sh
 | `verify_creation_progress.py` | 非整除时长对齐、重复创建保护、错误事件与下一回合恢复 |
 | `verify_ideation.py` | 无项目选题、并行笔记与记忆读取、会话隔离 |
 | `verify_storyboard_speech_repair.py` | 分镜声音自动修复与确认、幂等及失败保留 |
+| `verify_script_closure.py` | 审稿同源去重、当前引用、补证范围、销项冲突、历史版本循环与退步恢复；可在数据库副本回放雪景任务已付费响应，不调用模型 |
+| `verify_script_current_evidence.py` | 当前稿引文、待复核意见隔离、候选修订范围及回滚后真实问题保留 |
+| `verify_script_selection_flow.py` | 三稿选一、验收前门禁、换稿后续修、已收响应复用及会话接口到后台任务 |
 | `verify_wan_video.py` | 万相请求参数、价格、任务状态和未知提交/下载恢复 |
 
 执行前查看文件顶部说明与参数。容器验证会重启指定容器，MySQL 验证需要显式

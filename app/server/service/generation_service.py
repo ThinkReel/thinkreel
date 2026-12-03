@@ -16,7 +16,7 @@ from app.prompt.loader import load
 from app.model.providers.factory import create_provider as Provider
 from app.domain.errors import Pending, TextSubmissionUnconfirmed
 from app.utils.time import now
-from app.model.call_logging import diagnostic_context, log_call
+from app.model.call_logging import diagnostic_context, log_call, production_context
 from app.utils.diagnostics import DiagnosticError, exception_details, failure_reason, safe_reason
 from app.model.providers.text_output import TextOutputError, validate_text_output
 from app.model.providers.text import response_sink
@@ -25,7 +25,7 @@ from app.model.providers.video_error import (
     rejected_references,
 )
 from app.model.providers.image_error import image_error_kind
-from app.model.text_tasks import current_text_task, text_task_spec
+from app.model.text_tasks import current_text_task, text_task_spec, SCRIPT_REVIEW_TASKS, compatible_review_profile
 from app.model.provenance import account_signature, original_image_provenance
 from app.domain.narration import generated_audio
 from app.utils.public_errors import log_failure, public_error
@@ -59,7 +59,7 @@ class GenerationOperations:
         input_keys = {hashlib.sha256((value + schema.__name__).encode()).hexdigest()
                       for value in prompts.legacy_prompt_variants(prompt, schema)}
         return any((key in input_keys or cache.get("input_key") in input_keys)
-                   and cache["status"] in {"submitting", "invalid"}
+                   and cache["status"] in {"submitting", "received", "invalid"}
                    for key, cache in project.text_cache.items())
 
     @staticmethod
@@ -81,12 +81,15 @@ class GenerationOperations:
             return {k: v for k, v in value.items() if k != "max_tokens"}
         matches = [c for k, c in project.text_cache.items()
                    if k in input_keys or c.get("input_key") in input_keys]
-        if any(c["status"] in {"submitting", "invalid"} for c in matches):
+        review_profile = profile is not None and profile.get("task") in SCRIPT_REVIEW_TASKS
+        if any(c["status"] in {"submitting", "invalid"} or review_profile and c["status"] == "received"
+               for c in matches):
             return None
         for cache in reversed(matches):
             if (cache["status"] == "ready" and cache["model"] == model_id
-                    and ((cache.get("profile") is not None
-                          and comparable(cache["profile"]) == comparable(profile))
+                    and (compatible_review_profile(cache.get("profile"), profile)
+                         or (cache.get("profile") is not None
+                             and comparable(cache["profile"]) == comparable(profile))
                          or (legacy_unprofiled and cache.get("profile") is None))):
                 logger.info("续跑复用完整剧本 project_id=%s model_id=%s", project.id, model_id)
                 return schema.model_validate(cache["result"])
@@ -133,7 +136,8 @@ class GenerationOperations:
             brief = project.brief.model_copy(deep=True)
             brief.model_overrides["text"] = model_code
             model_id, spec = self.settings.choose("text", brief)
-        if not images and (schema.__name__ in {"ScriptResult", "ShotPlan"} or current_text_task.get() == "script"):
+        if not images and (schema.__name__ in {"ScriptResult", "ShotPlan"}
+                           or current_text_task.get() in {"script", *SCRIPT_REVIEW_TASKS}):
             model_id, original_spec = self.settings.choose("text", project.brief)
             spec, profile = text_task_spec(original_spec, schema)
         key = (hashlib.sha256((input_key + json.dumps(profile, sort_keys=True)).encode()).hexdigest()
@@ -150,6 +154,13 @@ class GenerationOperations:
                               and c["status"] in {"submitting", "invalid", "received"}), None)
             if uncertain:
                 key, cache = uncertain
+            elif profile and profile.get("task") in SCRIPT_REVIEW_TASKS:
+                legacy = next(((k, c) for k, c in reversed(list(project.text_cache.items()))
+                               if (k in input_keys or c.get("input_key") in input_keys)
+                               and c["status"] == "ready" and c["model"] == model_id
+                               and compatible_review_profile(c.get("profile"), profile)), None)
+                if legacy:
+                    key, cache = legacy
             elif schema.__name__ == "ShotPlan":
                 # Output limits do not invalidate complete storyboards; older profiles remain reusable.
                 def same_storyboard_profile(previous):
@@ -186,6 +197,14 @@ class GenerationOperations:
             metadata["media_scope"] = media_scope
         metadata["billing"] = billing
         metadata.update(schema=schema.__name__, submitted_at=now())
+        if (profile and profile.get("task") in {"script", "script_options", *SCRIPT_REVIEW_TASKS}
+                and (project.script_draft.get("candidates")
+                     or project.script_draft.get("operation") in {"options", "expand"})):
+            from copy import deepcopy
+            metadata["scope"] = {"operation": "script",
+                                 "episode_number": project.script_draft.get("episode_number"),
+                                 "job_id": production_context.get().get("job_id", project.script_draft.get("job_id"))}
+            metadata["script_checkpoint"] = deepcopy(project.script_draft)
         if schema.__name__ == "NarrationRevision":
             owners = [(e.script.number, s.id) for e in project.episodes for s in e.shots
                       if s.narration_timing.get("automatic_repair", {}).get("pending_input_key") == input_key]
@@ -239,6 +258,10 @@ class GenerationOperations:
                 # Without a receipt, keep the unknown POST marker and archive bounded diagnostics.
                 cache = project.text_cache[key]
                 cache["failure"] = {"at": now(), **exception_details(error)}
+                if metadata.get("script_checkpoint") and cache["status"] == "submitting":
+                    project.script_draft.update(
+                        pending_input_key=key, quality_status="needs_repair",
+                        quality_message="审稿请求未返回完整结果，最后有效草稿已保留；请使用文本恢复入口。")
                 try:
                     await run_io(self.save, project)
                 except Exception:
@@ -457,6 +480,20 @@ class GenerationOperations:
             result = await Provider(spec).poll(shot.remote["task_id"])
             shot.remote["checked_at"] = now()
             status = result.get("status")
+            waiting = {"pending", "queued", "running", "processing", "submitted", "preparing", "created"}
+            if not isinstance(status, str) or status not in waiting | {"succeeded", "failed", "cancelled", "expired"}:
+                message = "未能确认原视频任务状态，请使用查询进度核实；已保留原 task_id"
+                count = shot.remote.get("unrecognized_polls", 0) + 1
+                shot.remote["unrecognized_polls"] = count
+                if count >= 3:
+                    shot.remote["poll_issue"] = True
+                await run_io(self.save, project)
+                if check_only or count >= 3:
+                    raise ValueError(message)
+                raise Pending("供应商暂未返回可识别状态，稍后查询原任务")
+            reset_poll = "unrecognized_polls" in shot.remote
+            shot.remote.pop("unrecognized_polls", None)
+            shot.remote.pop("poll_issue", None)
             if status in {"failed", "cancelled", "expired"}:
                 shot.remote.update(status="failed", terminal_status=status)
                 shot.remote["error"] = video_error(result.get("error"))
@@ -480,11 +517,10 @@ class GenerationOperations:
                          reason=failure_reason(shot.remote["error"]))
                 raise self.video_failure_error(project, shot)
             if status != "succeeded":
-                if check_only and status not in {"pending", "queued", "running", "processing", "submitted", "preparing", "created"}:
-                    raise ValueError("未能确认原视频任务状态，请稍后再次查询")
                 if check_only:
                     shot.remote.update(status="submitted")
                     shot.remote.pop("error", None)
+                if check_only or reset_poll:
                     await run_io(self.save, project)
                 raise Pending("视频生成中，稍后继续查询同一 task_id")
             shot.remote["usage"] = result.get("usage") or {}

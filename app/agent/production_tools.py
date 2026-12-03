@@ -181,6 +181,10 @@ def production_tools(runtime, session_id):
                 previous_id, id = id, project.id
                 await sessions.update_session(session_id, project_id=id, name=project.brief.title[:120])
             project = service.project(id)
+            if (request.stage in {Stage.SCRIPT, Stage.AUTO} and project.script_options
+                    and not project.script_choice and not project.selected_script):
+                return {"project_id": id, "status": "awaiting_selection", "submitted": False,
+                        "notice": "三个初稿已就绪，请让用户选择方向；选择后只精修这一稿。"}
             if request.stage == Stage.SCRIPT and project.candidates and all(
                     len(c.episodes) == project.brief.episodes for c in project.candidates):
                 return {"project_id": id, "status": "already_complete", "submitted": False,
@@ -247,7 +251,12 @@ def production_tools(runtime, session_id):
                 if blocked := await guard_audio_edit():
                     return blocked
                 return service.revise_script(id, ScriptRevision(candidate_id=target_id, feedback=feedback), uid())
-            project = service.select_script(id, target_id)
+            project, job = service.request_script_selection(id, target_id, uid())
+            if project.script_choice and not project.selected_script:
+                return {"project_id": id, "revision": project.revision, "confirmed": False,
+                        "job_id": job["id"] if job else None,
+                        "message": ("已选中方向，后台仅精修这一稿，验收后才可继续制作"
+                                    if job else "已恢复进度，请先处理该初稿待恢复的文本请求")}
         elif action == "asset":
             project = service.decide_asset(id, target_id, Decision(approved=approved, feedback=feedback,
                 visual_prompt=visual_prompt, invariants=invariants, allow_paid_retry=allow_paid_retry))

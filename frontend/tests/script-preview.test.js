@@ -6,6 +6,23 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { scriptPreview } from "../src/scriptPreview.js";
+import { stageProgress } from "../src/productionProgress.js";
+
+test("concept drafts stay selectable while only the chosen script contributes to approval progress", () => {
+  const concepts = ["a", "b", "c"].map(id => ({ id, episodes: [{ number: 1, script: `Sample ${id}` }] }));
+  const job = { id: "polish", stage: "script", status: "failed", payload: { script_choice: "b" } };
+  const project = { brief: { episodes: 2 }, script_options: concepts, script_choice: "b", candidates: [
+    { id: "b", episodes: [{ number: 1, script: "Approved" }] },
+  ], script_draft: { job_id: job.id, episode_number: 2, quality_status: "needs_repair",
+    candidates: [{ id: "b", episodes: [{ number: 2, script: "Pending" }] }] } };
+  const view = scriptPreview(project, [job]);
+  assert.equal(view.selectable, true);
+  assert.equal(view.choice, "b");
+  assert.deepEqual(view.candidates, concepts);
+  assert.deepEqual(view.polished.map(episode => episode.script), ["Approved", "Pending"]);
+  const progress = stageProgress(project, job);
+  assert.deepEqual([progress.done, progress.total], [1, 2]);
+});
 
 test("first draft is readable during review but cannot be selected", () => {
   const project = { brief: { episodes: 2 }, script_draft: { job_id: "j1", episode_number: 1,

@@ -10,3 +10,5 @@ EpisodeNumber = Annotated[int, Path(ge=1, le=100, description="分集编号，�
 ShotId = Annotated[str, Path(min_length=1, max_length=200, description="分集内镜头 ID")]
 IdempotencyKey = Annotated[str, Header(min_length=1, max_length=150,
                                       description="同项目同键同请求返回原任务，1–150 字符")]
+OptionalIdempotencyKey = Annotated[str | None, Header(min_length=1, max_length=150,
+                                                      description="同键可复用原选稿任务")]

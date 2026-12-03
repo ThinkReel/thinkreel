@@ -24,6 +24,10 @@ class TextOutputError(ValueError):
 
 
 def validate_text_output(output, schema, usage=None, finish_reason=None):
+    # #region debug-point A:review-input
+    if schema.__name__ == "CreativeReview" and __import__("os").environ.get("THINKREEL_REVIEW_DEBUG"):
+        exec("try:\n import urllib.request, os\n urllib.request.urlopen(urllib.request.Request(os.environ['THINKREEL_REVIEW_DEBUG'], data=json.dumps({'sessionId':'review-cache-block','runId':os.environ.get('THINKREEL_DEBUG_RUN','pre-fix'),'hypothesisId':'A','msg':'[DEBUG] validate saved review','data':{'finish_reason':finish_reason,'size':len(output)}}).encode(), headers={'Content-Type':'application/json'}), timeout=.3).close()\nexcept Exception: pass")
+    # #endregion
     usage = usage or {}
     if finish_reason == "length":
         raise TextOutputError("文本输出截断，请提高 max_tokens 或减少分集时长",
@@ -34,7 +38,19 @@ def validate_text_output(output, schema, usage=None, finish_reason=None):
     try:
         return schema.model_validate_json(content)
     except ValidationError as error:
+        # #region debug-point E:shot-plan-timing
+        if schema.__name__ == "ShotPlan" and __import__("os").environ.get("THINKREEL_QUALITY_DEBUG"):
+            exec("try:\n import urllib.request, os\n urllib.request.urlopen(urllib.request.Request(os.environ['THINKREEL_QUALITY_DEBUG'], data=json.dumps({'sessionId':'quality-deadlock','runId':os.environ.get('THINKREEL_DEBUG_RUN','pre-fix'),'hypothesisId':'E','msg':'[DEBUG] ShotPlan validation','data':{'finish_reason':finish_reason,'errors':[{'loc':e['loc'],'type':e['type'],'msg':e['msg']} for e in error.errors(include_url=False)]}}).encode(), headers={'Content-Type':'application/json'}), timeout=.3).close()\nexcept Exception: pass")
+        # #endregion
+        # #region debug-point B:review-errors
+        if schema.__name__ == "CreativeReview" and __import__("os").environ.get("THINKREEL_REVIEW_DEBUG"):
+            exec("try:\n import urllib.request, os\n urllib.request.urlopen(urllib.request.Request(os.environ['THINKREEL_REVIEW_DEBUG'], data=json.dumps({'sessionId':'review-cache-block','runId':os.environ.get('THINKREEL_DEBUG_RUN','pre-fix'),'hypothesisId':'B','msg':'[DEBUG] review validation errors','data':{'errors':[{'loc':e['loc'],'type':e['type'],'msg':e['msg']} for e in error.errors(include_url=False)]}}).encode(), headers={'Content-Type':'application/json'}), timeout=.3).close()\nexcept Exception: pass")
+        # #endregion
         recovered = recover(content, schema)
+        # #region debug-point C:local-recovery
+        if schema.__name__ == "CreativeReview" and __import__("os").environ.get("THINKREEL_REVIEW_DEBUG"):
+            exec("try:\n import urllib.request, os\n urllib.request.urlopen(urllib.request.Request(os.environ['THINKREEL_REVIEW_DEBUG'], data=json.dumps({'sessionId':'review-cache-block','runId':os.environ.get('THINKREEL_DEBUG_RUN','pre-fix'),'hypothesisId':'C','msg':'[DEBUG] local review recovery','data':{'recovered':recovered is not None}}).encode(), headers={'Content-Type':'application/json'}), timeout=.3).close()\nexcept Exception: pass")
+        # #endregion
         if recovered is not None:
             logger.info("模型响应已本地恢复 schema=%s；未重新请求供应商", schema.__name__)
             return recovered

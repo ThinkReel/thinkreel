@@ -4,6 +4,7 @@
 """Targeted reference regeneration with durable receipts and optional single-shot continuation."""
 import json
 import hashlib
+import asyncio
 
 from app.domain import Stage
 from app.domain.errors import Pending, TextSubmissionUnconfirmed
@@ -13,6 +14,7 @@ from app.server.service.image_recovery_service import ImagePromptRepair
 from app.storage.errors import Conflict
 from app.utils.time import now
 from app.model.provenance import portrait_image_model, account_signature
+from app.model.providers.image_error import confirmed_image_rejection
 
 
 class ReferenceOperations:
@@ -253,7 +255,10 @@ class ReferenceOperations:
                 await run_io(self.checkpoint, job, "已复用通过视频生成的替代参考图，无需重新生图")
         await self.repair_reference_images(project, job, shot, payload, state)
         if payload["resume_video"]:
-            await run_io(self.checkpoint, job, "参考图自动优化完成，正在继续制作此镜头")
+            if not state.get("continuation_notified"):
+                state["continuation_notified"] = True
+                await run_io(self.save, project)
+                await run_io(self.checkpoint, job, "参考图已保存，正在预检并继续制作此镜头")
             if payload.get("local_rejection"):
                 await self.execute({**job, "payload": {**payload, "video_operation": "generate"}})
                 project = await run_io(self.project, project.id)
@@ -281,8 +286,23 @@ class ReferenceOperations:
         """Prepare replacements with durable slot receipts; never submit video here."""
         # Completed slots and generated URLs survive worker restarts; no new request for saved results.
         errors = []
+        prepared = []
+        selected = set()
+        # Check every old receipt before buying text or images for any slot.
+        for reference in payload["references"]:
+            slot = state["slots"].get(reference["key"], {})
+            record = slot.get("image", {})
+            prompt = slot.get("text_prompt")
+            text_key = hashlib.sha256((prompt + ImagePromptRepair.__name__).encode()).hexdigest() if prompt else None
+            if (record.get("status") == "submitting" and not record.get("url")
+                    and not confirmed_image_rejection(record)
+                    or project.text_cache.get(text_key, {}).get("status") == "submitting"):
+                raise TextSubmissionUnconfirmed("参考图请求结果待核实；核实前不会再次提交")
         for reference in payload["references"]:
             key = reference["key"]
+            if key in selected:
+                continue
+            selected.add(key)
             slot = state["slots"].setdefault(key, {"reference": reference, "image": {},
                                                   "previous_image": dict(shot.reference_overrides.get(key, {}))})
             if slot.get("status") == "ready":
@@ -333,35 +353,79 @@ class ReferenceOperations:
                     record["auto_repair"] = {"round": 1, "prompt": revised,
                                             "original_prompt": context["original_prompt"], "attempts": []}
                     await run_io(self.save, project)
-                await self.image_with_recovery(project, job, asset, record, slot["prompt"],
-                                               f"reference_optimization:{slot.get('operation_job_id', job['id'])}:{key}",
-                                               repair_model_code=payload["text_model"])
-                if self.settings.mode == "real" and not record.get("file"):
-                    raise ValueError("参考图片自动适配未完成，请导入参考图后继续")
-                if self.reference_fingerprint(record) == reference.get("fingerprint"):
-                    slot["unusable"] = True
-                    raise ValueError("参考图仍是已拒绝版本；自动优化没有产生新的图片")
-                if payload.get("quality_repair"):
-                    # A new file is insufficient if its exact bytes have already been rejected.
-                    video_id, _ = self.choose_shot_video_model(project, shot)
-                    probe = shot.model_copy(update={"reference_overrides": {**shot.reference_overrides, key: record}})
-                    if any(ref["key"] == key for ref in self.rejected_video_references(project, probe, video_id)):
-                        slot["unusable"] = True
-                        raise ValueError("参考图仍是已拒绝版本；自动优化没有产生可用的新图片")
-                shot.reference_overrides[key] = {**record, "reference_fingerprint": self.reference_fingerprint(record)}
-                shot.preflight = {}
-                slot["status"] = "ready"
-                await run_io(self.save, project)
-                await run_io(self.checkpoint, job, f"{asset.name}：新参考图已保存，仅替换此镜头")
+                prepared.append((reference, slot, asset))
             except Exception as error:
                 slot.update(status="blocked", message=self.failure_message(project, error, shot_id=shot.id))
                 state["status"] = "blocked"
                 await run_io(self.save, project)
-                # Unknown paid requests stop immediately; other slots must not buy more work first.
-                if record.get("status") == "submitting" or not record:
+                if record.get("status") == "submitting" or not record or isinstance(error, TextSubmissionUnconfirmed):
                     raise
                 errors.append(error)
+
+        # Prepare text serially before parallel writes; all image receipts and fees share one lock.
+        work = iter(prepared)
+        state_lock = asyncio.Lock()
+        stopped = asyncio.Event()
+
+        async def generate(reference, slot, asset):
+            key, record = reference["key"], slot["image"]
+            try:
+                await self.image_with_recovery(project, job, asset, record, slot["prompt"],
+                                               f"reference_optimization:{slot.get('operation_job_id', job['id'])}:{key}",
+                                               repair_model_code=payload["text_model"], state_lock=state_lock)
+                async with state_lock:
+                    await publish(reference, slot, asset)
+            except Exception as error:
+                # Signal before waiting for the archive lock so a finishing sibling cannot claim more work.
+                if record.get("status") == "submitting" or not record or isinstance(error, TextSubmissionUnconfirmed):
+                    stopped.set()
+                async with state_lock:
+                    slot.update(status="blocked", message=self.failure_message(project, error, shot_id=shot.id))
+                    state["status"] = "blocked"
+                    await run_io(self.save, project)
+                errors.append(error)
+
+        async def publish(reference, slot, asset):
+            key, record = reference["key"], slot["image"]
+            if self.settings.mode == "real" and not record.get("file"):
+                raise ValueError("参考图片自动适配未完成，请导入参考图后继续")
+            if self.reference_fingerprint(record) == reference.get("fingerprint"):
+                slot["unusable"] = True
+                raise ValueError("参考图仍是已拒绝版本；自动优化没有产生新的图片")
+            if payload.get("quality_repair"):
+                # A new file is insufficient if its exact bytes have already been rejected.
+                video_id, _ = self.choose_shot_video_model(project, shot)
+                probe = shot.model_copy(update={"reference_overrides": {**shot.reference_overrides, key: record}})
+                if any(ref["key"] == key for ref in self.rejected_video_references(project, probe, video_id)):
+                    slot["unusable"] = True
+                    raise ValueError("参考图仍是已拒绝版本；自动优化没有产生可用的新图片")
+            shot.reference_overrides[key] = {**record, "reference_fingerprint": self.reference_fingerprint(record)}
+            shot.preflight = {}
+            slot["status"] = "ready"
+            await run_io(self.save, project)
+            await run_io(self.checkpoint, job, f"{asset.name}：新参考图已保存，仅替换此镜头")
+
+        async def worker():
+            while not stopped.is_set():
+                item = next(work, None)
+                if item is None:
+                    return
+                await generate(*item)
+
+        workers = [asyncio.create_task(worker())
+                   for _ in range(min(len(prepared), self.settings.max_inflight_images))]
+        if workers:
+            try:
+                await asyncio.wait(workers)
+            except BaseException:
+                for task in workers:
+                    task.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
+                raise
+            for task in workers:
+                task.result()
         if errors:
             raise errors[0]
-        state["status"] = "ready"
-        await run_io(self.save, project)
+        if state.get("status") != "ready":
+            state["status"] = "ready"
+            await run_io(self.save, project)

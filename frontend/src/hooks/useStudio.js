@@ -10,6 +10,7 @@ import { reconnectEvents, createClient } from "../api/client";
 import { actionText } from "../productionActions";
 import { SessionState } from "../sessionState";
 import { SessionPreferences } from "../api/sessionPreferences";
+import { createJobCancellation } from "../api/jobCancellation";
 
 const toolLabels = { task: "正在委托制作专家", read_file: "正在读取制作技能",
   create_project: "正在创建制作项目", submit_production: "正在提交制作任务",
@@ -21,6 +22,7 @@ const toolLabels = { task: "正在委托制作专家", read_file: "正在读取�
 
 export default function useStudio(token, onError, onUnauthorized) {
   const api = useMemo(() => createClient(token, onUnauthorized), [token, onUnauthorized]);
+  const jobCancellation = useMemo(() => createJobCancellation(api), [api]);
   const [catalog, setCatalog] = useState({ models: [], mode: "mock" });
   const [skills, setSkills] = useState([]);
   const [sessions, setSessions] = useState([]);
@@ -62,8 +64,8 @@ export default function useStudio(token, onError, onUnauthorized) {
     // #region debug-point A:snapshot-input
     if (typeof window !== "undefined" && new URLSearchParams(window.location.search).has("debugStoryboard")) fetch("http://127.0.0.1:7777/event", { method: "POST", body: JSON.stringify({ sessionId: "storyboard-confirmation-block", runId: new URLSearchParams(window.location.search).get("debugRun") || "pre-fix", hypothesisId: "A", location: "useStudio:applySnapshot", msg: "[DEBUG] snapshot input", data: { statuses: Object.values(data.storyboard_checks || {}).map(check => check.status) } }) }).catch(() => {});
     // #endregion
-    if (scope.current === sessionState) setSnapshot(sessionState.snapshot(data));
-  }, [sessionState]);
+    if (scope.current === sessionState) setSnapshot(sessionState.snapshot(jobCancellation.reconcile(data)));
+  }, [sessionState, jobCancellation]);
   const apply = useCallback(data => {
     if (scope.current !== sessionState) return;
     applySnapshot(data);
@@ -454,6 +456,15 @@ export default function useStudio(token, onError, onUnauthorized) {
       }
     }
   }, [api, applySnapshot, listSessions, onError, snapshot?.project?.id, modelPreferences]);
-  return { api, ...catalog, skills, sessions, snapshot, messages, current, busy, progress, open, newChat, send,
+  const cancelJob = useCallback(async jobId => {
+    const id = currentRef.current, version = epoch.current;
+    const job = await jobCancellation.cancel(jobId);
+    if (scope.current === sessionState && currentRef.current === id && epoch.current === version) {
+      setSnapshot(value => value ? { ...value, jobs: (value.jobs || []).map(item =>
+        item.id === job.id && item.revision <= job.revision ? job : item) } : value);
+    }
+    return job;
+  }, [jobCancellation, sessionState]);
+  return { api, ...catalog, skills, sessions, snapshot, messages, current, busy, progress, open, newChat, send, cancelJob,
     action, updateNarration, recoverShot, switchProject, pendingAction, actionFeedback, deleteSession, updateSession, saveModels };
 }
