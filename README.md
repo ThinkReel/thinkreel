@@ -24,6 +24,12 @@ ThinkReel 是一个可自行部署的 AI 视频制作工作室。你决定故事
 
 https://github.com/user-attachments/assets/b5f71a68-4e9b-4bc5-a37c-8a46c2b939fe
 
+### 实际成片：雪域晨光
+
+三个镜头，从雪脊近景展开到晨光下的群峰，最后落在山脊上的人影。这部 30 秒竖屏短片由 ThinkReel 实际制作，保留原声和片尾中英双语字幕，可直接播放完整成片。
+
+https://github.com/user-attachments/assets/cf7d88d6-8f2c-4e18-9458-f107603a378c
+
 ### 制作流程动画
 
 [![ThinkReel 制作流程动画：分镜环节预览，点击查看完整演示](docs/assets/workflow-preview.gif)](docs/demo/workflow.mp4)

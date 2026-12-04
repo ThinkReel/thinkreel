@@ -24,6 +24,12 @@ The public version uses **[AGPL-3.0-only](LICENSE)**. A separate **[commercial l
 
 https://github.com/user-attachments/assets/b5f71a68-4e9b-4bc5-a37c-8a46c2b939fe
 
+### Actual film: Dawn over the Snowy Peaks
+
+Three shots take us from a close view of a snowy ridge to the peaks in morning light, then settle on a lone figure on the ridge. This complete 30-second portrait film was produced with ThinkReel and retains its original audio and Chinese–English closing subtitles.
+
+https://github.com/user-attachments/assets/cf7d88d6-8f2c-4e18-9458-f107603a378c
+
 ### Workflow animation
 
 [![ThinkReel English storyboard animation; click for the full workflow demo](docs/assets/workflow-preview-en.gif)](docs/demo/workflow.en.mp4)
