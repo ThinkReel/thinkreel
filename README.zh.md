@@ -68,7 +68,7 @@ python3 -m http.server 8090 --bind 127.0.0.1 --directory docs/demo
 
 打开 <http://127.0.0.1:18099/?lang=zh>，选择侧栏的「最后一盏灯 · 离线演示」。示例创建独立临时项目，停在第 1 集分镜确认点；审阅并确认后点击「继续制作所选集」，再确认第 2 集分镜并继续，即可预览两集离线成片。按 `Ctrl+C` 退出后清理临时项目。可用 `--port 18098` 更换端口。
 
-工作室顶部可切换 **中文 / English**，立即生效并记住浏览器偏好；新消息的回答使用所选界面语言。制作设置中的**创作语言**独立控制新项目的剧本、旁白和分镜，字幕语言也可单独选择。切换界面不会改写已有故事。英文示例见 [examples/brief.en.json](examples/brief.en.json)，运行 `.venv/bin/python -m scripts.readme_demo --language en` 后访问 <http://127.0.0.1:18099/?lang=en>；英文解说、画面和字幕演示见 [English demo](docs/demo/README.en.md)。
+工作室顶部可切换 **中文 / English**，立即生效并记住浏览器偏好；新消息的回答使用所选界面语言。制作设置中的**创作语言**独立控制新项目的剧本、旁白和分镜，字幕语言也可单独选择。切换界面不会改写已有故事。字段、示例与离线体验方法见 [语言设置说明](docs/i18n.md)。
 
 ## 为什么使用 ThinkReel
 
@@ -210,10 +210,11 @@ flowchart TD
 
 ## 文档
 
-以下深入文档目前主要为中文；英文入门见 [English README](README.md)。
+以下链接均指向中文说明，相关技术文档也使用中文阅读路径。英文版本可通过顶部语言入口切换。
 
 | 文档 | 内容 |
 | --- | --- |
+| [语言设置](docs/i18n.md) / [演示说明](docs/demo/README.md) | 界面与创作语言、字幕设置、示例与演示复现 |
 | [安装与部署](docs/deployment.md) | 环境、Docker、wheel、启动与恢复 |
 | [模型配置](docs/models.md) | 模型目录、规格、报价与语音方案 |
 | [制作 API](docs/api.md) | 项目、确认、任务、恢复、媒体和 SSE |
@@ -261,4 +262,4 @@ flowchart TD
 
 AGPL 允许商业使用、合法 fork 与转售；它保护源码开放义务，**不全面禁止竞争或转售**。已合规授予的公开许可不能被之后的商业条款追溯撤销。项目名称和标识不因代码许可自动授予商标权。
 
-完整条款见 [LICENSE](LICENSE)、[独立商业 EULA](LICENSE.commercial.md)、[第三方声明](THIRD_PARTY_NOTICES.md) 和 [许可说明](docs/licensing.md)。欢迎通过 Issue 和 PR 参与；代码与文档贡献合并前需明确接受 [CLA](CLA.md)，贡献者保留版权。
+完整条款见 [LICENSE](LICENSE)、[独立商业 EULA](LICENSE.commercial.md)、[第三方声明](THIRD_PARTY_NOTICES.md) 和 [许可说明](docs/licensing.md)。欢迎通过 Issue 和 PR 参与；代码与文档贡献合并前需明确接受 CLA，条款解读见 [CLA 中文说明](CLA.zh.md)，贡献者保留版权。

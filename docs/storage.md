@@ -7,7 +7,6 @@
 ThinkReel 的业务表和迁移历史表统一使用 `thinkreel_` 前缀；OpenSearch 默认前缀为
 `thinkreel`，对象存储默认前缀为 `thinkreel/media`。改名前的数据库不自动改表或重签校验和，
 请为 ThinkReel 配置新的空库或 `DATA_DIR`；原媒体对象与 Docker 卷也不会自动搬迁。
-实施决策与验收证据见 [持久化重构说明](persistence-refactor-plan.md)。
 SQLite/RDS 二选一、SQL 中各类 JSON 的用途、OpenSearch 候选检索与原件恢复链，
 见 [存储组织关系与检索流程](storage-architecture.md)；SQL 字段注释与分组见 [SQL 目录说明](../sql/README.md)。
 
@@ -117,9 +116,26 @@ API/领域对象中的 `id` 仍表示业务标识，由 DatabaseClient 映射；
 所有实体已移除通用 JSON `extra`，未知集合/字段拒绝读写。固定字段使用普通列，
 文本使用 TEXT；可变请求、事件、附件、模型映射和结构化正文保留 JSON。
 完整字段、类型、可空性、默认值和约束见 [SQL 实际字段字典](database-fields.md)。
-类型选择依据及本轮修正见 [SQL 字段类型检查](database-type-review.md)；
 笔记使用 TEXT；云端正文列为空，保存 OpenSearch ID/索引名，本地超过60 KiB规范 JSON 后外置。
 时间统一为带微秒的 UTC ISO-8601 字符串，排序和游标在两个后端一致。
+
+主要字段的类型选择如下；具体长度、精度及约束以字段字典为准：
+
+| 字段类别 | 类型与用途 |
+| --- | --- |
+| 数据库主键 | MySQL BIGINT / SQLite INTEGER，自增；对外仍使用字符串业务标识 |
+| 业务标识、目录与对象位置 | 有界 VARCHAR；关联字段与目标标识保持一致，供应商任务编号不假定为 UUID |
+| SHA256 | VARCHAR(64)，完整保存十六进制摘要 |
+| 项目原文、制作要求、本地笔记与错误 | TEXT；大正文按既定阈值外置，云端保存正文引用 |
+| 项目账本金额 | BIGINT micro-CNY；1 元为 1000000，避免浮点金额误差 |
+| 聊天预留、计费数量与记忆重要度 | 分别使用 DECIMAL(20,10)、DECIMAL(20,6)、DECIMAL(8,6) |
+| 消息序号、修订号与文件大小 | BIGINT，支持长期累计 |
+| 创建、重试与租约时间 | VARCHAR(40)，固定微秒精度的 UTC ISO-8601，用于跨后端一致排序 |
+| 可变请求、事件、模型映射与恢复状态 | JSON；关系、过滤与金额仍使用普通列 |
+
+历史预算字段只用于兼容，制作费用不是金额上限。
+`VARCHAR(n)` 的长度按字符计，MySQL TEXT 容量按字节计；SQLite 不强制声明的 VARCHAR 长度，
+因此 SQLite 验证不能替代 MySQL 容量与实际部署联调。
 
 ```mermaid
 flowchart TD

@@ -1,4 +1,4 @@
-# 作者声明与侵权线索 / Attribution and infringement evidence
+# 作者声明与侵权线索
 
 ## 源码声明
 
@@ -75,24 +75,3 @@ bash bin/deliver_source.sh trace /path/to/suspected-source.tar.gz
 监测公开渠道 → 固定取得的原始证据 → 离线比对 → 核查适用许可或合同 →
 基于完整证据决定后续处理。软件著作权登记、版本存证和可信时间戳可作为补充材料，
 但都不是技术上自动判定侵权的机制。
-
-## English
-
-Project-authored source uses two-line SPDX and copyright notices, retaining `Copyright (c) 2026 ThinkReel`.
-The author identity and contact, `ThinkReel <thinkreel@163.com>`, are recorded in [AUTHORS.md](../AUTHORS.md).
-This does not prove
-legal ownership. Original upstream attribution is preserved. JSON, prompts, SQL baselines and upstream files
-use adjacent `.license` files so their contents and checksums remain intact. Run `bash bin/source_notices.sh`
-to check, or add `--write` to apply notices to project-authored files.
-
-Commercial use alone is permitted by AGPL and is not evidence of infringement. Check applicable distribution
-and Corresponding Source requirements, section 13 for modified network versions, or a separately agreed
-commercial license.
-
-The existing offline delivery tool can match recorded delivery tags and file hashes in a legitimately obtained
-suspected archive. Tags can be removed or copied; matches are leads, not proof of liability. Public monitoring,
-similarity analysis, signed commercial entitlements and output watermarking are possible additional measures,
-but are not implemented here and cannot reliably discover all private deployments.
-
-No hidden runtime beacon, telemetry or remote shutdown has been added. Preserve original evidence, attribution,
-release records and accepted commercial agreements, and evaluate the license path before alleging a violation.

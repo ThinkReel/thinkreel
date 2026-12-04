@@ -47,7 +47,7 @@ bash bin/verify.sh
 .venv/bin/python -m scripts.verify_speech_plan_regression \
   --only verify_speech_plan --only verify_production_preflight
 
-# 只核对数据库基线和字段字典
+# 核对数据库基线、中英文字段字典及英文 SQL 注释说明
 .venv/bin/python -m scripts.generate_schema --check
 ```
 

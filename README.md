@@ -8,13 +8,13 @@ Turn stories, long-form text and ideas into a reviewable, recoverable video prod
 
 [English](README.md) · [中文](README.zh.md)
 
-[Quick start](#quick-start) · [Demo](#demo) · [Models](#connect-real-models) · [Docs](#documentation) · [Learning & community](#learning--community) · [Commercial licensing](docs/licensing.md)
+[Quick start](#quick-start) · [Demo](#demo) · [Models](#connect-real-models) · [Docs](#documentation) · [Learning & community](#learning--community) · [Commercial licensing](docs/licensing.en.md)
 
 </div>
 
 ThinkReel is a self-hosted AI video production studio. You choose the story, visual references and storyboard; the agent connects scripting, reference images, narration, video generation and editing. Use it for short dramas, narrated stories, short films and episodic content, or integrate its production API and CLI into your workflow.
 
-The public version uses **[AGPL-3.0-only](LICENSE)**. A separate **[commercial license](docs/licensing.md)** is available by agreement. Third-party components retain their original licenses.
+The public version uses **[AGPL-3.0-only](LICENSE)**. A separate **[commercial license](docs/licensing.en.md)** is available by agreement. Third-party components retain their original licenses.
 
 ## Demo
 
@@ -86,9 +86,10 @@ Open <http://127.0.0.1:18099/?lang=en> and select **The Last Light · Offline de
 
 ```mermaid
 flowchart LR
-    A["Story / text / idea"] --> B["Script candidates and review"]
-    B --> C{"Choose script"}
-    C --> D["Character and scene references"]
+    A["Story / text / idea"] --> B["Three initial directions"]
+    B --> C{"Choose direction"}
+    C --> SC["Expand selected script and review"]
+    SC --> D["Character and scene references"]
     D --> E{"Approve assets"}
     E --> F["Storyboard and audio plan"]
     F --> G{"Approve storyboard"}
@@ -113,7 +114,7 @@ docker compose build
 docker compose up -d --wait
 ```
 
-Open **<http://127.0.0.1:8080/?lang=en>**. The default offline walkthrough requires no model credentials and persists data in a named volume. The first build downloads dependencies. See the [deployment guide](docs/deployment.md) for deployment and recovery.
+Open **<http://127.0.0.1:8080/?lang=en>**. The default offline walkthrough requires no model credentials and persists data in a named volume. The first build downloads dependencies. See the [deployment guide](docs/deployment.en.md) for deployment and recovery.
 
 ### Run from source
 
@@ -164,7 +165,7 @@ bash bin/run.sh
 
 Availability, specifications and prices depend on your provider account. A configured price of `0` means unpriced and blocks real-mode calls. Automatic selection compares configured prices, rather than live pricing or quality scores. Production estimates include submitted costs and remaining work, updating as assets, storyboards and narration become available. Missing asset counts or prices are marked with `≥` and explained. Text uses conservative allowances for generation, initial reviews, context and configured output limits; extra revisions, optimization and retries add costs. Production has no spending ceiling; calculated costs and pending estimates remain separate, and provider invoices determine actual charges. Chat text costs are recorded separately.
 
-An adapter does not imply that every model combination has been validated with paid requests. See the [model guide](docs/models.md) and [web research guide](docs/web-search.md) for details.
+An adapter does not imply that every model combination has been validated with paid requests. See the [model guide](docs/models.en.md) and [web research guide](docs/web-search.en.md) for details.
 
 ## API and CLI examples
 
@@ -185,7 +186,7 @@ Copy the project `id` from the response, then submit a script job and inspect it
 
 You can also create a project with `.venv/bin/thinkreel-video create --brief examples/brief.en.json`. Business endpoints use **POST**, request fields use PascalCase such as `Title`, `ContentLanguage`, `Stage` and `EpisodeNumbers`, and job submissions require `Idempotency-Key`. Nested delivery settings use `"Delivery": {"subtitles": "en"}`.
 
-When `API_TOKEN` is configured, add an `Authorization: Bearer ...` header to curl, or `--token ...` before the CLI subcommand. Enter the token through the studio's connection settings. See the [API guide](docs/api.md) for approvals, production, recovery and downloads.
+When `API_TOKEN` is configured, add an `Authorization: Bearer ...` header to curl, or `--token ...` before the CLI subcommand. Enter the token through the studio's connection settings. See the [API guide](docs/api.en.md) for approvals, production, recovery and downloads.
 
 ## Architecture and current scope
 
@@ -205,26 +206,26 @@ flowchart TD
 
 The current design targets a **single instance with one Uvicorn worker**, rather than a managed multi-tenant platform. Local data defaults to `data/`. Cloud deployments still require backups of metadata, content, graph checkpoints, workspaces and media. Recovery reduces duplicate submissions but cannot guarantee exactly one provider charge under every network failure.
 
-See the [architecture guide](docs/architecture.md) and [storage guide](docs/storage.md) for service boundaries and cloud requirements.
+See the [architecture guide](docs/architecture.en.md) and [storage guide](docs/storage.en.md) for service boundaries and cloud requirements.
 
 ## Documentation
 
-Detailed guides are currently primarily in Chinese; this README provides the English introduction and setup instructions.
+The links below open English guides, including their related technical references. Use the language selector at the top for the Chinese README and Chinese documentation.
 
 | Guide | Topics |
 | --- | --- |
 | [Language settings](docs/i18n.en.md) / [English demo](docs/demo/README.en.md) | Interface and creative language, English examples and demo reproduction |
-| [Deployment](docs/deployment.md) | Environment, Docker, wheels, startup and recovery |
-| [Models](docs/models.md) | Model catalog, capabilities, prices and speech plans |
-| [API](docs/api.md) | Projects, approvals, jobs, recovery, media and SSE |
-| [Architecture](docs/architecture.md) | Agents, services, worker and production flow |
-| [Creative quality](docs/creative-quality.md) / [Delivery quality](docs/quality-delivery.md) | Reviews, revisions, technical checks and repairs |
-| [Storage](docs/storage.md) / [Database fields](docs/database-fields.md) | Local and cloud persistence, backup boundaries |
-| [Scripts](scripts/README.md) / [Dependencies](docs/dependencies.md) | Development entry points and version management |
-| [Contributing](CONTRIBUTING.md) | Development checks, contribution licensing and CLA |
-| [Licensing](docs/licensing.md) | AGPL, commercial terms and third-party boundaries |
-| [Attribution and infringement evidence](docs/ip-protection.md) | File-wide SPDX notices, delivery provenance and detection limits |
-| [Authors](AUTHORS.md) | Project author attribution, contact and third-party authorship |
+| [Deployment](docs/deployment.en.md) | Environment, Docker, wheels, startup and recovery |
+| [Models](docs/models.en.md) | Model catalog, capabilities, prices and speech plans |
+| [API](docs/api.en.md) | Projects, approvals, jobs, recovery, media and SSE |
+| [Architecture](docs/architecture.en.md) | Agents, services, worker and production flow |
+| [Creative quality](docs/creative-quality.en.md) / [Delivery quality](docs/quality-delivery.en.md) | Reviews, revisions, technical checks and repairs |
+| [Storage](docs/storage.en.md) / [Database fields](docs/database-fields.en.md) | Local and cloud persistence, backup boundaries |
+| [Scripts](scripts/README.en.md) / [Dependencies](docs/dependencies.en.md) | Development entry points and version management |
+| [Contributing](CONTRIBUTING.en.md) | Development checks, contribution licensing and CLA |
+| [Licensing](docs/licensing.en.md) | AGPL, commercial terms and third-party boundaries |
+| [Attribution and infringement evidence](docs/ip-protection.en.md) | File-wide SPDX notices, delivery provenance and detection limits |
+| [Authors](AUTHORS.en.md) | Project author attribution, contact and third-party authorship |
 
 ## Learning & community
 
@@ -261,4 +262,4 @@ For proprietary integrations or deployments and distributions that cannot comply
 
 AGPL permits commercial use, compliant forks and resale. It protects source-sharing obligations and **does not prohibit all competition or resale**. Later commercial terms cannot retroactively revoke compliant public grants. The code license does not grant trademark rights to the project name or marks.
 
-See [LICENSE](LICENSE), the [separate commercial EULA](LICENSE.commercial.md), [third-party notices](THIRD_PARTY_NOTICES.md) and the [licensing guide](docs/licensing.md). Issues and PRs are welcome. Code and documentation contributions require explicit [CLA](CLA.md) acceptance before merging; contributors retain copyright.
+See [LICENSE](LICENSE), the [commercial EULA translation](LICENSE.commercial.en.md), [third-party notices](THIRD_PARTY_NOTICES.en.md) and the [licensing guide](docs/licensing.en.md). Issues and PRs are welcome. Code and documentation contributions require explicit [CLA](CLA.md) acceptance before merging; contributors retain copyright.

@@ -44,12 +44,14 @@ See the [field dictionary](database-fields.md) for types, defaults and constrain
 | `thinkreel_chat_events` | 逐条追加的聊天事件；回合与序号组合唯一 | Append-only chat events; each turn and sequence number pair is unique. |
 | `thinkreel_chat_usage` | 模型调用用量与保守预算预留 | Model usage and conservative budget reservations. |
 | `thinkreel_model_configs` | 模型目录及配置分区；不存明文凭证 | Model catalog and configuration partitions; no plaintext credentials. |
+| `thinkreel_session_projects` | 会话内历史项目关联；切换保留项目、素材与费用 | Historical projects within a session; switching preserves projects, assets and costs. |
 
 ## 通用字段 / Shared fields
 
 | 标识 / Identifier | 中文 | English |
 | --- | --- | --- |
 | `id` | 数据库自增主键；仅用于内部行标识，不作为业务ID | Database auto-increment primary key; internal row identity only, never a business ID. |
+| `link_id` | 会话项目关联唯一业务标识 | Unique session-project association business ID. |
 | `message_id` | 消息唯一业务标识 | Unique message business ID. |
 | `memory_id` | 记忆唯一业务标识 | Unique memory business ID. |
 | `record_id` | 组件记录唯一业务标识；区别于项目内 component_id | Unique component record business ID, distinct from the project-local component_id. |
@@ -89,8 +91,8 @@ See the [field dictionary](database-fields.md) for types, defaults and constrain
 | `memory_type` | 记忆类别，如 preference | Memory category, such as preference. |
 | `importance` | 记忆重要度评分 | Memory importance score. |
 | `mode` | 项目运行模式，如 mock/real | Project execution mode, such as mock/real. |
-| `budget_micro_cny` | 项目预算；整数 micro-CNY，1000000=1元 | Project budget in integer micro-CNY; 1,000,000 equals CNY 1. |
-| `reserved_micro_cny` | 项目累计预留金额；须等于账本合计且不超过预算 | Total project reservation; must equal the ledger total and stay within budget. |
+| `budget_micro_cny` | 历史兼容字段；整数 micro-CNY，1000000=1元；写入时自动扩至至少累计费用，不作为金额上限 | Historical compatibility field in integer micro-CNY; 1,000,000 equals CNY 1. Expanded on save to at least cumulative costs; not a spending limit. |
+| `reserved_micro_cny` | 项目累计费用预留与结算调整；须等于账本合计 | Total project cost reservations and settlement adjustments; must equal the ledger total. |
 | `selected_script` | 已选候选剧本 ID；未选择可为空 | Selected candidate script ID; nullable until selection. |
 | `kind` | 业务分类 | Business category. |
 | `component_id` | 组件业务标识；与 project_id/kind 组合唯一 | Component business ID; unique together with project_id/kind. |
@@ -181,6 +183,8 @@ See the [field dictionary](database-fields.md) for types, defaults and constrain
 | --- | --- | --- |
 | `thinkreel_sessions.session_id` | 会话唯一业务标识；消息外键引用此字段 | Unique session business ID referenced by message foreign keys. |
 | `thinkreel_projects.project_id` | 项目唯一业务标识 | Unique project business ID. |
+| `thinkreel_projects.budget_micro_cny` | 历史兼容字段；整数 micro-CNY，1000000=1元；写入时自动扩至至少累计费用，不作为金额上限 | Historical compatibility field in integer micro-CNY; 1,000,000 equals CNY 1. Expanded on save to at least cumulative costs; not a spending limit. |
+| `thinkreel_projects.reserved_micro_cny` | 项目累计费用预留与结算调整；须等于账本合计 | Total project cost reservations and settlement adjustments; must equal the ledger total. |
 | `thinkreel_blobs.blob_id` | 不可变原件唯一业务标识；正文外键引用此字段 | Unique immutable original business ID referenced by body foreign keys. |
 | `thinkreel_artifacts.payload` | 初始快照或变更增量 envelope：本地 inline/blob_id，云端 content_id/content_index | Initial snapshot or incremental change envelope: local inline/blob_id; cloud content_id/content_index. |
 | `thinkreel_production_notes.kind` | 笔记类型，如 strategy/quality/publishing | Note type, such as strategy/quality/publishing. |
@@ -211,6 +215,7 @@ See the [field dictionary](database-fields.md) for types, defaults and constrain
 | `ix_turns_session` | 按会话查询回合 | Query turns by session. |
 | `ix_turns_status` | 按状态查询未完成回合 | Query unfinished turns by status. |
 | `ix_usage_session` | 按会话读取用量和预算记录 | Read usage and budget records by session. |
+| `ix_session_projects_session` | 按会话读取历史项目 | Read historical projects by session. |
 
 ## 分组 / Groups
 
@@ -223,3 +228,4 @@ See the [field dictionary](database-fields.md) for types, defaults and constrain
 | `05` | 05 产物历史与制作笔记：正文 envelope 可内联或引用原件，历史不包含重复的付费账本。 | Body envelopes can be inline or reference originals; history excludes duplicate paid-operation ledger entries. |
 | `06` | 06 检索投影队列：与实体同事务提交；后台投影到 OpenSearch，完成后释放正文。 | Commit with the entity in one transaction; project to OpenSearch in the background and release bodies on completion. |
 | `07` | 07 聊天事件与配置：回合、单事件、用量和模型配置分别建表；消息流映射合并到回合。 | Separate tables for turns, individual events, usage and model configuration; response stream mappings are part of turns. |
+| `session_projects` | 会话项目：同一会话可保留并切回多个项目。 | A session can retain and switch among multiple projects. |
