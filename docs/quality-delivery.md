@@ -312,7 +312,7 @@ curl -X POST http://127.0.0.1:8000/api/sessions/SESSION_ID/actions \
 新提交的历史无台词草稿也会登记静默计划并检查额外人声。
 识别通过只说明音轨文字及时间匹配，不能验证说话人物或嘴型；未知语义冲突仍需技术审稿及试听。
 可使用助手工具 `recheck_native_dialogue` 或 `POST .../shots/{shot_id}/dialogue-check` 重跑本地核对，
-人工校准须提供真实试听句段和依据。示例及完整接口见 [README](../README.md#字幕与语音)。
+人工校准须提供真实试听句段和依据。示例及完整接口见 [README](../.github/README.md#api-与-cli-示例)。
 
 旧成片可点“重新合成声音与字幕”；该操作复用镜头旁白文本、有效配音及已校准字幕，
 不会自动把剧本说明写成旁白，也不会根据 `sound` 描述生成特定音效或配乐。

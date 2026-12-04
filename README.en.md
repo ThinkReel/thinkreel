@@ -6,7 +6,7 @@
 
 Turn stories, long-form text and ideas into a reviewable, recoverable video production workflow.
 
-[中文](README.md) · [English](README.en.md)
+[中文](.github/README.md) · [English](README.en.md)
 
 [Quick start](#quick-start) · [Demo](#demo) · [Models](#connect-real-models) · [Docs](#documentation) · [Learning & community](#learning--community) · [Commercial licensing](docs/licensing.md)
 
