@@ -17,7 +17,7 @@ python3 -m http.server 8090 --bind 127.0.0.1 --directory docs/demo
 
 Open <http://127.0.0.1:8090/index.en.html>. The player supports play, pause, seeking, twelve chapter jumps, mute and fullscreen. Space toggles playback; arrow keys seek five seconds. It makes no model or production API requests. The header also links to the Chinese demo.
 
-To use the actual studio with an English sample, first install dependencies and build the frontend using the [English README](../../README.en.md), then run:
+To use the actual studio with an English sample, first install dependencies and build the frontend using the [English README](../../README.md), then run:
 
 ```bash
 .venv/bin/python -m scripts.readme_demo --language en

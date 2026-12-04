@@ -19,7 +19,7 @@ import tarfile
 from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parents[1]
-ROOT_FILES = ("LICENSE", "LICENSE.commercial.md", "THIRD_PARTY_NOTICES.md", "README.md", "README.en.md",
+ROOT_FILES = ("LICENSE", "LICENSE.commercial.md", "THIRD_PARTY_NOTICES.md", "README.md", "README.zh.md",
               "CONTRIBUTING.md", "CLA.md", "AUTHORS.md", "pyproject.toml",
               "uv.lock", "requirements.lock", "requirements-extras.lock", ".env.example",
               "Dockerfile", "compose.yaml", "nginx.conf", "run.py", ".gitignore", ".gitleaks.toml", ".dockerignore",
